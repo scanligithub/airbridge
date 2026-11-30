@@ -1130,15 +1130,33 @@ class _WindowsPathAccess:
         parts = validate_relative_path(relative_path, allow_root=False)
         with self._target(
             parts, DELETE_ACCESS | FILE_READ_ATTRIBUTES
-        ) as (handle, info, _, root_final, root_volume):
+        ) as (handle, info, path, root_final, root_volume):
             final_path = self._final_path(handle)
             if int(info.dwVolumeSerialNumber) != root_volume:
                 raise RFSException("PATH_ESCAPE_DENIED", "delete target is on another volume")
             if self._is_protected_delete_target(final_path):
                 raise RFSException(
                     "PROTECTED_PATH_DENIED",
-                    "deleting Windows, Program Files, system metadata, and protected system files is denied",
+                    "deleting Windows, Program Files, ProgramData, and protected system files is denied",
                 )
+            is_dir = bool(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            if is_dir:
+                try:
+                    with os.scandir(self._native_path(path)) as iterator:
+                        try:
+                            next(iterator)
+                        except StopIteration:
+                            pass
+                        else:
+                            raise RFSException(
+                                "DIRECTORY_NOT_EMPTY", "directory is not empty"
+                            )
+                except RFSException:
+                    raise
+                except OSError as exc:
+                    raise RFSException(
+                        "DIRECTORY_READ_FAILED", "cannot verify whether directory is empty"
+                    ) from exc
             disposition = _FILE_DISPOSITION_INFO()
             disposition.DeleteFile = 1
             if not _KERNEL32.SetFileInformationByHandle(
@@ -1146,7 +1164,12 @@ class _WindowsPathAccess:
                 ctypes.byref(disposition), ctypes.sizeof(disposition)
             ):
                 self._raise_last_error("SetFileInformationByHandle(FileDispositionInfo)")
-        return {"success": True, "recursive": False}
+        return {
+            "success": True,
+            "path": "/".join(parts),
+            "deleted": True,
+            "recursive": False,
+        }
 
 
 class RFSService:
@@ -1171,18 +1194,23 @@ class RFSService:
             if operation not in RFS_OPERATIONS:
                 raise RFSException("UNSUPPORTED_OPERATION", f"unsupported RFS operation: {operation}")
             root = self._root_and_access(arguments.get("root_id"), operation)
-            relative_path = arguments.get("relative_path", "")
             access = _WindowsPathAccess(root)
+            relative_path = arguments.get("relative_path", "")
             if operation == "stat":
                 return access.stat(relative_path)
             if operation == "list":
                 return access.list_dir(
                     relative_path,
-                    arguments.get("offset", 0),
+                    arguments.get("cursor"),
                     arguments.get("limit", DEFAULT_PAGE_SIZE),
                 )
             if operation == "read":
-                return access.read_file(relative_path, root.max_read_bytes)
+                return access.read_file(
+                    relative_path,
+                    arguments.get("offset", 0),
+                    arguments.get("length"),
+                    root.max_read_bytes,
+                )
             if operation == "write":
                 encoded = arguments.get("content_base64")
                 if not isinstance(encoded, str):
@@ -1192,26 +1220,36 @@ class RFSService:
                 except (ValueError, UnicodeEncodeError) as exc:
                     raise RFSException("INVALID_CONTENT", "content_base64 is invalid") from exc
                 return access.write_file(
-                    relative_path, raw, bool(arguments.get("append", False)), root.max_write_bytes
+                    relative_path,
+                    raw,
+                    arguments.get("mode", "create"),
+                    arguments.get("expected_version"),
+                    root.max_write_bytes,
                 )
             if operation == "mkdir":
-                return access.make_dir(relative_path)
+                return access.make_dir(
+                    relative_path, arguments.get("parents", False)
+                )
             if operation == "move":
-                source = arguments.get("source_relative_path")
-                destination = arguments.get("destination_relative_path")
-                return access.move(source, destination)
+                return access.move(
+                    arguments.get("source_relative_path"),
+                    arguments.get("destination_relative_path"),
+                    arguments.get("expected_version"),
+                )
             if operation == "delete":
                 recursive = arguments.get("recursive", False)
-                if recursive is not False:
+                if not isinstance(recursive, bool):
+                    raise RFSException("INVALID_ARGUMENT", "recursive must be a boolean")
+                if recursive:
                     raise RFSException(
                         "RECURSIVE_DELETE_DISABLED",
-                        "recursive delete is not implemented by this RFS phase; only empty directories can be deleted",
+                        "recursive delete is not implemented; only files and empty directories may be deleted",
                     )
                 return access.delete(relative_path)
             raise RFSException("UNSUPPORTED_OPERATION", f"unsupported RFS operation: {operation}")
         except RFSException as exc:
             return {"success": False, "error": exc.as_error()}
-        except Exception as exc:
+        except Exception:
             # A low-level exception can occur after a mutation reached disk;
             # persist UNKNOWN rather than inviting an unsafe duplicate write.
             return {
@@ -1222,6 +1260,7 @@ class RFSService:
                     "message": "unexpected local filesystem failure; operation outcome is unknown",
                 },
             }
+
 
 
 def dispatch_brokered_rfs_request(
@@ -1266,11 +1305,16 @@ def dispatch_brokered_rfs_request(
     allowed_arguments = {
         "roots_list": set(),
         "stat": {"root_id", "relative_path"},
-        "list": {"root_id", "relative_path", "offset", "limit"},
-        "read": {"root_id", "relative_path"},
-        "write": {"root_id", "relative_path", "content_base64", "append"},
-        "mkdir": {"root_id", "relative_path"},
-        "move": {"root_id", "source_relative_path", "destination_relative_path"},
+        "list": {"root_id", "relative_path", "cursor", "limit"},
+        "read": {"root_id", "relative_path", "offset", "length"},
+        "write": {
+            "root_id", "relative_path", "content_base64", "mode", "expected_version",
+        },
+        "mkdir": {"root_id", "relative_path", "parents"},
+        "move": {
+            "root_id", "source_relative_path", "destination_relative_path",
+            "expected_version",
+        },
         "delete": {"root_id", "relative_path", "recursive"},
     }[operation]
     envelope_fields = {"action", "req_id", "request_id", "rfs_action", "timeout"}
