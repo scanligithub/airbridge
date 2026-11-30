@@ -141,12 +141,24 @@ class WindowsRFSHandleTests(unittest.TestCase):
             "content_base64": encoded,
         })
         self.assertTrue(written["success"], written)
+        self.assertTrue(written["atomic"])
+        appended = self.service.execute("write", {
+            "root_id": "workspace",
+            "relative_path": "new/design.txt",
+            "content_base64": base64.b64encode(b" + appended").decode("ascii"),
+            "append": True,
+        })
+        self.assertTrue(appended["success"], appended)
+        self.assertTrue(appended["atomic"])
         read = self.service.execute("read", {
             "root_id": "workspace",
             "relative_path": "new/design.txt",
         })
         self.assertTrue(read["success"], read)
-        self.assertEqual(base64.b64decode(read["content_base64"]), b"AirBridge RFS handle I/O")
+        self.assertEqual(
+            base64.b64decode(read["content_base64"]),
+            b"AirBridge RFS handle I/O + appended",
+        )
 
         stat = self.service.execute("stat", {
             "root_id": "workspace",
@@ -172,6 +184,27 @@ class WindowsRFSHandleTests(unittest.TestCase):
             "root_id": "workspace",
             "relative_path": "new/renamed.txt",
         })["success"])
+
+    def test_directory_listing_caps_json_page_size(self):
+        from rfs_engine import MAX_RFS_RESULT_BYTES
+        # One byte per UTF-16 unit but three UTF-8 bytes after JSON encoding.
+        for index in range(100):
+            name = f"{index:03d}-" + ("界" * 170)
+            open(os.path.join(self.root_path, name), "wb").close()
+
+        result = self.service.execute("list", {
+            "root_id": "workspace",
+            "relative_path": "",
+            "offset": 0,
+            "limit": 200,
+        })
+        self.assertTrue(result["success"], result)
+        encoded = __import__("json").dumps(
+            result, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+        self.assertLessEqual(len(encoded), MAX_RFS_RESULT_BYTES)
+        self.assertLess(result["limit"], 100)
+        self.assertIsNotNone(result["next_offset"])
 
     def test_read_and_write_enforce_the_40_kibibyte_limit(self):
         oversized = b"x" * (MAX_RFS_IO_BYTES + 1)
