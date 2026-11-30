@@ -250,6 +250,8 @@ if os.name == "nt":
     GENERIC_READ = 0x80000000
     GENERIC_WRITE = 0x40000000
     DELETE_ACCESS = 0x00010000
+    READ_CONTROL = 0x00020000
+    WRITE_DAC = 0x00040000
     FILE_READ_ATTRIBUTES = 0x00000080
     FILE_SHARE_READ = 0x00000001
     FILE_SHARE_WRITE = 0x00000002
@@ -337,6 +339,22 @@ if os.name == "nt":
     _KERNEL32.SetEndOfFile.restype = wintypes.BOOL
     _KERNEL32.FlushFileBuffers.argtypes = [wintypes.HANDLE]
     _KERNEL32.FlushFileBuffers.restype = wintypes.BOOL
+    _KERNEL32.LocalFree.argtypes = [ctypes.c_void_p]
+    _KERNEL32.LocalFree.restype = ctypes.c_void_p
+
+    _ADVAPI32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    _ADVAPI32.GetSecurityInfo.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    _ADVAPI32.GetSecurityInfo.restype = wintypes.DWORD
+    _ADVAPI32.SetSecurityInfo.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    _ADVAPI32.SetSecurityInfo.restype = wintypes.DWORD
 
 
 class _WindowsPathAccess:
@@ -594,6 +612,36 @@ class _WindowsPathAccess:
                     break
                 digest.update(chunk)
         return digest.hexdigest()
+
+    @staticmethod
+    def _copy_dacl(source_handle, destination_handle) -> None:
+        """Preserve the existing target DACL across atomic content replacement."""
+        dacl = ctypes.c_void_p()
+        security_descriptor = ctypes.c_void_p()
+        # SE_FILE_OBJECT=1, DACL_SECURITY_INFORMATION=0x4.
+        status = _ADVAPI32.GetSecurityInfo(
+            source_handle, 1, 0x00000004,
+            None, None, ctypes.byref(dacl), None,
+            ctypes.byref(security_descriptor),
+        )
+        if status != 0:
+            raise RFSException(
+                "SECURITY_DESCRIPTOR_ERROR",
+                f"GetSecurityInfo failed (WinError {status})",
+            )
+        try:
+            status = _ADVAPI32.SetSecurityInfo(
+                destination_handle, 1, 0x00000004,
+                None, None, dacl, None,
+            )
+            if status != 0:
+                raise RFSException(
+                    "SECURITY_DESCRIPTOR_ERROR",
+                    f"SetSecurityInfo failed (WinError {status})",
+                )
+        finally:
+            if security_descriptor:
+                _KERNEL32.LocalFree(security_descriptor)
 
     def stat(self, relative_path: str) -> Dict[str, Any]:
         parts = validate_relative_path(relative_path)
