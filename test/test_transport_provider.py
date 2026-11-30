@@ -263,12 +263,14 @@ class RFSVirtualFileSystemTests(TestCase):
         self.assertIsNone(second.result["next_cursor"])
 
     def test_write_modes_and_expected_version_conflict(self):
-        first = self.provider.write("workspace", "note.txt", "one", self.request_id())
+        first_id = self.request_id()
+        first = self.provider.write("workspace", "note.txt", "one", first_id)
         self.assertTrue(first.success)
         duplicate = self.provider.write(
-            "workspace", "note.txt", "two", self.request_id()
+            "workspace", "note.txt", "one", first_id
         )
-        self.assertTrue(duplicate.success)
+        self.assertEqual(duplicate, first)
+
         conflict = self.provider.write(
             "workspace", "note.txt", "two", self.request_id(), mode="create"
         )
