@@ -2,7 +2,7 @@
 
 **状态：** 项目阶段主基线  
 **制定日期：** 2026-11-30  
-**代码基线：** `main@851ad88de0bd0f9ba2cc925a49d6f0d9487c7a54`  
+**代码基线：** `main@${base}`  
 **适用范围：** AirBridge Core、Transport、Agent / Skill 接入与通用集成验收
 
 ## 1. 战略目标
@@ -236,16 +236,17 @@ Phase 5 是放开专业 Skill 大规模迁移和扩展的准出门槛。
 
 ## 6. 当前项目基线（2026-11-30）
 
-- 当前 `main` 基线：`851ad88de0bd0f9ba2cc925a49d6f0d9487c7a54`（PR #30 合并提交）。
+- 当前 `main` 基线：`95e7efd4f6337154642a2674a221358f57846575`（PR #31 合并提交）。
 - PR #25（`ed7140f`）：Transport Fake Provider MVP 已合并；Transport Contract、MCP Gateway 和 Windows EXE Build 工作流均成功。该 PR 没有完成新 Provider 的 Host A / Host B 物理双机验收。
-- PR #27（`af81be5`）：P1-01 Runtime Session 握手新鲜度、generation 和并发/失败收敛诊断已合并；Runtime Session、Agent Security、Windows EXE Build CI 成功。
-- PR #28（`b87c46a`）：P1-02 Build Identity 三态判定已合并；Runtime Session、Agent Security、Windows EXE Build CI 成功。
-- PR #29（`f7cd7f6`）：Gateway 本地拒绝审计已合并；覆盖五类 MCP 工具的本地策略拒绝审计、审计写入失败时仍保持拒绝，以及 Frozen Windows EXE STDIO pipe smoke；Gateway、Credential Provider、Windows EXE Build CI 成功。
-- PR #30（`851ad88`）：P1-04 请求所有权与 UNKNOWN 防重放闭环已合并；Agent Security、Runtime Session、Windows EXE Build CI 的全部 8 个 Check-Runs 成功。
-- P1-05：职责边界与重启恢复矩阵文档在本 PR 提交；不代表相关恢复能力已实现。
-- PR #27–#30 的 CI 成功不等同于 Host A / Host B 最新 EXE 部署或物理串口验收；本轮未进行本机工作区同步、EXE 部署或设备操作。
-- 当前已有 Runtime Session、Agent Security、Shell、Core RFS、RequestBroker、Provider MVP 等基础能力。P1-05 现状分析见 [《AirBridge P1-05：RequestTracker / RequestBroker / ShellEngine 职责边界与恢复矩阵 v1.0》](AirBridge_P1-05_RequestTracker_RequestBroker_ShellEngine_职责边界与恢复矩阵_v1.0.md)。
-- 2026-11-27 的架构现状报告与差距清单仍是当日历史快照，分别以 `ed7140f` 代码基线为依据；不应误读为 `851ad88` 的最新代码盘点。
+- PR #27（`af81be5`）：P1-01 Runtime Session 握手新鲜度、generation 和并发 / 失败收敛诊断已合并；最终 PR HEAD 的 Runtime Session、Agent Security、Windows EXE Build 检查成功。
+- PR #28（`b87c46a`）：P1-02 Build Identity 三态判定已合并；最终 PR HEAD 的 Runtime Session、Agent Security、Windows EXE Build 检查成功。
+- PR #29（`f7cd7f6`）：P1-03 Gateway 本地拒绝审计和 Frozen EXE STDIO 持续进程中的本地策略拦截已合并；Gateway / Credential Provider、Gateway tests、Windows EXE Build 检查成功。Host A HTTP Token 撤销 / Scope 测试是独立覆盖，不等同于同一 STDIO 子进程跨层联动验收。
+- PR #30（`851ad88`）：P1-04 请求所有权与 UNKNOWN 防重放闭环已合并；最终 PR HEAD 的 Agent Security、Runtime Session、Windows EXE Build 的 8 个 Check-Runs 全部成功。
+- PR #31（`95e7efd4f6337154642a2674a221358f57846575`）：P1-05 RequestTracker / RequestBroker / ShellEngine 职责边界与重启恢复矩阵文档已合并；未实现通用 Host B Broker 恢复查询或异步 Shell 持久化。
+- P1-06：Phase 1 文档、测试与 CI 基线归档见 [《AirBridge P1-06：Phase 1 文档、测试与 CI 基线归档 v1.0》](AirBridge_P1-06_Phase1_文档测试与CI基线归档_v1.0.md)，当前随文档 PR 提交，待审阅。
+- main 上各工作流因 paths / branch filters 而运行在不同提交；最新 main push 的 Run ID、head SHA 和 PR-only 补充检查详见 P1-06 报告。不得笼统宣称最新 main 提交运行了所有工作流。
+- PR #25、#27–#31 的 CI 成功不等同于 Host A / Host B 最新 EXE 部署或物理串口验收；本轮未进行本机工作区同步、EXE 部署或设备操作。
+- 2026-11-27 的架构现状报告与差距清单仍是当日历史快照，分别以 `ed7140f` 代码基线为依据；不应误读为 `95e7efd` 的最新代码盘点。
 
 ## 7. 明确非目标
 
