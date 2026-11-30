@@ -29,7 +29,7 @@ permissions:
 
 jobs:
   windows-artifact-staging:
-    name: Windows Python \${{ matrix.python-version }}
+    name: Windows Python ${{ matrix.python-version }}
     runs-on: windows-2025
     strategy:
       fail-fast: false
@@ -43,7 +43,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: \${{ matrix.python-version }}
+          python-version: ${{ matrix.python-version }}
 
       - name: Compile staging, RFS and security modules
         shell: pwsh
