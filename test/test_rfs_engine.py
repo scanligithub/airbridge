@@ -63,9 +63,31 @@ class RFSPathValidationTests(unittest.TestCase):
         with self.assertRaises(RFSException):
             RootRegistry([{**valid, "root_id": "../workspace"}])
         with self.assertRaises(RFSException):
+            RootRegistry([{**valid, "path": r"C:\\airbridge-data\\..\\Windows"}])
+        with self.assertRaises(RFSException):
             RootRegistry([{**valid, "allowed_ops": ["recursive_delete"]}])
         with self.assertRaises(RFSException):
             RootRegistry([{**valid, "max_read_bytes": MAX_RFS_IO_BYTES + 1}])
+
+    def test_rfs_service_marks_unexpected_execution_exception_unknown(self):
+        from unittest.mock import patch
+        import rfs_engine
+
+        registry = RootRegistry([{
+            "root_id": "workspace",
+            "path": r"C:\\airbridge-data",
+            "enabled": True,
+            "allowed_ops": ["stat"],
+        }])
+        service = RFSService(registry)
+        with patch.object(rfs_engine, "_WindowsPathAccess", side_effect=RuntimeError("unexpected I/O failure")):
+            result = service.execute("stat", {
+                "root_id": "workspace",
+                "relative_path": "file.txt",
+            })
+        self.assertFalse(result["success"])
+        self.assertEqual(result["request_state"], "unknown")
+        self.assertEqual(result["error"]["code"], "RFS_INTERNAL_ERROR")
 
     def test_remote_root_discovery_does_not_disclose_host_paths(self):
         registry = RootRegistry([{
