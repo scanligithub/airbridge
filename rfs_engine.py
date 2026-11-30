@@ -740,7 +740,7 @@ class _WindowsPathAccess:
                         try:
                             child_handle = self._open_handle(
                                 entry.path,
-                                GENERIC_READ | FILE_READ_ATTRIBUTES,
+                                FILE_READ_ATTRIBUTES,
                                 FILE_FLAG_BACKUP_SEMANTICS,
                             )
                             try:
@@ -760,12 +760,11 @@ class _WindowsPathAccess:
                                     (int(child_info.nFileSizeHigh) << 32)
                                     | int(child_info.nFileSizeLow)
                                 )
-                                digest = None if is_dir else self._hash_handle(child_handle)
                                 items.append({
                                     "name": entry.name,
                                     "is_dir": is_dir,
                                     "size": size,
-                                    "sha256": digest,
+                                    "sha256": None,
                                 })
                             finally:
                                 self._close(child_handle)
@@ -778,6 +777,35 @@ class _WindowsPathAccess:
                 ) from exc
             items.sort(key=lambda item: (item["name"].casefold(), item["name"]))
             page = items[start:start + limit]
+            # Hash only the selected page. Re-open each file with
+            # OPEN_REPARSE_POINT and revalidate its identity before reading;
+            # inaccessible/locked files remain visible with sha256=null.
+            for item in page:
+                if item["is_dir"]:
+                    continue
+                entry_path = ntpath.join(path, item["name"])
+                try:
+                    hash_handle = self._open_handle(
+                        entry_path, GENERIC_READ | FILE_READ_ATTRIBUTES, 0
+                    )
+                    try:
+                        hash_info = self._info(hash_handle)
+                        if (
+                            hash_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT
+                            or int(hash_info.nNumberOfLinks) > 1
+                            or int(hash_info.dwVolumeSerialNumber) != root_volume
+                            or not self._contained(root_final, self._final_path(hash_handle))
+                            or hash_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY
+                        ):
+                            item["sha256"] = None
+                            continue
+                        item["sha256"] = self._hash_handle(hash_handle)
+                    finally:
+                        self._close(hash_handle)
+                except (OSError, RFSException):
+                    # A normal file that cannot currently be read is not a
+                    # hidden path: retain its metadata and make hash absence explicit.
+                    item["sha256"] = None
             while page:
                 candidate = {
                     "success": True,
