@@ -397,7 +397,10 @@ class ArtifactStagingService:
             ) from exc
 
     def validate_download_target(
-        self, local_root_id: str, relative_path: str
+        self,
+        local_root_id: str,
+        relative_path: str,
+        expected_size: Optional[int] = None,
     ) -> dict[str, Any]:
         """Preflight a download destination without returning a host path.
 
@@ -406,6 +409,22 @@ class ArtifactStagingService:
         atomic commit; this method is not a reservation against later changes.
         """
         root, access = self._access(local_root_id, "download")
+        if expected_size is not None and (
+            isinstance(expected_size, bool)
+            or not isinstance(expected_size, int)
+            or not 0 <= expected_size <= (2**63 - 1)
+        ):
+            raise ArtifactStagingError(
+                "INVALID_ARGUMENT", "expected_size must be a non-negative 64-bit integer"
+            )
+        if (
+            expected_size is not None
+            and root.max_file_bytes is not None
+            and expected_size > root.max_file_bytes
+        ):
+            raise ArtifactStagingError(
+                "SIZE_LIMIT", "download exceeds the configured file-size limit"
+            )
         try:
             parts = validate_relative_path(relative_path, allow_root=False)
             with access._parent_chain(parts[:-1]) as (
