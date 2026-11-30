@@ -33,6 +33,8 @@ EXPECTED_TOOLS = {
     "airbridge_rfs_stat",
     "airbridge_rfs_list",
     "airbridge_rfs_read",
+    "airbridge_artifact_upload_roots",
+    "airbridge_artifact_download_roots",
 }
 
 
@@ -49,6 +51,20 @@ class _FakeAirBridgeHandler(BaseHTTPRequestHandler):
             status = 200
         elif self.path == "/api/v1/eda/versions":
             payload = {"success": True, "capture": ["17.2"]}
+            status = 200
+        elif self.path == "/api/v1/artifact-staging/roots/upload":
+            payload = {
+                "success": True,
+                "direction": "upload",
+                "roots": [{"local_root_id": "local-upload"}],
+            }
+            status = 200
+        elif self.path == "/api/v1/artifact-staging/roots/download":
+            payload = {
+                "success": True,
+                "direction": "download",
+                "roots": [{"local_root_id": "local-download"}],
+            }
             status = 200
         elif self.path.startswith("/api/v1/requests/"):
             request_id = self.path.rsplit("/", 1)[-1]
@@ -131,6 +147,20 @@ def _assert_m2_5_input_schemas(tools) -> None:
     by_name = {tool.name: tool for tool in tools}
 
     for name in ("airbridge_get_capabilities", "airbridge_get_eda_versions"):
+        schema = _get_tool_input_schema(by_name[name])
+        if schema.get("type") != "object" or schema.get("properties") != {}:
+            raise AssertionError(
+                f"{name} must expose an empty object schema: {schema!r}"
+            )
+        if "required" in schema:
+            raise AssertionError(
+                f"{name} must not declare required arguments: {schema!r}"
+            )
+
+    for name in (
+        "airbridge_artifact_upload_roots",
+        "airbridge_artifact_download_roots",
+    ):
         schema = _get_tool_input_schema(by_name[name])
         if schema.get("type") != "object" or schema.get("properties") != {}:
             raise AssertionError(
@@ -307,6 +337,12 @@ async def exercise_frozen_stdio(
             "airbridge_rfs_roots",
             {"request_id": rfs_request_id},
         )
+        upload_roots_result = await client.call_tool(
+            "airbridge_artifact_upload_roots", {}
+        )
+        download_roots_result = await client.call_tool(
+            "airbridge_artifact_download_roots", {}
+        )
         if (
             rfs_roots_result.is_error
             or rfs_roots_result.structured_content.get("request_id") != rfs_request_id
@@ -314,6 +350,20 @@ async def exercise_frozen_stdio(
         ):
             raise AssertionError(
                 f"Frozen read-only RFS roots tool failed: {rfs_roots_result.structured_content!r}"
+            )
+        if (
+            upload_roots_result.is_error
+            or upload_roots_result.structured_content.get("direction") != "upload"
+        ):
+            raise AssertionError(
+                f"Frozen Artifact upload-root discovery failed: {upload_roots_result.structured_content!r}"
+            )
+        if (
+            download_roots_result.is_error
+            or download_roots_result.structured_content.get("direction") != "download"
+        ):
+            raise AssertionError(
+                f"Frozen Artifact download-root discovery failed: {download_roots_result.structured_content!r}"
             )
 
         status_result = await client.call_tool(
@@ -382,6 +432,8 @@ async def exercise_frozen_stdio(
                 "offset": 0,
                 "length": 64,
             }),
+            ("airbridge_artifact_upload_roots", {}),
+            ("airbridge_artifact_download_roots", {}),
             ("airbridge_get_eda_versions", {}),
             ("airbridge_eda_execute", {
                 "script": "SENSITIVE_EDA_SCRIPT_MUST_NOT_BE_STORED",
@@ -442,6 +494,8 @@ async def exercise_frozen_stdio(
             (agent_id, "airbridge_rfs_stat", "DENY", "GATEWAY_DISABLED"),
             (agent_id, "airbridge_rfs_list", "DENY", "GATEWAY_DISABLED"),
             (agent_id, "airbridge_rfs_read", "DENY", "GATEWAY_DISABLED"),
+            (agent_id, "airbridge_artifact_upload_roots", "DENY", "GATEWAY_DISABLED"),
+            (agent_id, "airbridge_artifact_download_roots", "DENY", "GATEWAY_DISABLED"),
             (agent_id, "airbridge_get_eda_versions", "DENY", "GATEWAY_DISABLED"),
             (agent_id, "airbridge_eda_execute", "DENY", "GATEWAY_DISABLED"),
             (agent_id, "airbridge_get_eda_versions", "DENY", "AGENT_DISABLED"),
