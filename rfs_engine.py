@@ -519,7 +519,8 @@ class _WindowsPathAccess:
 
     @contextmanager
     def _parent_chain(
-        self, parent_parts: Sequence[str], access: int = FILE_READ_ATTRIBUTES
+        self, parent_parts: Sequence[str], access: int = FILE_READ_ATTRIBUTES,
+        missing_code: str = "NOT_FOUND",
     ):
         with self._root_chain() as (
             handles, root_path, root_handle, root_final, root_volume
@@ -535,9 +536,16 @@ class _WindowsPathAccess:
                 for index, component in enumerate(parts):
                     current = ntpath.join(current, component)
                     component_access = access if index == len(parts) - 1 else FILE_READ_ATTRIBUTES
-                    handle, _, _ = self._open_directory(
-                        current, root_final=root_final, access=component_access
-                    )
+                    try:
+                        handle, _, _ = self._open_directory(
+                            current, root_final=root_final, access=component_access
+                        )
+                    except RFSException as exc:
+                        if exc.code == "NOT_FOUND" and missing_code != "NOT_FOUND":
+                            raise RFSException(
+                                missing_code, "parent directory does not exist"
+                            ) from exc
+                        raise
                     handles.append(handle)
             yield handles, current, handles[-1], root_final, root_volume
 
@@ -871,9 +879,9 @@ class _WindowsPathAccess:
             raise RFSException("INVALID_ARGUMENT", "expected_version must be a SHA-256 hex string or null")
 
         destination_access = FILE_READ_ATTRIBUTES | FILE_ADD_FILE
-        with self._parent_chain(parts[:-1], access=destination_access) as (
-            handles, parent_path, parent_handle, root_final, root_volume
-        ):
+        with self._parent_chain(
+            parts[:-1], access=destination_access, missing_code="PARENT_NOT_FOUND"
+        ) as (handles, parent_path, parent_handle, root_final, root_volume):
             destination_name = parts[-1]
             destination_path = ntpath.join(parent_path, destination_name)
             existing_handle = None
@@ -881,6 +889,17 @@ class _WindowsPathAccess:
             committed = False
             try:
                 try:
+                    if mode == "create":
+                        existing_handle = self._open_handle(
+                            destination_path,
+                            FILE_READ_ATTRIBUTES,
+                            FILE_FLAG_BACKUP_SEMANTICS,
+                        )
+                        self._close(existing_handle)
+                        existing_handle = None
+                        raise RFSException(
+                            "ALREADY_EXISTS", "target file already exists"
+                        )
                     existing_handle = self._open_handle(
                         destination_path,
                         GENERIC_READ | GENERIC_WRITE | READ_CONTROL | FILE_READ_ATTRIBUTES,
@@ -888,6 +907,8 @@ class _WindowsPathAccess:
                         share_mode=FILE_SHARE_READ,
                     )
                 except RFSException as exc:
+                    if mode == "create" and exc.code == "ALREADY_EXISTS":
+                        raise
                     if exc.code != "NOT_FOUND":
                         raise
 
@@ -1077,7 +1098,8 @@ class _WindowsPathAccess:
 
                 destination_access = FILE_READ_ATTRIBUTES | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY
                 with self._parent_chain(
-                    destination_parts[:-1], access=destination_access
+                    destination_parts[:-1], access=destination_access,
+                    missing_code="PARENT_NOT_FOUND",
                 ) as (_, destination_parent, destination_parent_handle, _, destination_volume):
                     if destination_volume != root_volume:
                         raise RFSException("PATH_ESCAPE_DENIED", "move destination is on another volume")
