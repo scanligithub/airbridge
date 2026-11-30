@@ -31,9 +31,11 @@ RFS_OPERATIONS = frozenset({
 })
 ROOT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 RESERVED_WINDOWS_NAMES = frozenset({
-    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$",
     *(f"COM{i}" for i in range(1, 10)),
     *(f"LPT{i}" for i in range(1, 10)),
+    *(f"COM{digit}" for digit in ("¹", "²", "³")),
+    *(f"LPT{digit}" for digit in ("¹", "²", "³")),
 })
 
 
@@ -74,9 +76,15 @@ class RootConfig:
         for part in raw_parts:
             if part.endswith((".", " ")):
                 raise RFSException("ROOT_PATH_INVALID", "registered root path contains a trailing dot or space")
-            if part.split(".", 1)[0].upper() in RESERVED_WINDOWS_NAMES:
+            if any(ch in '<>:"|?*' for ch in part):
+                raise RFSException("ROOT_PATH_INVALID", "registered root path contains an invalid Windows character")
+            if len(part.encode("utf-16-le")) // 2 > 255:
+                raise RFSException("ROOT_PATH_INVALID", "registered root path component exceeds 255 UTF-16 units")
+            if part.split(".", 1)[0].rstrip(" .").upper() in RESERVED_WINDOWS_NAMES:
                 raise RFSException("ROOT_PATH_INVALID", "registered root path contains a reserved Windows name")
         path = ntpath.normpath(supplied_path)
+        if len(path.encode("utf-16-le")) // 2 > 32750:
+            raise RFSException("ROOT_PATH_INVALID", "registered root path exceeds the Win32 path limit")
         drive, tail = ntpath.splitdrive(path)
         if (
             not ntpath.isabs(path)
@@ -222,13 +230,15 @@ def validate_relative_path(value: Any, allow_root: bool = True) -> Tuple[str, ..
     for part in parts:
         if part.endswith((".", " ")):
             raise RFSException("INVALID_PATH", "trailing dots and spaces are denied")
-        stem = part.split(".", 1)[0].upper()
+        if len(part.encode("utf-16-le")) // 2 > 255:
+            raise RFSException("INVALID_PATH", "path component exceeds 255 UTF-16 units")
+        stem = part.split(".", 1)[0].rstrip(" .").upper()
         if stem in RESERVED_WINDOWS_NAMES:
             raise RFSException("INVALID_PATH", f"reserved Windows device name: {part}")
         if len(part) > 255:
             raise RFSException("INVALID_PATH", "path component exceeds 255 characters")
-    if len(value) > 2048:
-        raise RFSException("INVALID_PATH", "relative_path exceeds 2048 characters")
+    if len(value.encode("utf-16-le")) // 2 > 2048:
+        raise RFSException("INVALID_PATH", "relative_path exceeds 2048 UTF-16 units")
     return tuple(parts)
 
 
