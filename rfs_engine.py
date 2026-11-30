@@ -88,7 +88,9 @@ class RootConfig:
                 "ROOT_PATH_INVALID",
                 "registered roots must be absolute local drive paths (UNC/device paths are denied)",
             )
-        if tail and tail != "\\" and any(part in ("", ".", "..") for part in tail.split("\\")[1:]):
+        if tail in ("", "\\"):
+            raise RFSException("ROOT_PATH_INVALID", "a volume root cannot be registered as an RFS root")
+        if any(part in ("", ".", "..") for part in tail.split("\\")[1:]):
             raise RFSException("ROOT_PATH_INVALID", "registered root path is not canonical")
         enabled = value.get("enabled", True)
         if not isinstance(enabled, bool):
@@ -212,6 +214,8 @@ def validate_relative_path(value: Any, allow_root: bool = True) -> Tuple[str, ..
             "absolute paths, backslashes, drive/ADS syntax, and control characters are denied",
         )
     parts = value.split("/")
+    if any(part.startswith(".__airbridge_rfs_") for part in parts):
+        raise RFSException("INVALID_PATH", "reserved AirBridge temporary path prefix")
     if any(part in ("", ".", "..") for part in parts):
         raise RFSException("INVALID_PATH", "empty, dot, and parent path segments are denied")
     for part in parts:
@@ -319,6 +323,8 @@ if os.name == "nt":
     _KERNEL32.SetFilePointerEx.restype = wintypes.BOOL
     _KERNEL32.SetEndOfFile.argtypes = [wintypes.HANDLE]
     _KERNEL32.SetEndOfFile.restype = wintypes.BOOL
+    _KERNEL32.FlushFileBuffers.argtypes = [wintypes.HANDLE]
+    _KERNEL32.FlushFileBuffers.restype = wintypes.BOOL
 
 
 class _WindowsPathAccess:
@@ -349,21 +355,24 @@ class _WindowsPathAccess:
             code = "PATH_IN_USE"
         else:
             code = "WINDOWS_IO_ERROR"
-        raise RFSException(code, f"{action} failed (WinError {error})")
+        raise RFSException(code, f"Windows file operation failed (WinError {error})")
 
     @staticmethod
-    def _open_handle(path: str, access: int, flags: int, creation: int = OPEN_EXISTING):
+    def _open_handle(
+        path: str, access: int, flags: int, creation: int = OPEN_EXISTING,
+        share_mode: int = FILE_SHARE_READ | FILE_SHARE_WRITE,
+    ):
         handle = _KERNEL32.CreateFileW(
             path,
             access,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            share_mode,
             None,
             creation,
             flags | FILE_FLAG_OPEN_REPARSE_POINT,
             None,
         )
         if handle == _INVALID_HANDLE_VALUE or handle is None:
-            _WindowsPathAccess._raise_last_error(f"open {path}")
+            _WindowsPathAccess._raise_last_error("CreateFileW")
         return handle
 
     @staticmethod
@@ -412,10 +421,10 @@ class _WindowsPathAccess:
             info = self._info(handle)
             if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT:
                 raise RFSException(
-                    "REPARSE_POINT_DENIED", f"reparse point component is denied: {path}"
+                    "REPARSE_POINT_DENIED", "reparse point directory component is denied"
                 )
             if not info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY:
-                raise RFSException("NOT_DIRECTORY", f"path component is not a directory: {path}")
+                raise RFSException("NOT_DIRECTORY", "path component is not a directory")
             final = self._final_path(handle)
             if root_final is not None and not self._contained(root_final, final):
                 raise RFSException(
@@ -498,7 +507,7 @@ class _WindowsPathAccess:
                 info = self._info(handle)
                 if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT:
                     raise RFSException(
-                        "REPARSE_POINT_DENIED", f"reparse point target is denied: {path}"
+                        "REPARSE_POINT_DENIED", "reparse point target is denied"
                     )
                 final = self._final_path(handle)
                 target_volume = int(info.dwVolumeSerialNumber)
@@ -587,7 +596,7 @@ class _WindowsPathAccess:
                             # A concurrently removed or inaccessible entry is omitted.
                             continue
             except OSError as exc:
-                raise RFSException("DIRECTORY_READ_FAILED", str(exc)) from exc
+                raise RFSException("DIRECTORY_READ_FAILED", "directory enumeration failed") from exc
             items.sort(key=lambda item: (not item["is_dir"], item["name"].casefold()))
             page = items[offset:offset + limit]
             # RequestBroker persists compact JSON results and caps them at
@@ -606,10 +615,6 @@ class _WindowsPathAccess:
                 ).encode("utf-8"))
                 if encoded_size <= MAX_RFS_RESULT_BYTES:
                     break
-                if len(page) == 1:
-                    raise RFSException(
-                        "SIZE_LIMIT", "one directory entry exceeds the RFS response size limit"
-                    )
                 page = page[:max(1, len(page) // 2)]
             next_offset = offset + len(page)
             return {
@@ -644,55 +649,127 @@ class _WindowsPathAccess:
                 "encoding": "base64",
             }
 
+    def _rename_handle(
+        self, source_handle, destination_parent_handle, destination_name: str,
+        replace_existing: bool,
+    ) -> None:
+        encoded_name = destination_name.encode("utf-16-le")
+        offset = _FILE_RENAME_INFO_HEAD.FileNameLength.offset + ctypes.sizeof(wintypes.DWORD)
+        size = offset + len(encoded_name)
+        buffer = ctypes.create_string_buffer(size)
+        head = ctypes.cast(buffer, ctypes.POINTER(_FILE_RENAME_INFO_HEAD)).contents
+        head.ReplaceIfExists = 1 if replace_existing else 0
+        head.RootDirectory = destination_parent_handle
+        head.FileNameLength = len(encoded_name)
+        ctypes.memmove(ctypes.addressof(buffer) + offset, encoded_name, len(encoded_name))
+        if not _KERNEL32.SetFileInformationByHandle(
+            source_handle, FILE_RENAME_INFO_CLASS, buffer, size
+        ):
+            self._raise_last_error("SetFileInformationByHandle(FileRenameInfo)")
+
+    @staticmethod
+    def _mark_for_delete(handle) -> bool:
+        disposition = _FILE_DISPOSITION_INFO()
+        disposition.DeleteFile = 1
+        return bool(_KERNEL32.SetFileInformationByHandle(
+            handle, FILE_DISPOSITION_INFO_CLASS,
+            ctypes.byref(disposition), ctypes.sizeof(disposition)
+        ))
+
     def write_file(self, relative_path: str, raw: bytes, append: bool, max_bytes: int) -> Dict[str, Any]:
+        """Write via same-directory temp + handle-based atomic rename.
+
+        Existing content is copied through its validated handle for append
+        semantics. The destination directory handle stays open until commit.
+        """
         parts = validate_relative_path(relative_path, allow_root=False)
         if len(raw) > max_bytes:
             raise RFSException("SIZE_LIMIT", f"write exceeds the {max_bytes}-byte RFS limit")
-        with self._parent_chain(parts[:-1]) as (
+        destination_access = FILE_READ_ATTRIBUTES | FILE_ADD_FILE
+        with self._parent_chain(parts[:-1], access=destination_access) as (
             handles, parent_path, parent_handle, root_final, root_volume
         ):
-            path = ntpath.join(parent_path, parts[-1])
+            destination_name = parts[-1]
+            destination_path = ntpath.join(parent_path, destination_name)
+            existing_handle = None
+            temp_handle = None
+            committed = False
             try:
-                handle = self._open_handle(
-                    path, GENERIC_WRITE | FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS
+                try:
+                    existing_handle = self._open_handle(
+                        destination_path,
+                        GENERIC_READ | FILE_READ_ATTRIBUTES,
+                        FILE_FLAG_BACKUP_SEMANTICS,
+                        share_mode=FILE_SHARE_READ,
+                    )
+                except RFSException as exc:
+                    if exc.code != "NOT_FOUND":
+                        raise
+                if existing_handle is not None:
+                    existing_info = self._info(existing_handle)
+                    if existing_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT:
+                        raise RFSException("REPARSE_POINT_DENIED", "write target is a reparse point")
+                    if existing_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY:
+                        raise RFSException("IS_DIRECTORY", "write target is a directory")
+                    existing_final = self._final_path(existing_handle)
+                    if (
+                        int(existing_info.dwVolumeSerialNumber) != root_volume
+                        or not self._contained(root_final, existing_final)
+                    ):
+                        raise RFSException("PATH_ESCAPE_DENIED", "write target is outside the registered root")
+
+                temp_name = f".__airbridge_rfs_{uuid.uuid4().hex}.tmp"
+                temp_path = ntpath.join(parent_path, temp_name)
+                temp_handle = self._open_handle(
+                    temp_path,
+                    GENERIC_WRITE | DELETE_ACCESS | FILE_READ_ATTRIBUTES,
+                    FILE_FLAG_BACKUP_SEMANTICS,
+                    CREATE_NEW,
                 )
-            except RFSException as exc:
-                if exc.code != "NOT_FOUND":
-                    raise
-                handle = self._open_handle(
-                    path, GENERIC_WRITE | FILE_READ_ATTRIBUTES,
-                    FILE_FLAG_BACKUP_SEMANTICS, CREATE_NEW
-                )
-            transferred = False
-            try:
-                info = self._info(handle)
-                if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT:
-                    raise RFSException("REPARSE_POINT_DENIED", "write target is a reparse point")
-                if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY:
-                    raise RFSException("IS_DIRECTORY", "write target is a directory")
-                final = self._final_path(handle)
+                temp_info = self._info(temp_handle)
                 if (
-                    int(info.dwVolumeSerialNumber) != root_volume
-                    or not self._contained(root_final, final)
+                    temp_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT
+                    or temp_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY
                 ):
-                    raise RFSException("PATH_ESCAPE_DENIED", "write target is outside the registered root")
-                if append:
-                    if not _KERNEL32.SetFilePointerEx(handle, 0, None, FILE_END):
-                        self._raise_last_error("SetFilePointerEx")
-                else:
-                    if not _KERNEL32.SetFilePointerEx(handle, 0, None, FILE_BEGIN):
-                        self._raise_last_error("SetFilePointerEx")
-                    if not _KERNEL32.SetEndOfFile(handle):
-                        self._raise_last_error("SetEndOfFile")
-                stream = self._file_object(handle, "ab" if append else "wb")
-                transferred = True
-                with stream:
-                    stream.write(raw)
-                    stream.flush()
-                return {"success": True, "bytes_written": len(raw), "append": append}
+                    raise RFSException("TEMP_FILE_INVALID", "temporary RFS file is not a regular file")
+                temp_final = self._final_path(temp_handle)
+                if (
+                    int(temp_info.dwVolumeSerialNumber) != root_volume
+                    or not self._contained(root_final, temp_final)
+                ):
+                    raise RFSException("PATH_ESCAPE_DENIED", "temporary file is outside the registered root")
+
+                with self._file_object(temp_handle, "wb") as destination_stream:
+                    if append and existing_handle is not None:
+                        with self._file_object(existing_handle, "rb") as source_stream:
+                            while True:
+                                chunk = source_stream.read(1024 * 1024)
+                                if not chunk:
+                                    break
+                                destination_stream.write(chunk)
+                    destination_stream.write(raw)
+                    destination_stream.flush()
+
+                if not _KERNEL32.FlushFileBuffers(temp_handle):
+                    self._raise_last_error("FlushFileBuffers")
+                # Close the checked existing target before replacement. A
+                # concurrent replacement is still replaced as a directory
+                # entry (never followed); the parent remains handle-pinned.
+                if existing_handle is not None:
+                    self._close(existing_handle)
+                    existing_handle = None
+                self._rename_handle(
+                    temp_handle, parent_handle, destination_name, replace_existing=True
+                )
+                committed = True
+                return {"success": True, "bytes_written": len(raw), "append": append, "atomic": True}
             finally:
-                if not transferred:
-                    self._close(handle)
+                if existing_handle is not None:
+                    self._close(existing_handle)
+                if temp_handle is not None:
+                    if not committed:
+                        self._mark_for_delete(temp_handle)
+                    self._close(temp_handle)
 
     def make_dir(self, relative_path: str) -> Dict[str, Any]:
         parts = validate_relative_path(relative_path, allow_root=False)
@@ -729,21 +806,10 @@ class _WindowsPathAccess:
                     if destination_volume != root_volume:
                         raise RFSException("PATH_ESCAPE_DENIED", "move destination is on another volume")
                     destination_name = destination_parts[-1]
-                    encoded_name = destination_name.encode("utf-16-le")
-                    offset = _FILE_RENAME_INFO_HEAD.FileNameLength.offset + ctypes.sizeof(wintypes.DWORD)
-                    size = offset + len(encoded_name)
-                    buffer = ctypes.create_string_buffer(size)
-                    head = ctypes.cast(
-                        buffer, ctypes.POINTER(_FILE_RENAME_INFO_HEAD)
-                    ).contents
-                    head.ReplaceIfExists = 0
-                    head.RootDirectory = destination_parent_handle
-                    head.FileNameLength = len(encoded_name)
-                    ctypes.memmove(ctypes.addressof(buffer) + offset, encoded_name, len(encoded_name))
-                    if not _KERNEL32.SetFileInformationByHandle(
-                        source_handle, FILE_RENAME_INFO_CLASS, buffer, size
-                    ):
-                        self._raise_last_error("SetFileInformationByHandle(FileRenameInfo)")
+                    self._rename_handle(
+                        source_handle, destination_parent_handle,
+                        destination_name, replace_existing=False,
+                    )
             finally:
                 self._close(source_handle)
         return {"success": True}
@@ -771,13 +837,9 @@ class _WindowsPathAccess:
                     return True
             except ValueError:
                 continue
-        protected_components = {
-            "$recycle.bin", "system volume information",
-        }
-        if any(part.casefold() in protected_components for part in normalized.split("\\")):
-            return True
         if ntpath.basename(normalized).casefold() in {
-            "pagefile.sys", "hiberfil.sys", "swapfile.sys", "dumpstack.log",
+            "$recycle.bin", "system volume information", "pagefile.sys",
+            "hiberfil.sys", "swapfile.sys", "dumpstack.log",
         }:
             return True
         return False
@@ -841,17 +903,14 @@ class RFSService:
                 return access.read_file(relative_path, root.max_read_bytes)
             if operation == "write":
                 encoded = arguments.get("content_base64")
-                append = arguments.get("append", False)
                 if not isinstance(encoded, str):
                     raise RFSException("INVALID_CONTENT", "content_base64 must be a string")
-                if not isinstance(append, bool):
-                    raise RFSException("INVALID_ARGUMENT", "append must be a boolean")
                 try:
                     raw = base64.b64decode(encoded.encode("ascii"), validate=True)
                 except (ValueError, UnicodeEncodeError) as exc:
                     raise RFSException("INVALID_CONTENT", "content_base64 is invalid") from exc
                 return access.write_file(
-                    relative_path, raw, append, root.max_write_bytes
+                    relative_path, raw, bool(arguments.get("append", False)), root.max_write_bytes
                 )
             if operation == "mkdir":
                 return access.make_dir(relative_path)
@@ -876,7 +935,10 @@ class RFSService:
             return {
                 "success": False,
                 "request_state": "unknown",
-                "error": {"code": "RFS_INTERNAL_ERROR", "message": str(exc)},
+                "error": {
+                    "code": "RFS_INTERNAL_ERROR",
+                    "message": "unexpected local filesystem failure; operation outcome is unknown",
+                },
             }
 
 
@@ -948,7 +1010,8 @@ def dispatch_brokered_rfs_request(
         # Broker/database failures are indeterminate: the operation may have
         # run before the durable result could be committed.
         return response("unknown", False, error={
-            "code": "BROKER_STORAGE_ERROR", "message": str(exc)
+            "code": "BROKER_STORAGE_ERROR",
+            "message": "durable request status could not be confirmed; operation outcome is unknown",
         })
 
     disposition = outcome.get("disposition")
