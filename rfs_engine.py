@@ -374,11 +374,17 @@ class _WindowsPathAccess:
     exact validated HANDLE, not by reopening the checked pathname.
     """
 
-    def __init__(self, root: RootConfig):
+    def __init__(
+        self, root: RootConfig, forbidden_final_roots: Sequence[str] = ()
+    ):
         if os.name != "nt":
             raise RFSException("PLATFORM_UNSUPPORTED", "secure RFS path access requires Windows")
         self.root = root
         self.root_path = ntpath.normpath(root.path)
+        self.forbidden_final_roots = tuple(
+            ntpath.normcase(ntpath.normpath(value))
+            for value in forbidden_final_roots
+        )
 
     @staticmethod
     def _native_path(path: str) -> str:
@@ -462,6 +468,17 @@ class _WindowsPathAccess:
         except ValueError:
             return False
 
+    @staticmethod
+    def _overlaps(first_final: str, second_final: str) -> bool:
+        """Return true when either path is equal to or an ancestor of the other."""
+        first = ntpath.normcase(ntpath.normpath(first_final))
+        second = ntpath.normcase(ntpath.normpath(second_final))
+        try:
+            common = ntpath.commonpath((first, second))
+        except ValueError:
+            return False
+        return common == first or common == second
+
     def _open_directory(
         self, path: str, root_final: Optional[str] = None,
         access: int = FILE_READ_ATTRIBUTES,
@@ -519,6 +536,12 @@ class _WindowsPathAccess:
             # (for example, a DOS 8.3 alias). The root handle, its final path,
             # and its volume identity define the boundary; do not compare the
             # user-administered path string byte-for-byte with that canonical form.
+            for forbidden_final in self.forbidden_final_roots:
+                if self._overlaps(root_final, forbidden_final):
+                    raise RFSException(
+                        "RESERVED_PATH_DENIED",
+                        "registered root overlaps an AirBridge-reserved local directory",
+                    )
             yield handles, current, root_handle, root_final, root_volume
         finally:
             for handle in reversed(handles):
