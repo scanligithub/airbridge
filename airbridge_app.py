@@ -440,6 +440,28 @@ from serial_worker import SerialWorker
 from http_api import AntigravityIPCServer
 
 
+# ==============================================================================
+DARK_STYLE = """
+QMainWindow, QWidget { background-color: #1E1E1E; color: #D4D4D4; font-family: 'Segoe UI', Consolas; }
+QGroupBox { border: 1px solid #3E3E42; margin-top: 6px; padding: 10px; font-weight: bold; }
+QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 5px; }
+QPushButton { background-color: #0E639C; color: white; border: none; padding: 6px 14px; border-radius: 3px; font-weight: 500; }
+QPushButton:hover { background-color: #1177BB; }
+QPushButton:pressed { background-color: #094771; }
+QPushButton:disabled { background-color: #333333; color: #666666; }
+QComboBox, QLineEdit { background-color: #2D2D30; border: 1px solid #3E3E42; padding: 4px; color: white; }
+QComboBox:disabled { background-color: #1E1E1E; color: #666666; }
+QTextEdit { background-color: #252526; border: 1px solid #3E3E42; font-family: Consolas; font-size: 12px; }
+QTabWidget::pane { border: 1px solid #3E3E42; background: #1E1E1E; }
+QTabBar::tab { background: #2D2D30; padding: 8px 16px; border: 1px solid #3E3E42; margin-right: 2px; }
+QTabBar::tab:selected { background: #0E639C; color: white; }
+QProgressBar { border: 1px solid #3E3E42; text-align: center; background-color: #252526; height: 20px; }
+QProgressBar::chunk { background-color: #388A34; }
+QTableWidget { background-color: #252526; gridline-color: #3E3E42; border: 1px solid #3E3E42; color: #D4D4D4; }
+QHeaderView::section { background-color: #2D2D30; color: white; padding: 4px; border: 1px solid #3E3E42; font-weight: bold; }
+"""
+
+
 class AirBridgeMainWindow(QMainWindow):
 
   def __init__(self):
