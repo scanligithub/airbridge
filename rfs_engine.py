@@ -14,6 +14,7 @@ import json
 import ntpath
 import os
 import re
+import stat as stat_module
 import uuid
 import hmac
 from contextlib import contextmanager
@@ -768,8 +769,32 @@ class _WindowsPathAccess:
                                 })
                             finally:
                                 self._close(child_handle)
-                        except (OSError, RFSException):
-                            # A concurrently removed or inaccessible entry is omitted.
+                        except (OSError, RFSException) as exc:
+                            # A file held with an incompatible share mode may
+                            # still be safely represented using directory-entry
+                            # metadata. Keep ordinary locked files visible and
+                            # make their content hash explicitly unavailable.
+                            error_code = getattr(exc, "code", None)
+                            winerror = getattr(exc, "winerror", None)
+                            if error_code not in ("ACCESS_DENIED", "PATH_IN_USE") and winerror not in (5, 32):
+                                continue
+                            try:
+                                entry_info = entry.stat(follow_symlinks=False)
+                            except OSError:
+                                continue
+                            entry_attributes = getattr(entry_info, "st_file_attributes", 0)
+                            entry_is_dir = stat_module.S_ISDIR(entry_info.st_mode)
+                            if (
+                                entry_attributes & FILE_ATTRIBUTE_REPARSE_POINT
+                                or (not entry_is_dir and int(getattr(entry_info, "st_nlink", 1)) > 1)
+                            ):
+                                continue
+                            items.append({
+                                "name": entry.name,
+                                "is_dir": entry_is_dir,
+                                "size": 0 if entry_is_dir else int(entry_info.st_size),
+                                "sha256": None,
+                            })
                             continue
             except OSError as exc:
                 raise RFSException(
