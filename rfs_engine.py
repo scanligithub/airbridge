@@ -358,6 +358,10 @@ if os.name == "nt":
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
     ]
     _ADVAPI32.SetSecurityInfo.restype = wintypes.DWORD
+    _ADVAPI32.GetSecurityDescriptorControl.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(wintypes.WORD), ctypes.POINTER(wintypes.DWORD),
+    ]
+    _ADVAPI32.GetSecurityDescriptorControl.restype = wintypes.BOOL
 
 
 class _WindowsPathAccess:
@@ -631,6 +635,11 @@ class _WindowsPathAccess:
         dacl = ctypes.c_void_p()
         security_descriptor = ctypes.c_void_p()
         # SE_FILE_OBJECT=1, DACL_SECURITY_INFORMATION=0x4.
+        # PROTECTED_DACL_SECURITY_INFORMATION preserves a source DACL that
+        # explicitly disables inheritance; without it SetSecurityInfo may
+        # re-enable inheritance from the destination's parent directory.
+        dacl_control = wintypes.WORD()
+        descriptor_revision = wintypes.DWORD()
         status = _ADVAPI32.GetSecurityInfo(
             source_handle, 1, 0x00000004,
             None, None, ctypes.byref(dacl), None,
@@ -642,8 +651,21 @@ class _WindowsPathAccess:
                 f"GetSecurityInfo failed (WinError {status})",
             )
         try:
+            if not _ADVAPI32.GetSecurityDescriptorControl(
+                security_descriptor, ctypes.byref(dacl_control),
+                ctypes.byref(descriptor_revision),
+            ):
+                raise RFSException(
+                    "SECURITY_DESCRIPTOR_ERROR",
+                    f"GetSecurityDescriptorControl failed (WinError {ctypes.get_last_error()})",
+                )
+            security_information = 0x00000004
+            SE_DACL_PROTECTED = 0x1000
+            PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
+            if dacl_control.value & SE_DACL_PROTECTED:
+                security_information |= PROTECTED_DACL_SECURITY_INFORMATION
             status = _ADVAPI32.SetSecurityInfo(
-                destination_handle, 1, 0x00000004,
+                destination_handle, 1, security_information,
                 None, None, dacl, None,
             )
             if status != 0:
@@ -811,7 +833,7 @@ class _WindowsPathAccess:
                     "SIZE_LIMIT",
                     f"file is {total_size} bytes; specify an explicit range no larger than {max_bytes} bytes",
                 )
-            selected_length = (total_size - offset) if length is None else length
+            selected_length = max(0, total_size - offset) if length is None else length
             if selected_length > max_bytes:
                 raise RFSException("SIZE_LIMIT", "read result exceeds the RFS limit")
             with self._file_object(handle, "rb") as stream:
