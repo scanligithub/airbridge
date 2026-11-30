@@ -310,6 +310,19 @@ class WindowsRFSHandleTests(unittest.TestCase):
         self.assertEqual(base64.b64decode(beyond_eof["content"]), b"")
         self.assertEqual(beyond_eof["bytes_read"], 0)
 
+        large_path = os.path.join(self.root_path, "large.bin")
+        with open(large_path, "wb") as stream:
+            stream.write(b"x" * (MAX_RFS_IO_BYTES + 1))
+        large_beyond_eof = self.service.execute("read", {
+            "root_id": "workspace",
+            "relative_path": "large.bin",
+            "offset": MAX_RFS_IO_BYTES + 2,
+            "length": None,
+        })
+        self.assertTrue(large_beyond_eof["success"], large_beyond_eof)
+        self.assertEqual(base64.b64decode(large_beyond_eof["content"]), b"")
+        self.assertEqual(large_beyond_eof["bytes_read"], 0)
+
         stat = self.service.execute("stat", {
             "root_id": "workspace",
             "relative_path": "new/design.txt",
