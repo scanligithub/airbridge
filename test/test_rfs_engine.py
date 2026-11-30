@@ -197,6 +197,34 @@ class WindowsRFSHandleTests(unittest.TestCase):
         self.assertNotIn("S-1-5-32-545", final_acl)
         self.assertNotIn("BUILTIN\\Users", final_acl)
 
+    def test_directory_listing_retains_exclusively_locked_files(self):
+        import rfs_engine
+
+        directory = os.path.join(self.root_path, "locked")
+        os.makedirs(directory)
+        target = os.path.join(directory, "held.bin")
+        with open(target, "wb") as stream:
+            stream.write(b"locked-content")
+
+        handle = rfs_engine._WindowsPathAccess._open_handle(
+            target, 0x80000000, 0, share_mode=0
+        )
+        try:
+            listing = self.service.execute("list", {
+                "root_id": "workspace",
+                "relative_path": "locked",
+                "cursor": None,
+                "limit": 10,
+            })
+        finally:
+            rfs_engine._WindowsPathAccess._close(handle)
+
+        self.assertTrue(listing["success"], listing)
+        self.assertEqual(len(listing["items"]), 1)
+        self.assertEqual(listing["items"][0]["name"], "held.bin")
+        self.assertEqual(listing["items"][0]["size"], len(b"locked-content"))
+        self.assertIsNone(listing["items"][0]["sha256"])
+
     def test_directory_listing_hashes_only_the_requested_page(self):
         from unittest.mock import patch
         import rfs_engine
