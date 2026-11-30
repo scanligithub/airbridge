@@ -372,6 +372,8 @@ class _WindowsPathAccess:
             code = "ACCESS_DENIED"
         elif error in (80, 183):
             code = "ALREADY_EXISTS"
+        elif error == 145:
+            code = "DIRECTORY_NOT_EMPTY"
         elif error == 32:
             code = "PATH_IN_USE"
         else:
@@ -581,25 +583,68 @@ class _WindowsPathAccess:
         ticks = (int(value.dwHighDateTime) << 32) | int(value.dwLowDateTime)
         return max(0.0, ticks / 10_000_000.0 - 11644473600.0)
 
+    @staticmethod
+    def _hash_handle(handle) -> str:
+        digest = hashlib.sha256()
+        with _WindowsPathAccess._file_object(handle, "rb") as stream:
+            while True:
+                chunk = stream.read(1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        return digest.hexdigest()
+
     def stat(self, relative_path: str) -> Dict[str, Any]:
         parts = validate_relative_path(relative_path)
-        with self._target(parts) as (handle, info, _, _, _):
-            is_dir = bool(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
-            size = 0 if is_dir else (int(info.nFileSizeHigh) << 32) | int(info.nFileSizeLow)
-            return {
-                "success": True,
-                "exists": True,
-                "is_dir": is_dir,
-                "size": size,
-                "mtime": self._filetime_seconds(info.ftLastWriteTime),
-            }
+        try:
+            with self._target(
+                parts, GENERIC_READ | FILE_READ_ATTRIBUTES
+            ) as (handle, info, _, _, _):
+                is_dir = bool(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                size = 0 if is_dir else (
+                    (int(info.nFileSizeHigh) << 32) | int(info.nFileSizeLow)
+                )
+                digest = None if is_dir else self._hash_handle(handle)
+                return {
+                    "success": True,
+                    "exists": True,
+                    "is_dir": is_dir,
+                    "size": size,
+                    "sha256": digest,
+                    "version": digest,
+                    "mtime": self._filetime_seconds(info.ftLastWriteTime),
+                }
+        except RFSException as exc:
+            if exc.code == "NOT_FOUND":
+                return {
+                    "success": True,
+                    "exists": False,
+                    "is_dir": False,
+                    "size": 0,
+                    "sha256": None,
+                    "version": None,
+                }
+            raise
 
-    def list_dir(self, relative_path: str, offset: int, limit: int) -> Dict[str, Any]:
+    def list_dir(
+        self, relative_path: str, cursor: Optional[str], limit: int
+    ) -> Dict[str, Any]:
         parts = validate_relative_path(relative_path)
-        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
-            raise RFSException("INVALID_PAGINATION", "offset must be a non-negative integer")
-        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_PAGE_SIZE:
-            raise RFSException("INVALID_PAGINATION", f"limit must be between 1 and {MAX_PAGE_SIZE}")
+        if cursor is None:
+            start = 0
+        else:
+            try:
+                if not isinstance(cursor, str) or not cursor.isdecimal():
+                    raise ValueError
+                start = int(cursor)
+            except (TypeError, ValueError) as exc:
+                raise RFSException(
+                    "INVALID_PAGINATION", "cursor must be a non-negative integer string"
+                ) from exc
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
+            raise RFSException(
+                "INVALID_PAGINATION", "limit must be between 1 and 1000"
+            )
         with self._target(parts) as (handle, info, path, root_final, root_volume):
             if not info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY:
                 raise RFSException("NOT_DIRECTORY", "list target is not a directory")
@@ -611,16 +656,16 @@ class _WindowsPathAccess:
                             continue
                         try:
                             child_handle = self._open_handle(
-                                entry.path, FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS
+                                entry.path,
+                                GENERIC_READ | FILE_READ_ATTRIBUTES,
+                                FILE_FLAG_BACKUP_SEMANTICS,
                             )
                             try:
                                 child_info = self._info(child_handle)
                                 if child_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT:
                                     continue
-                                if (
-                                    not child_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY
-                                    and int(child_info.nNumberOfLinks) > 1
-                                ):
+                                is_dir = bool(child_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                                if not is_dir and int(child_info.nNumberOfLinks) > 1:
                                     continue
                                 child_final = self._final_path(child_handle)
                                 if (
@@ -628,69 +673,87 @@ class _WindowsPathAccess:
                                     or not self._contained(root_final, child_final)
                                 ):
                                     continue
-                                is_dir = bool(child_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
                                 size = 0 if is_dir else (
                                     (int(child_info.nFileSizeHigh) << 32)
                                     | int(child_info.nFileSizeLow)
                                 )
-                                items.append({"name": entry.name, "is_dir": is_dir, "size": size})
+                                digest = None if is_dir else self._hash_handle(child_handle)
+                                items.append({
+                                    "name": entry.name,
+                                    "is_dir": is_dir,
+                                    "size": size,
+                                    "sha256": digest,
+                                })
                             finally:
                                 self._close(child_handle)
                         except (OSError, RFSException):
                             # A concurrently removed or inaccessible entry is omitted.
                             continue
             except OSError as exc:
-                raise RFSException("DIRECTORY_READ_FAILED", "directory enumeration failed") from exc
-            items.sort(key=lambda item: (not item["is_dir"], item["name"].casefold()))
-            page = items[offset:offset + limit]
-            # RequestBroker persists compact JSON results and caps them at
-            # 64,000 bytes. Leave margin for the RFS response envelope.
+                raise RFSException(
+                    "DIRECTORY_READ_FAILED", "directory enumeration failed"
+                ) from exc
+            items.sort(key=lambda item: (item["name"].casefold(), item["name"]))
+            page = items[start:start + limit]
             while page:
                 candidate = {
                     "success": True,
+                    "path": relative_path,
                     "items": page,
-                    "offset": offset,
-                    "limit": len(page),
-                    "next_offset": offset + len(page),
-                    "total": len(items),
+                    "next_cursor": str(start + len(page))
+                    if start + len(page) < len(items) else None,
                 }
                 encoded_size = len(json.dumps(
                     candidate, ensure_ascii=False, separators=(",", ":")
                 ).encode("utf-8"))
                 if encoded_size <= MAX_RFS_RESULT_BYTES:
                     break
+                if len(page) == 1:
+                    raise RFSException(
+                        "SIZE_LIMIT", "one directory entry exceeds the RFS response size limit"
+                    )
                 page = page[:max(1, len(page) // 2)]
-            next_offset = offset + len(page)
+            next_index = start + len(page)
             return {
                 "success": True,
+                "path": relative_path,
                 "items": page,
-                "offset": offset,
-                "limit": len(page),
-                "next_offset": next_offset if next_offset < len(items) else None,
-                "total": len(items),
+                "next_cursor": str(next_index) if next_index < len(items) else None,
             }
 
-    def read_file(self, relative_path: str, max_bytes: int) -> Dict[str, Any]:
+    def read_file(
+        self, relative_path: str, offset: int, length: Optional[int], max_bytes: int
+    ) -> Dict[str, Any]:
         parts = validate_relative_path(relative_path, allow_root=False)
-        with self._target(parts, GENERIC_READ | FILE_READ_ATTRIBUTES) as (handle, info, _, _, _):
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise RFSException("INVALID_ARGUMENT", "offset must be a non-negative integer")
+        if length is not None and (
+            isinstance(length, bool) or not isinstance(length, int) or length < 0
+        ):
+            raise RFSException("INVALID_ARGUMENT", "length must be a non-negative integer or null")
+        if length is not None and length > max_bytes:
+            raise RFSException("SIZE_LIMIT", f"read length exceeds the {max_bytes}-byte RFS limit")
+        with self._target(
+            parts, GENERIC_READ | FILE_READ_ATTRIBUTES
+        ) as (handle, info, _, _, _):
             if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY:
                 raise RFSException("IS_DIRECTORY", "read target is a directory")
-            size = (int(info.nFileSizeHigh) << 32) | int(info.nFileSizeLow)
-            if size > max_bytes:
-                raise RFSException(
-                    "SIZE_LIMIT",
-                    f"file is {size} bytes; this RFS read is limited to {max_bytes} bytes",
-                )
+            total_size = (int(info.nFileSizeHigh) << 32) | int(info.nFileSizeLow)
+            digest = self._hash_handle(handle)
+            selected_length = max_bytes if length is None else length
             with self._file_object(handle, "rb") as stream:
-                raw = stream.read(max_bytes + 1)
+                stream.seek(offset)
+                raw = stream.read(selected_length)
             if len(raw) > max_bytes:
-                raise RFSException("SIZE_LIMIT", "file grew beyond the RFS read limit")
+                raise RFSException("SIZE_LIMIT", "read result exceeds the RFS limit")
             return {
                 "success": True,
-                "size": size,
-                "bytes_read": len(raw),
-                "content_base64": base64.b64encode(raw).decode("ascii"),
                 "encoding": "base64",
+                "content": base64.b64encode(raw).decode("ascii"),
+                "offset": offset,
+                "bytes_read": len(raw),
+                "total_size": total_size,
+                "sha256": digest,
             }
 
     def _rename_handle(
