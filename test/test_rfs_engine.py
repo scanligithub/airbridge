@@ -488,6 +488,42 @@ class BrokeredRFSRequestTests(unittest.TestCase):
         self.assertEqual(second["result"]["value"], "one.txt")
         self.assertEqual(service.calls, 1)
 
+    def test_omitted_contract_defaults_match_explicit_defaults_in_broker_digest(self):
+        class StubService:
+            def __init__(self):
+                self.calls = 0
+
+            def execute(self, operation, arguments):
+                self.calls += 1
+                return {"success": True, "arguments": arguments}
+
+        service = StubService()
+        request_id = str(uuid.uuid4())
+        first = dispatch_brokered_rfs_request({
+            "action": "rfs",
+            "rfs_action": "write",
+            "request_id": request_id,
+            "req_id": 11,
+            "root_id": "workspace",
+            "relative_path": "file.txt",
+            "content_base64": base64.b64encode(b"x").decode("ascii"),
+        }, service, self.broker)
+        replay = dispatch_brokered_rfs_request({
+            "action": "rfs",
+            "rfs_action": "write",
+            "request_id": request_id,
+            "req_id": 22,
+            "timeout": 90,
+            "root_id": "workspace",
+            "relative_path": "file.txt",
+            "content_base64": base64.b64encode(b"x").decode("ascii"),
+            "mode": "create",
+            "expected_version": None,
+        }, service, self.broker)
+        self.assertEqual(first["request_state"], "completed")
+        self.assertEqual(replay["request_state"], "completed")
+        self.assertEqual(service.calls, 1)
+
     def test_same_uuid_with_changed_logical_payload_is_rejected(self):
         class StubService:
             def execute(self, operation, arguments):
