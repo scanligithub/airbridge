@@ -133,6 +133,15 @@ class AgentSecurityStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_agent_request_owners_agent
                     ON agent_request_owners(agent_id, created_at);
+                CREATE TABLE IF NOT EXISTS agent_rfs_request_contracts (
+                    request_id TEXT PRIMARY KEY,
+                    agent_id TEXT NOT NULL,
+                    operation TEXT NOT NULL,
+                    payload_sha256 TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_agent_rfs_contracts_agent
+                    ON agent_rfs_request_contracts(agent_id, created_at);
                 CREATE TABLE IF NOT EXISTS agent_active_executions (
                     request_id TEXT PRIMARY KEY,
                     agent_id TEXT NOT NULL,
@@ -451,6 +460,102 @@ class AgentSecurityStore:
                 )
             except sqlite3.IntegrityError as exc:
                 raise AgentSecurityError("request_id already has an owner") from exc
+
+    def bind_rfs_request_contract(
+        self,
+        request_id: str,
+        agent_id: str,
+        operation: str,
+        payload_sha256: str,
+    ) -> bool:
+        """Atomically bind an RFS UUID to one Agent, operation and payload.
+
+        Returns True for a newly created binding and False for an exact replay.
+        A reused UUID with a different payload/kind is rejected permanently.
+        """
+        try:
+            normalized_request = str(uuid.UUID(request_id))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise AgentSecurityError("request_id must be a UUID") from exc
+        normalized_agent = self._validate_agent_id(agent_id)
+        if (
+            not isinstance(operation, str)
+            or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", operation)
+        ):
+            raise AgentSecurityError("RFS operation is invalid")
+        if (
+            not isinstance(payload_sha256, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", payload_sha256)
+        ):
+            raise AgentSecurityError("RFS payload digest is invalid")
+
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                owner = self._conn.execute(
+                    "SELECT agent_id FROM agent_request_owners WHERE request_id = ?",
+                    (normalized_request,),
+                ).fetchone()
+                contract = self._conn.execute(
+                    """
+                    SELECT agent_id, operation, payload_sha256
+                    FROM agent_rfs_request_contracts
+                    WHERE request_id = ?
+                    """,
+                    (normalized_request,),
+                ).fetchone()
+
+                if owner is None and contract is not None:
+                    raise AgentSecurityError(
+                        "RFS request contract exists without an owner; fail closed"
+                    )
+                if owner is not None and owner["agent_id"] != normalized_agent:
+                    raise AgentAuthorizationError(
+                        "request_id is unknown or not owned by this Agent"
+                    )
+                if owner is not None and contract is None:
+                    raise AgentSecurityError(
+                        "REQUEST_ID_CONFLICT: request_id is already bound to another operation family"
+                    )
+                if contract is not None:
+                    if (
+                        contract["agent_id"] != normalized_agent
+                        or contract["operation"] != operation
+                        or not hmac.compare_digest(
+                            contract["payload_sha256"], payload_sha256
+                        )
+                    ):
+                        raise AgentSecurityError("REQUEST_ID_CONFLICT")
+                    self._conn.execute("COMMIT")
+                    return False
+
+                now = time.time()
+                self._conn.execute(
+                    """
+                    INSERT INTO agent_request_owners (request_id, agent_id, created_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    (normalized_request, normalized_agent, now),
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO agent_rfs_request_contracts
+                        (request_id, agent_id, operation, payload_sha256, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        normalized_request,
+                        normalized_agent,
+                        operation,
+                        payload_sha256,
+                        now,
+                    ),
+                )
+                self._conn.execute("COMMIT")
+                return True
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
 
     def owns_request(self, request_id: str, agent_id: str) -> bool:
         """Check exact ownership without honoring request.read:any.
