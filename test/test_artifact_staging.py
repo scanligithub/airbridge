@@ -103,6 +103,7 @@ class WindowsArtifactStagingTests(unittest.TestCase):
             os.path.join(self.reserved, "child"),
         )):
             with self.subTest(path=unsafe_path):
+                os.makedirs(unsafe_path, exist_ok=True)
                 registry = ArtifactStagingRegistry([{
                     "local_root_id": f"blocked{index}",
                     "path": unsafe_path,
@@ -178,6 +179,13 @@ class WindowsArtifactStagingTests(unittest.TestCase):
         self.assertTrue(existing["target_exists"])
         self.assertNotIn("path", existing)
         self.assertNotIn(self.safe_root, str(existing))
+
+    def test_download_size_limit_is_enforced_before_transfer(self):
+        with self.assertRaises(ArtifactStagingError) as denied:
+            self.service.validate_download_target(
+                "workspace", "new-large.bin", expected_size=2 * 1024 * 1024
+            )
+        self.assertEqual(denied.exception.code, "SIZE_LIMIT")
 
     def test_missing_local_appdata_fails_closed(self):
         service = ArtifactStagingService(self.registry, local_appdata="")
