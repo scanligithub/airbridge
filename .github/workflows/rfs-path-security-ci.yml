@@ -23,6 +23,7 @@ on:
       - "request_tracker.py"
       - "request_broker.py"
       - "test/test_rfs_engine.py"
+      - "test/test_serial_worker_rfs_retry.py"
       - "test/test_request_tracker.py"
       - "test/test_request_broker.py"
       - "AirBridge.spec"
