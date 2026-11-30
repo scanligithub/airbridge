@@ -47,12 +47,12 @@ class ArtifactStagingRegistryTests(unittest.TestCase):
 
     def test_remote_root_listing_never_discloses_local_absolute_paths(self):
         registry = ArtifactStagingRegistry([self.valid])
-        result = ArtifactStagingService(registry).list_roots()
+        result = registry.list_roots()
         rendered = str(result)
         self.assertIn("workspace", rendered)
         self.assertNotIn("AirBridgeWorkspace", rendered)
         self.assertNotIn("C:", rendered)
-        self.assertNotIn("path", result["roots"][0])
+        self.assertNotIn("path", result[0])
 
     def test_direction_is_explicit_and_fail_closed(self):
         registry = ArtifactStagingRegistry([self.valid])
@@ -90,6 +90,57 @@ class WindowsArtifactStagingTests(unittest.TestCase):
     def tearDown(self):
         self.data_tmp.cleanup()
         self.local_tmp.cleanup()
+
+    def test_direction_specific_listing_validates_and_filters_roots(self):
+        upload_only = ArtifactStagingRegistry([
+            {
+                "local_root_id": "upload-only",
+                "path": self.safe_root,
+                "enabled": True,
+                "allow_upload": True,
+                "allow_download": False,
+            },
+        ])
+        service = ArtifactStagingService(
+            upload_only, local_appdata=self.local_appdata
+        )
+        upload_result = service.list_roots("upload")
+        self.assertEqual(
+            [item["local_root_id"] for item in upload_result["roots"]],
+            ["upload-only"],
+        )
+        self.assertEqual(upload_result["direction"], "upload")
+        download_result = service.list_roots("download")
+        self.assertEqual(download_result["roots"], [])
+
+    def test_direction_specific_listing_omits_reserved_roots(self):
+        registry = ArtifactStagingRegistry([
+            {
+                "local_root_id": "safe",
+                "path": self.safe_root,
+                "enabled": True,
+                "allow_upload": True,
+                "allow_download": True,
+            },
+            {
+                "local_root_id": "reserved",
+                "path": self.reserved,
+                "enabled": True,
+                "allow_upload": True,
+                "allow_download": True,
+            },
+        ])
+        service = ArtifactStagingService(
+            registry, local_appdata=self.local_appdata
+        )
+        result = service.list_roots("upload")
+        self.assertEqual(
+            [item["local_root_id"] for item in result["roots"]],
+            ["safe"],
+        )
+        self.assertEqual(result["omitted_unsafe_root_count"], 1)
+        self.assertNotIn(self.safe_root, str(result))
+        self.assertNotIn(self.reserved, str(result))
 
     def test_safe_root_is_accepted_and_local_absolute_path_is_not_returned(self):
         result = self.service.validate_root("workspace", "upload")
