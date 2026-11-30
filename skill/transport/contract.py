@@ -290,8 +290,8 @@ def operation_response_to_wire(response: OperationResponse) -> dict[str, Any]:
 
     error_detail = dict(response.error_detail or {})
     error_text = response.error or response.reason
-    if error_text and "message" not in error_detail:
-        error_detail["message"] = error_text
+    if error_detail and "message" not in error_detail:
+        error_detail["message"] = error_text or "operation returned an error"
     if error_detail and "code" not in error_detail:
         error_detail["code"] = (
             "OUTCOME_UNKNOWN"
