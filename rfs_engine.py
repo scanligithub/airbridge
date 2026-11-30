@@ -538,6 +538,14 @@ class _WindowsPathAccess:
                     raise RFSException(
                         "REPARSE_POINT_DENIED", "reparse point target is denied"
                     )
+                if (
+                    not info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY
+                    and int(info.nNumberOfLinks) > 1
+                ):
+                    raise RFSException(
+                        "HARD_LINK_DENIED",
+                        "files with multiple hard links are denied by the RFS boundary policy",
+                    )
                 final = self._final_path(handle)
                 target_volume = int(info.dwVolumeSerialNumber)
                 if target_volume != root_volume or not self._contained(root_final, final):
@@ -608,6 +616,11 @@ class _WindowsPathAccess:
                             try:
                                 child_info = self._info(child_handle)
                                 if child_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT:
+                                    continue
+                                if (
+                                    not child_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY
+                                    and int(child_info.nNumberOfLinks) > 1
+                                ):
                                     continue
                                 child_final = self._final_path(child_handle)
                                 if (
@@ -740,6 +753,8 @@ class _WindowsPathAccess:
                     existing_info = self._info(existing_handle)
                     if existing_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT:
                         raise RFSException("REPARSE_POINT_DENIED", "write target is a reparse point")
+                    if int(existing_info.nNumberOfLinks) > 1:
+                        raise RFSException("HARD_LINK_DENIED", "write target has multiple hard links")
                     if existing_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY:
                         raise RFSException("IS_DIRECTORY", "write target is a directory")
                     existing_final = self._final_path(existing_handle)
