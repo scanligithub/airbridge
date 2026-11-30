@@ -282,6 +282,139 @@ class AirBridgeGateway:
             )
         return None
 
+    def _send_rfs(
+        self,
+        tool_name: str,
+        method_name: str,
+        request_id: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        denied = self._policy_denial(tool_name)
+        if denied is not None:
+            return denied
+        try:
+            canonical_id = str(uuid.UUID(request_id))
+        except (AttributeError, TypeError, ValueError):
+            return self._invalid("request_id must be a UUID")
+        normalized = dict(payload)
+        normalized["request_id"] = canonical_id
+        try:
+            method = getattr(self.client, method_name)
+            result = method(normalized)
+            result.setdefault("request_id", canonical_id)
+            return result
+        except AirBridgeTransportError as exc:
+            # A control request may have reached Host A before the HTTP
+            # response was lost. Keep the caller's UUID and report UNKNOWN.
+            return {
+                "success": False,
+                "request_id": canonical_id,
+                "request_state": "unknown",
+                "state": "unknown",
+                "error": {
+                    "code": "AIRBRIDGE_UNAVAILABLE",
+                    "message": (
+                        "RFS outcome could not be confirmed; retry only with "
+                        "the same request_id and identical operation payload"
+                    ),
+                },
+            }
+
+    def rfs_roots(self, request_id: str) -> dict[str, Any]:
+        return self._send_rfs(
+            "airbridge_rfs_roots",
+            "rfs_roots",
+            request_id,
+            {},
+        )
+
+    def rfs_stat(
+        self, request_id: str, root_id: str, relative_path: str = ""
+    ) -> dict[str, Any]:
+        invalid = self._validate_rfs_path_arguments(root_id, relative_path)
+        if invalid is not None:
+            return invalid
+        return self._send_rfs(
+            "airbridge_rfs_stat",
+            "rfs_stat",
+            request_id,
+            {"root_id": root_id, "relative_path": relative_path},
+        )
+
+    def rfs_list(
+        self,
+        request_id: str,
+        root_id: str,
+        relative_path: str = "",
+        cursor: str | None = None,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        invalid = self._validate_rfs_path_arguments(root_id, relative_path)
+        if invalid is not None:
+            return invalid
+        if cursor is not None and (
+            not isinstance(cursor, str) or len(cursor) > 4096
+        ):
+            return self._invalid("cursor must be a string of at most 4096 characters")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
+            return self._invalid("limit must be an integer in 1..1000")
+        return self._send_rfs(
+            "airbridge_rfs_list",
+            "rfs_list",
+            request_id,
+            {
+                "root_id": root_id,
+                "relative_path": relative_path,
+                "cursor": cursor,
+                "limit": limit,
+            },
+        )
+
+    def rfs_read(
+        self,
+        request_id: str,
+        root_id: str,
+        relative_path: str,
+        offset: int = 0,
+        length: int | None = None,
+    ) -> dict[str, Any]:
+        invalid = self._validate_rfs_path_arguments(
+            root_id, relative_path, allow_empty=False
+        )
+        if invalid is not None:
+            return invalid
+        if isinstance(offset, bool) or not isinstance(offset, int) or not 0 <= offset <= (2**63 - 1):
+            return self._invalid("offset must be a non-negative 64-bit integer")
+        if length is not None and (
+            isinstance(length, bool) or not isinstance(length, int) or length < 0
+        ):
+            return self._invalid("length must be a non-negative integer or null")
+        return self._send_rfs(
+            "airbridge_rfs_read",
+            "rfs_read",
+            request_id,
+            {
+                "root_id": root_id,
+                "relative_path": relative_path,
+                "offset": offset,
+                "length": length,
+            },
+        )
+
+    @staticmethod
+    def _validate_rfs_path_arguments(
+        root_id: str, relative_path: str, *, allow_empty: bool = True
+    ) -> dict[str, Any] | None:
+        if not isinstance(root_id, str) or not root_id.strip() or len(root_id) > 128:
+            return AirBridgeGateway._invalid("root_id must be a non-empty string of at most 128 characters")
+        if (
+            not isinstance(relative_path, str)
+            or len(relative_path) > 2048
+            or (not allow_empty and not relative_path)
+        ):
+            return AirBridgeGateway._invalid("relative_path is invalid")
+        return None
+
     def get_request_status(self, request_id: str) -> dict[str, Any]:
         denied = self._policy_denial("airbridge_request_status")
         if denied is not None:
