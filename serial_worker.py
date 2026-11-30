@@ -934,49 +934,34 @@ class SerialWorker(threading.Thread):
       }
 
     deadline = time.monotonic() + max(0.0, float(timeout))
-    wait_event.wait(timeout=max(0.0, deadline - time.monotonic()))
-    with self.fs_pending_lock:
-      pending = self.fs_pending_requests.pop(req_id, None)
-    response = pending.get("response") if pending else None
-
-    if isinstance(response, dict) and response.get("request_state") == "running":
-      # Another same-UUID attempt may already be executing on B. The broker
-      # will publish its one durable terminal result through that attempt.
-      remaining = max(0.0, deadline - time.monotonic())
-      tracked = self.request_tracker.wait(request_id, remaining)
-      if tracked.get("state") == "pending":
-        self.request_tracker.fail(
-            request_id, "RFS response deadline elapsed; remote outcome is unknown",
-            state="unknown",
-        )
-      final = self.request_tracker.get(request_id)
-      if isinstance(final.get("result"), dict):
-        return final["result"]
-      return {
-          "request_id": request_id,
-          "request_state": final.get("state", "unknown"),
-          "success": False,
-          "error": final.get("error") or {
-              "code": "RFS_OUTCOME_UNKNOWN",
-              "message": "remote RFS result was not confirmed before timeout",
-          },
-      }
-
-    if response is None:
+    tracked = self.request_tracker.wait(
+        request_id, max(0.0, deadline - time.monotonic())
+    )
+    if tracked.get("state") == "pending":
+      # A transport timeout is never a business FAILED. The logical request
+      # may have reached B; keep the same UUID available for explicit retry.
       self.request_tracker.fail(
           request_id, "RFS response deadline elapsed; remote outcome is unknown",
           state="unknown",
       )
-      return {
-          "request_id": request_id,
-          "request_state": "unknown",
-          "success": False,
-          "error": {
-              "code": "RFS_OUTCOME_UNKNOWN",
-              "message": "remote RFS result was not confirmed before timeout",
-          },
-      }
-    return response
+      tracked = self.request_tracker.get(request_id)
+
+    with self.fs_pending_lock:
+      self.fs_pending_requests.pop(req_id, None)
+
+    result = tracked.get("result")
+    if isinstance(result, dict):
+      return result
+    state = tracked.get("state", "unknown")
+    return {
+        "request_id": request_id,
+        "request_state": state if state != "not_found" else "unknown",
+        "success": state in ("completed", "accepted"),
+        "error": tracked.get("error") or {
+            "code": "RFS_OUTCOME_UNKNOWN",
+            "message": "remote RFS result was not confirmed before timeout or tracker expiry",
+        },
+    }
 
   def abort_file_send(self):
     if self.is_sending_file:
