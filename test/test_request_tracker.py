@@ -93,6 +93,31 @@ class RequestTrackerTests(unittest.TestCase):
         )
         self.assertEqual(tracker.get(request_id)["state"], "completed")
 
+    def test_conflict_response_keeps_explicit_retry_recoverable(self):
+        tracker = RequestTracker()
+        request_id = str(uuid.uuid4())
+        tracker.register(request_id, "rfs.read")
+        self.assertTrue(tracker.fail(request_id, "first response timed out", state="unknown"))
+
+        self.assertTrue(tracker.retry_unknown(request_id, "rfs.read"))
+        conflict = {
+            "request_id": request_id,
+            "request_state": "failed",
+            "success": False,
+            "error": {
+                "code": "REQUEST_ID_CONFLICT",
+                "message": "request_id was previously used with a different payload",
+            },
+        }
+        self.assertTrue(tracker.complete(request_id, conflict, state="unknown"))
+        snapshot = tracker.get(request_id)
+        self.assertEqual(snapshot["state"], "unknown")
+        self.assertEqual(snapshot["result"]["error"]["code"], "REQUEST_ID_CONFLICT")
+
+        # The caller can now retry the original logical operation again.
+        self.assertTrue(tracker.retry_unknown(request_id, "rfs.read"))
+        self.assertEqual(tracker.get(request_id)["state"], "pending")
+
     def test_unknown_retry_rejects_mismatched_kind_and_terminal_failure(self):
         tracker = RequestTracker()
         request_id = str(uuid.uuid4())

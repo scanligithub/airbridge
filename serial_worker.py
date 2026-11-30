@@ -1604,12 +1604,25 @@ class SerialWorker(threading.Thread):
       try:
         resp_obj = FSEngine.unpack_payload(frame.payload)
         logical_request_id = resp_obj.get("request_id")
-        response_state = {
-            "completed": "completed",
-            "failed": "failed",
-            "unknown": "unknown",
-            "running": None,
-        }.get(resp_obj.get("request_state"), None)
+        response_error = resp_obj.get("error")
+        # A payload conflict is an error for this attempt, but it does not
+        # establish the outcome of the original logical request. Preserve
+        # UNKNOWN so a later retry with the original payload can reach the
+        # B-side Broker and retrieve its cached result.
+        is_request_id_conflict = (
+            isinstance(response_error, dict)
+            and response_error.get("code") == "REQUEST_ID_CONFLICT"
+        )
+        response_state = (
+            "unknown"
+            if is_request_id_conflict
+            else {
+                "completed": "completed",
+                "failed": "failed",
+                "unknown": "unknown",
+                "running": None,
+            }.get(resp_obj.get("request_state"), None)
+        )
         if logical_request_id and response_state is not None:
           self.request_tracker.complete(
               logical_request_id, resp_obj, state=response_state

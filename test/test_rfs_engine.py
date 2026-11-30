@@ -132,6 +132,127 @@ class WindowsRFSHandleTests(unittest.TestCase):
         self.root_tmp.cleanup()
         self.outside_tmp.cleanup()
 
+    def test_overwrite_preserves_protected_dacl_without_parent_inheritance(self):
+        import ctypes
+        import rfs_engine
+
+        parent_grant = subprocess.run(
+            [
+                "icacls", self.root_path, "/grant",
+                "*S-1-5-32-545:(OI)(CI)(RX)",
+            ], capture_output=True, text=True,
+        )
+        self.assertEqual(parent_grant.returncode, 0, parent_grant.stdout + parent_grant.stderr)
+
+        target = os.path.join(self.root_path, "protected.txt")
+        with open(target, "wb") as stream:
+            stream.write(b"before")
+        identity = subprocess.run(
+            ["whoami", "/user", "/fo", "csv", "/nh"],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        user_sid = identity.rsplit(",", 1)[-1].strip().strip('"')
+        self.assertTrue(user_sid.startswith("S-1-"), identity)
+        # Disable inheritance while retaining an explicit full-control ACE
+        # for the test identity so the RFS worker can read and replace the file.
+        protected = subprocess.run(
+            ["icacls", target, "/inheritance:r", "/grant:r", f"*{user_sid}:(F)"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(protected.returncode, 0, protected.stdout + protected.stderr)
+
+        result = self.service.execute("write", {
+            "root_id": "workspace",
+            "relative_path": "protected.txt",
+            "content_base64": base64.b64encode(b"after").decode("ascii"),
+            "mode": "overwrite",
+        })
+        self.assertTrue(result["success"], result)
+
+        handle = rfs_engine._WindowsPathAccess._open_handle(
+            target, 0x00020000, 0
+        )
+        descriptor = ctypes.c_void_p()
+        dacl = ctypes.c_void_p()
+        try:
+            status = rfs_engine._ADVAPI32.GetSecurityInfo(
+                handle, 1, 0x00000004, None, None, ctypes.byref(dacl), None,
+                ctypes.byref(descriptor),
+            )
+            self.assertEqual(status, 0)
+            control = ctypes.c_ushort()
+            revision = ctypes.c_ulong()
+            self.assertTrue(rfs_engine._ADVAPI32.GetSecurityDescriptorControl(
+                descriptor, ctypes.byref(control), ctypes.byref(revision)
+            ))
+            self.assertTrue(control.value & 0x1000, "SE_DACL_PROTECTED was lost")
+        finally:
+            if descriptor:
+                rfs_engine._KERNEL32.LocalFree(descriptor)
+            rfs_engine._WindowsPathAccess._close(handle)
+
+        final_acl = subprocess.run(
+            ["icacls", target], capture_output=True, text=True, check=True
+        ).stdout
+        self.assertNotIn("S-1-5-32-545", final_acl)
+        self.assertNotIn("BUILTIN\\Users", final_acl)
+
+    def test_directory_listing_retains_exclusively_locked_files(self):
+        import rfs_engine
+
+        directory = os.path.join(self.root_path, "locked")
+        os.makedirs(directory)
+        target = os.path.join(directory, "held.bin")
+        with open(target, "wb") as stream:
+            stream.write(b"locked-content")
+
+        handle = rfs_engine._WindowsPathAccess._open_handle(
+            target, 0x80000000, 0, share_mode=0
+        )
+        try:
+            listing = self.service.execute("list", {
+                "root_id": "workspace",
+                "relative_path": "locked",
+                "cursor": None,
+                "limit": 10,
+            })
+        finally:
+            rfs_engine._WindowsPathAccess._close(handle)
+
+        self.assertTrue(listing["success"], listing)
+        self.assertEqual(len(listing["items"]), 1)
+        self.assertEqual(listing["items"][0]["name"], "held.bin")
+        self.assertEqual(listing["items"][0]["size"], len(b"locked-content"))
+        self.assertIsNone(listing["items"][0]["sha256"])
+
+    def test_directory_listing_hashes_only_the_requested_page(self):
+        from unittest.mock import patch
+        import rfs_engine
+
+        directory = os.path.join(self.root_path, "paged")
+        os.makedirs(directory)
+        for index in range(5):
+            with open(os.path.join(directory, f"item-{index}.txt"), "wb") as stream:
+                stream.write(f"payload-{index}".encode("ascii"))
+
+        with patch.object(
+            rfs_engine._WindowsPathAccess,
+            "_hash_handle",
+            wraps=rfs_engine._WindowsPathAccess._hash_handle,
+        ) as hash_handle:
+            page = self.service.execute("list", {
+                "root_id": "workspace",
+                "relative_path": "paged",
+                "cursor": None,
+                "limit": 2,
+            })
+
+        self.assertTrue(page["success"], page)
+        self.assertEqual(len(page["items"]), 2)
+        self.assertEqual(page["next_cursor"], "2")
+        self.assertEqual(hash_handle.call_count, 2)
+        self.assertTrue(all(item["sha256"] for item in page["items"]))
+
     def test_handle_backed_write_read_stat_list_move_and_delete(self):
         encoded = base64.b64encode(b"AirBridge RFS handle I/O").decode("ascii")
         missing_parent = self.service.execute("write", {
@@ -206,6 +327,29 @@ class WindowsRFSHandleTests(unittest.TestCase):
         })
         self.assertEqual(base64.b64decode(partial["content"]), expected_content[10:14])
         self.assertEqual(partial["offset"], 10)
+
+        beyond_eof = self.service.execute("read", {
+            "root_id": "workspace",
+            "relative_path": "new/design.txt",
+            "offset": len(expected_content) + 100,
+            "length": None,
+        })
+        self.assertTrue(beyond_eof["success"], beyond_eof)
+        self.assertEqual(base64.b64decode(beyond_eof["content"]), b"")
+        self.assertEqual(beyond_eof["bytes_read"], 0)
+
+        large_path = os.path.join(self.root_path, "large.bin")
+        with open(large_path, "wb") as stream:
+            stream.write(b"x" * (MAX_RFS_IO_BYTES + 1))
+        large_beyond_eof = self.service.execute("read", {
+            "root_id": "workspace",
+            "relative_path": "large.bin",
+            "offset": MAX_RFS_IO_BYTES + 2,
+            "length": None,
+        })
+        self.assertTrue(large_beyond_eof["success"], large_beyond_eof)
+        self.assertEqual(base64.b64decode(large_beyond_eof["content"]), b"")
+        self.assertEqual(large_beyond_eof["bytes_read"], 0)
 
         stat = self.service.execute("stat", {
             "root_id": "workspace",

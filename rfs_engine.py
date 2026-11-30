@@ -14,6 +14,7 @@ import json
 import ntpath
 import os
 import re
+import stat as stat_module
 import uuid
 import hmac
 from contextlib import contextmanager
@@ -358,6 +359,10 @@ if os.name == "nt":
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
     ]
     _ADVAPI32.SetSecurityInfo.restype = wintypes.DWORD
+    _ADVAPI32.GetSecurityDescriptorControl.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(wintypes.WORD), ctypes.POINTER(wintypes.DWORD),
+    ]
+    _ADVAPI32.GetSecurityDescriptorControl.restype = wintypes.BOOL
 
 
 class _WindowsPathAccess:
@@ -631,6 +636,11 @@ class _WindowsPathAccess:
         dacl = ctypes.c_void_p()
         security_descriptor = ctypes.c_void_p()
         # SE_FILE_OBJECT=1, DACL_SECURITY_INFORMATION=0x4.
+        # PROTECTED_DACL_SECURITY_INFORMATION preserves a source DACL that
+        # explicitly disables inheritance; without it SetSecurityInfo may
+        # re-enable inheritance from the destination's parent directory.
+        dacl_control = wintypes.WORD()
+        descriptor_revision = wintypes.DWORD()
         status = _ADVAPI32.GetSecurityInfo(
             source_handle, 1, 0x00000004,
             None, None, ctypes.byref(dacl), None,
@@ -642,8 +652,21 @@ class _WindowsPathAccess:
                 f"GetSecurityInfo failed (WinError {status})",
             )
         try:
+            if not _ADVAPI32.GetSecurityDescriptorControl(
+                security_descriptor, ctypes.byref(dacl_control),
+                ctypes.byref(descriptor_revision),
+            ):
+                raise RFSException(
+                    "SECURITY_DESCRIPTOR_ERROR",
+                    f"GetSecurityDescriptorControl failed (WinError {ctypes.get_last_error()})",
+                )
+            security_information = 0x00000004
+            SE_DACL_PROTECTED = 0x1000
+            PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
+            if dacl_control.value & SE_DACL_PROTECTED:
+                security_information |= PROTECTED_DACL_SECURITY_INFORMATION
             status = _ADVAPI32.SetSecurityInfo(
-                destination_handle, 1, 0x00000004,
+                destination_handle, 1, security_information,
                 None, None, dacl, None,
             )
             if status != 0:
@@ -718,7 +741,7 @@ class _WindowsPathAccess:
                         try:
                             child_handle = self._open_handle(
                                 entry.path,
-                                GENERIC_READ | FILE_READ_ATTRIBUTES,
+                                FILE_READ_ATTRIBUTES,
                                 FILE_FLAG_BACKUP_SEMANTICS,
                             )
                             try:
@@ -738,17 +761,40 @@ class _WindowsPathAccess:
                                     (int(child_info.nFileSizeHigh) << 32)
                                     | int(child_info.nFileSizeLow)
                                 )
-                                digest = None if is_dir else self._hash_handle(child_handle)
                                 items.append({
                                     "name": entry.name,
                                     "is_dir": is_dir,
                                     "size": size,
-                                    "sha256": digest,
+                                    "sha256": None,
                                 })
                             finally:
                                 self._close(child_handle)
-                        except (OSError, RFSException):
-                            # A concurrently removed or inaccessible entry is omitted.
+                        except (OSError, RFSException) as exc:
+                            # A file held with an incompatible share mode may
+                            # still be safely represented using directory-entry
+                            # metadata. Keep ordinary locked files visible and
+                            # make their content hash explicitly unavailable.
+                            error_code = getattr(exc, "code", None)
+                            winerror = getattr(exc, "winerror", None)
+                            if error_code not in ("ACCESS_DENIED", "PATH_IN_USE") and winerror not in (5, 32):
+                                continue
+                            try:
+                                entry_info = entry.stat(follow_symlinks=False)
+                            except OSError:
+                                continue
+                            entry_attributes = getattr(entry_info, "st_file_attributes", 0)
+                            entry_is_dir = stat_module.S_ISDIR(entry_info.st_mode)
+                            if (
+                                entry_attributes & FILE_ATTRIBUTE_REPARSE_POINT
+                                or (not entry_is_dir and int(getattr(entry_info, "st_nlink", 1)) > 1)
+                            ):
+                                continue
+                            items.append({
+                                "name": entry.name,
+                                "is_dir": entry_is_dir,
+                                "size": 0 if entry_is_dir else int(entry_info.st_size),
+                                "sha256": None,
+                            })
                             continue
             except OSError as exc:
                 raise RFSException(
@@ -756,6 +802,35 @@ class _WindowsPathAccess:
                 ) from exc
             items.sort(key=lambda item: (item["name"].casefold(), item["name"]))
             page = items[start:start + limit]
+            # Hash only the selected page. Re-open each file with
+            # OPEN_REPARSE_POINT and revalidate its identity before reading;
+            # inaccessible/locked files remain visible with sha256=null.
+            for item in page:
+                if item["is_dir"]:
+                    continue
+                entry_path = ntpath.join(path, item["name"])
+                try:
+                    hash_handle = self._open_handle(
+                        entry_path, GENERIC_READ | FILE_READ_ATTRIBUTES, 0
+                    )
+                    try:
+                        hash_info = self._info(hash_handle)
+                        if (
+                            hash_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT
+                            or int(hash_info.nNumberOfLinks) > 1
+                            or int(hash_info.dwVolumeSerialNumber) != root_volume
+                            or not self._contained(root_final, self._final_path(hash_handle))
+                            or hash_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY
+                        ):
+                            item["sha256"] = None
+                            continue
+                        item["sha256"] = self._hash_handle(hash_handle)
+                    finally:
+                        self._close(hash_handle)
+                except (OSError, RFSException):
+                    # A normal file that cannot currently be read is not a
+                    # hidden path: retain its metadata and make hash absence explicit.
+                    item["sha256"] = None
             while page:
                 candidate = {
                     "success": True,
@@ -806,12 +881,10 @@ class _WindowsPathAccess:
                 raise RFSException("IS_DIRECTORY", "read target is a directory")
             total_size = (int(info.nFileSizeHigh) << 32) | int(info.nFileSizeLow)
             digest = self._hash_handle(handle)
-            if length is None and total_size > max_bytes:
-                raise RFSException(
-                    "SIZE_LIMIT",
-                    f"file is {total_size} bytes; specify an explicit range no larger than {max_bytes} bytes",
-                )
-            selected_length = (total_size - offset) if length is None else length
+            # Enforce the limit on the selected range, not the whole file:
+            # an offset at or beyond EOF is a valid empty read even for a
+            # file larger than the per-call transfer limit.
+            selected_length = max(0, total_size - offset) if length is None else length
             if selected_length > max_bytes:
                 raise RFSException("SIZE_LIMIT", "read result exceeds the RFS limit")
             with self._file_object(handle, "rb") as stream:

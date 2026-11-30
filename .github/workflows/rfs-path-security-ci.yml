@@ -9,6 +9,7 @@ on:
       - "request_tracker.py"
       - "request_broker.py"
       - "test/test_rfs_engine.py"
+      - "test/test_serial_worker_rfs_retry.py"
       - "test/test_request_tracker.py"
       - "test/test_request_broker.py"
       - "AirBridge.spec"
@@ -22,6 +23,7 @@ on:
       - "request_tracker.py"
       - "request_broker.py"
       - "test/test_rfs_engine.py"
+      - "test/test_serial_worker_rfs_retry.py"
       - "test/test_request_tracker.py"
       - "test/test_request_broker.py"
       - "AirBridge.spec"
@@ -54,13 +56,19 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           python --version
-          python -m py_compile rfs_engine.py request_tracker.py request_broker.py serial_worker.py test/test_rfs_engine.py
+          python -m py_compile rfs_engine.py request_tracker.py request_broker.py serial_worker.py test/test_rfs_engine.py test/test_serial_worker_rfs_retry.py
 
       - name: Run RFS path validation and real Windows Junction tests
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           python -m unittest discover -s test -p "test_rfs_engine.py" -v
+
+      - name: Run SerialWorker to RequestBroker duplex retry integration
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -m unittest discover -s test -p "test_serial_worker_rfs_retry.py" -v
 
       - name: Run RequestTracker retry and Broker de-duplication regressions
         shell: pwsh
