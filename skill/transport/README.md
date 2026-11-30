@@ -1,17 +1,18 @@
 # Generic Skill Transport
 
-This package contains the first MVP implementation of the EDA-neutral Transport Contract.
+This package contains the EDA-neutral Transport Contract and replaceable Providers.
 
-- `contract.py`: shared data types and the `TransportProvider` interface.
-- `fake_provider.py`: in-memory Provider for isolated Skill tests.
+- `contract.py`: v1.1 Python data types, the base `TransportProvider` Protocol, optional RFS/task/Artifact capability Protocols, and explicit Python ↔ MCP/HTTP JSON response mapping.
+- `schemas/operation-response-v1.1.schema.json`: v1.1 JSON wire envelope. Its `state` and structured `error` fields are deliberately distinct from the Python dataclass `status` and string `error` compatibility fields.
+- `fake_provider.py`: deterministic in-memory Provider with a root-constrained virtual file system, request-ID de-duplication, seven-state task simulation, audit events, and fault injection.
 - `stdio_client.py`: minimal MCP STDIO client for the public AirBridge Gateway tool contract.
-- `airbridge_provider.py`: Host-A Provider mapping the Contract to the credential-managed AirBridge MCP STDIO Gateway.
+- `airbridge_provider.py`: current Host-A Provider mapping the v1.0 Shell/status tools exposed by the credential-managed AirBridge MCP STDIO Gateway. Its ProviderInfo remains explicitly v1.0 until the P2-05 mapping is implemented.
 
-The current MVP supports generic Shell execution and read-only lookup of the same request ID. Filesystem methods and EDA-specific lifecycle operations are intentionally outside this first implementation.
+The base Provider Protocol remains small. RFS, task cancellation, and Artifact-RFS are optional capability Protocols; implementations must declare supported capabilities and must not pretend an unsupported operation exists.
 
-Both Providers implement the same interface. Fake Provider requires no AirBridge.exe, serial link, Host B, or EDA software. AirBridge Provider starts the installed `AirBridge.exe mcp stdio` Gateway as a local child process, passing only the non-secret `AIRBRIDGE_AGENT_ID`. The STDIO child loads its Agent credential internally from Windows Credential Manager; the Python Skill process never reads or receives the Token. Configure the non-secret executable path with `AIRBRIDGE_EXE_PATH` or the Provider's `executable_path` argument. The Provider does not provision or modify credentials.
+The Fake Provider never opens, reads, writes, or deletes host filesystem paths. It uses only in-memory root IDs and relative POSIX-style paths. Its VFS rejects absolute paths, traversal segments, Windows device/drive syntax, ADS syntax, reserved device names, and ambiguous trailing dot/space components. It is a contract-test double, not a substitute for the Host A/B Windows path-security implementation planned for P2-03.
 
-Request IDs are UUIDs because the current AirBridge request tracker requires UUID correlation. A timeout or indeterminate MCP STDIO result is returned as UNKNOWN; the Provider never automatically resubmits a command with a new ID.
+Request IDs are UUIDs. Reusing the same request ID and same normalized payload returns the stored response; reusing the ID with a different operation/payload raises a conflict and records an audit event. An injected response-loss fault can return UNKNOWN after commit; querying the original request ID then recovers the recorded result. The Provider never silently submits a new request ID.
 
 Run tests from the repository root:
 
