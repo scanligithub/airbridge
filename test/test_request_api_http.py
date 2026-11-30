@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agent_security import AgentSecurityStore
-from airbridge_app import AntigravityIPCServer
+from http_api import AntigravityIPCServer
 from protocol import FrameType
 from request_tracker import RequestTracker
 
