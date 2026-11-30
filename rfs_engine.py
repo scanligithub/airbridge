@@ -31,7 +31,7 @@ RFS_OPERATIONS = frozenset({
 })
 ROOT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 RESERVED_WINDOWS_NAMES = frozenset({
-    "CON", "PRN", "AUX", "NUL",
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
     *(f"COM{i}" for i in range(1, 10)),
     *(f"LPT{i}" for i in range(1, 10)),
 })
@@ -68,7 +68,7 @@ class RootConfig:
             raise RFSException("ROOT_REGISTRY_INVALID", f"root {root_id!r} has no path")
         supplied_path = path.strip()
         drive, raw_tail = ntpath.splitdrive(supplied_path)
-        raw_parts = [part for part in raw_tail.split("\\") if part]
+        raw_parts = [part for part in raw_tail.replace("/", "\\").split("\\") if part]
         if any(part in (".", "..") for part in raw_parts):
             raise RFSException("ROOT_PATH_INVALID", "registered root path cannot contain dot or parent traversal")
         for part in raw_parts:
@@ -206,6 +206,7 @@ def validate_relative_path(value: Any, allow_root: bool = True) -> Tuple[str, ..
     if (
         value.startswith(("/", "\\\\"))
         or "\\" in value
+        or any(ch in '<>"|?*' for ch in value)
         or ":" in value
         or any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
     ):
@@ -343,6 +344,16 @@ class _WindowsPathAccess:
         self.root_path = ntpath.normpath(root.path)
 
     @staticmethod
+    def _native_path(path: str) -> str:
+        # Internal long-path prefix: caller input still must be a canonical
+        # drive-rooted path or a validated relative path.
+        if path.startswith("\\\\?\\"):
+            return path
+        if path.startswith("\\\\"):
+            return "\\\\?\\UNC\\" + path[2:]
+        return "\\\\?\\" + ntpath.abspath(path)
+
+    @staticmethod
     def _raise_last_error(action: str) -> None:
         error = ctypes.get_last_error()
         if error in (2, 3):
@@ -363,7 +374,7 @@ class _WindowsPathAccess:
         share_mode: int = FILE_SHARE_READ | FILE_SHARE_WRITE,
     ):
         handle = _KERNEL32.CreateFileW(
-            path,
+            _WindowsPathAccess._native_path(path),
             access,
             share_mode,
             None,
@@ -568,8 +579,10 @@ class _WindowsPathAccess:
                 raise RFSException("NOT_DIRECTORY", "list target is not a directory")
             items = []
             try:
-                with os.scandir(path) as iterator:
+                with os.scandir(self._native_path(path)) as iterator:
                     for entry in iterator:
+                        if entry.name.startswith(".__airbridge_rfs_"):
+                            continue
                         try:
                             child_handle = self._open_handle(
                                 entry.path, FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS
@@ -775,7 +788,7 @@ class _WindowsPathAccess:
         parts = validate_relative_path(relative_path, allow_root=False)
         with self._parent_chain(parts[:-1]) as (_, parent_path, _, _, _):
             path = ntpath.join(parent_path, parts[-1])
-            if not _KERNEL32.CreateDirectoryW(path, None):
+            if not _KERNEL32.CreateDirectoryW(self._native_path(path), None):
                 self._raise_last_error("CreateDirectoryW")
         return {"success": True}
 
