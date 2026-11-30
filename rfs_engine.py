@@ -543,7 +543,7 @@ class _WindowsPathAccess:
                             current, root_final=root_final, access=component_access
                         )
                     except RFSException as exc:
-                        if exc.code == "NOT_FOUND" and missing_code != "NOT_FOUND":
+                        if exc.code in ("NOT_FOUND", "NOT_DIRECTORY") and missing_code != "NOT_FOUND":
                             raise RFSException(
                                 missing_code, "parent directory does not exist"
                             ) from exc
@@ -1043,6 +1043,10 @@ class _WindowsPathAccess:
                         current, root_final=root_final
                     )
                 except RFSException as exc:
+                    if exc.code == "NOT_DIRECTORY":
+                        if is_target:
+                            raise RFSException("ALREADY_EXISTS", "path already exists") from exc
+                        raise RFSException("PARENT_NOT_FOUND", "parent path is not a directory") from exc
                     if exc.code != "NOT_FOUND":
                         raise
                     if not is_target and not parents:
