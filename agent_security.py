@@ -452,6 +452,24 @@ class AgentSecurityStore:
             except sqlite3.IntegrityError as exc:
                 raise AgentSecurityError("request_id already has an owner") from exc
 
+    def owns_request(self, request_id: str, agent_id: str) -> bool:
+        """Check exact ownership without honoring request.read:any.
+
+        RFS retries and mutations must remain bound to the original Agent even
+        when another principal has broad read-only request visibility.
+        """
+        normalized_agent = self._validate_agent_id(agent_id)
+        try:
+            normalized_request = str(uuid.UUID(request_id))
+        except (ValueError, TypeError, AttributeError):
+            return False
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT agent_id FROM agent_request_owners WHERE request_id = ?",
+                (normalized_request,),
+            ).fetchone()
+        return row is not None and row["agent_id"] == normalized_agent
+
     def release_request_owner(self, request_id: str, agent_id: str) -> bool:
         """Remove an owner binding only when the matching request was not submitted."""
         normalized_agent = self._validate_agent_id(agent_id)
