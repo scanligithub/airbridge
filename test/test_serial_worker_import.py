@@ -23,6 +23,7 @@ class SerialWorkerImportIsolationTests(unittest.TestCase):
                 for name in sys.modules
             )
             assert "airbridge_app" not in sys.modules
+            assert "airbridge_ui" not in sys.modules
             """
         )
         result = subprocess.run(
