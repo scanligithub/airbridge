@@ -172,6 +172,24 @@ def create_server(gateway: AirBridgeGateway | None = None) -> MCPServer:
             length=length,
         )
 
+    @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+    def airbridge_artifact_upload_roots() -> dict[str, Any]:
+        """List validated Host-A staging roots permitted as upload sources.
+
+        Requires artifact.upload. Returns local_root_id and safe metadata only;
+        this tool does not read, transfer, or upload any file.
+        """
+        return service.artifact_upload_roots()
+
+    @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+    def airbridge_artifact_download_roots() -> dict[str, Any]:
+        """List validated Host-A staging roots permitted as download targets.
+
+        Requires artifact.download. Returns local_root_id and safe metadata only;
+        this tool does not create, write, or download any file.
+        """
+        return service.artifact_download_roots()
+
     return server
 
 
