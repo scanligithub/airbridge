@@ -365,6 +365,21 @@ P2-03 应评估并采用适当的 Win32 原生句柄路径：
 - 删除前检查对象类型、链接/reparse 属性、root 边界和审计上下文。
 - 大规模递归删除需设置项目级对象数/深度/时间上限，并支持可审计的拒绝结果；不提供隐式“强制删除”。
 
+### 6.7 Host A 本地 Artifact Staging Root
+
+Artifact-RFS 是双端文件访问能力，安全模型不能只约束 Host B。Host A 上发起 MCP/Agent 请求的本地源文件（上传）和本地目标文件（下载）也必须经过受控根目录。
+
+- Host A 配置独立的本地 Artifact Staging Root Registry；每个条目使用稳定 `local_root_id` 和相对路径。Registry 只能由 Host A 本机管理员通过本机受信任管理方式配置，远程 API/MCP 只允许读取经授权的非敏感元数据，严禁远程动态注册、删除或重映射。
+- MCP/Agent 不得向 `TRANSFER_CREATE` 传入 Host A 任意绝对路径、盘符、UNC 或设备路径。上传源路径必须是 `local_root_id + relative_path`；下载目标路径也必须是 `local_root_id + relative_path`。
+- 上传方向：Host A 从本地受控 staging root 读取源文件，Host B 向 Host B 的 `root_id + relative_path` 写入。下载方向：Host B 从其受控 `root_id + relative_path` 读取，Host A 仅向本地受控 staging root 写入。
+- Staging root 应由管理员显式选择并限制用途；不得默认将用户配置目录、整个用户 Profile 或磁盘根目录暴露给 Agent。建议使用独立的专用工作目录，而不是复用 AirBridge 程序控制目录。
+- 明确拒绝访问 `%LOCALAPPDATA%\\AirBridge\\` 控制与安全目录及其所有后代，包括 `gateway.json`、`agent_security.sqlite3`、`gateway_audit.sqlite3`、凭据/密钥材料、运行配置、日志和更新/启动脚本。即使本地配置误把这些位置登记为 staging root，也必须由独立 deny rule 拦截；不得因 root 注册而覆盖该拒绝规则。
+- Host A 本地 root 的读/写策略按传输方向分离：上传只需被授权的源文件读取能力，下载只需被授权的目标目录写入能力；不得把一次上传授权扩大为任意本地读取，或把下载授权扩大为控制目录写入。
+- Host A 路径解析应采用与 Host B 同等级别的 traversal、符号链接/Junction/reparse point、UNC、设备路径、ADS、路径规范化及 TOCTOU 防护。上传应从经验证的文件句柄读取并校验源文件身份/大小；下载应在受控目录内写临时文件，校验 SHA-256 后原子提交。
+- Host A 和 Host B 的 Root Registry 分别由各自本机管理员管理；同一 AirBridge.exe 不意味着两台主机共享根目录配置或信任边界。Host A 的绝对路径和敏感控制目录结构不得泄漏到 Host B 或 MCP 响应。
+
+P2-03 的路径安全工作必须同时覆盖 Host A staging roots 与 Host B RFS roots；P2-04 的 Artifact Worker 必须按传输方向分别解析并验证本地源端和目标端。
+
 ---
 
 ## 7. RFS 通用原语与 MCP 工具
@@ -377,10 +392,14 @@ P2-03 应评估并采用适当的 Win32 原生句柄路径：
 - `stat(root_id, relative_path)`
 - `list(root_id, relative_path, cursor?, limit?)`
 - `read(root_id, relative_path, offset?, length?, encoding?)`
-- `write(root_id, relative_path, content, mode, expected_version?)`
-- `mkdir(root_id, relative_path, parents?)`
-- `move(root_id, source_relative_path, destination_relative_path, expected_version?)`
-- `delete(root_id, relative_path, recursive=false)`
+- `write(root_id, relative_path, content, request_id, mode="create", expected_version=None)`
+- `mkdir(root_id, relative_path, request_id, parents=false)`
+- `move(root_id, source_relative_path, destination_relative_path, request_id, expected_version=None)`
+- `delete(root_id, relative_path, request_id, recursive=false)`
+
+上述修改原语必须显式携带调用方生成并规范化的 UUID `request_id`；相同 request_id 与相同规范化 payload 返回原操作记录，相同 request_id 与不同 payload 必须拒绝并审计。参数名和可选参数默认值是接口提案，最终以 P2-02 契约测试定稿。
+
+`move` 只允许在同一个 `root_id` 内移动/重命名；不支持跨 `root_id` 移动。跨 root 的文件搬运必须作为独立 Artifact-RFS 传输执行，并分别检查源 root 读取与目标 root 写入权限、内容完整性和目标冲突策略，不得通过单一 move 操作绕过两个 root 的权限边界。
 
 每个修改操作应支持 request_id、幂等校验和审计。对于大文件 read/write，RFS 原语只负责元数据或受限小内容；大文件必须走 Artifact-RFS，不能把完整文件 Base64 塞进一次 MCP JSON 请求。
 
@@ -418,7 +437,8 @@ Artifact-RFS 的命名、版本协商和消息 envelope 应显式标识协议族
 - 受理后由服务端生成 transfer_id，并返回 `ACCEPTED + transfer_id`。
 - request_id 负责逻辑操作关联、去重和结果回查。
 - transfer_id 负责分片、窗口、进度、取消、恢复和清理。
-- 一个 transfer_id 绑定唯一的方向、root_id、相对路径、预期大小、SHA-256、所有者、创建请求和策略快照。
+- 一个 transfer_id 绑定唯一的方向、Host B 端 `root_id + relative_path`、Host A 端 `local_root_id + relative_path`（仅在相应方向适用）、预期大小、SHA-256、所有者、创建请求和策略快照。
+- Host A 本地端点只由 Host A Worker 使用；不向远端或 MCP 响应泄漏 Host A 绝对路径。Host B 只接收其执行所必需的远端 root/path 信息。
 - transfer_id 不允许跨 Agent 或跨 root 复用；所有状态查询/取消必须做请求所有权与 scope 检查。
 
 ### 8.3 传输创建与控制
@@ -648,6 +668,8 @@ MCP Gateway 和 HTTP API 对外始终遵循第 3.3 节 JSON Schema；Python Prov
 | 威胁 | 风险 | 设计缓解 |
 |---|---|---|
 | 路径穿越/绝对路径注入 | 越权读写 Host B 文件 | root_id + relative_path；服务端规范化和句柄边界验证 |
+| Host A 本地任意路径注入 | Agent 读取 Host A 敏感文件或覆盖 Gateway/安全数据库/启动脚本 | local_root_id + relative_path；禁止 MCP 提供绝对路径；本机管理员配置 staging roots；控制/安全目录独立硬拒绝 |
+| Host A / Host B staging root 逃逸 | 上传源或下载目标通过链接/重解析点越界 | 两端分别执行 reparse point 检查、句柄最终路径验证、TOCTOU 防护和 fail closed |
 | 符号链接/Junction/挂载点逃逸 | 跳出受控 root | reparse point 检查、句柄最终路径验证、fail closed |
 | TOCTOU | 检查后路径被替换 | 句柄级验证、受控打开/替换、竞态测试 |
 | Root Registry 远程篡改 | 将受控 root 映射到敏感目录 | Registry 仅本机管理员配置；远程 API/MCP 只读 |
@@ -666,7 +688,9 @@ MCP Gateway 和 HTTP API 对外始终遵循第 3.3 节 JSON Schema；Python Prov
 
 ### 14.1 配置权威与权限边界
 
-Root Registry 是本机管理员配置，不得由 Agent Token scope 或 MCP Tool 授予远程变更能力。远端身份只能决定“能否使用已配置的 root”，不能决定“root 指向哪里”。
+Host A Local Artifact Staging Root Registry 与 Host B RFS Root Registry 均为各自本机管理员配置，不得由 Agent Token scope 或 MCP Tool 授予远程变更能力。远端身份只能决定“能否使用已配置的 root”，不能决定“root 指向哪里”。两端注册表分别维护、分别授权，不共享绝对路径。
+
+Host A 的 `%LOCALAPPDATA%\\AirBridge\\` 是保留的控制/安全目录，必须由路径策略硬拒绝；不得将其任何子目录登记为 Artifact staging root。即使 staging root 配置出错，也不能覆盖该 deny rule。
 
 ### 14.2 日志与审计
 
@@ -711,8 +735,9 @@ Root Registry 是本机管理员配置，不得由 Agent Token scope 或 MCP Too
 
 范围：
 
-- Host B 本机 Root Registry 配置与只读发现。
-- root_id + relative_path 解析、Windows 路径/设备名/reparse point/UNC/traversal 防护。
+- Host B 本机 RFS Root Registry 与 Host A 本机 Artifact Staging Root Registry 的独立配置及只读发现。
+- 两端分别实施 `root_id/local_root_id + relative_path` 解析、Windows 路径/设备名/reparse point/UNC/traversal 防护。
+- Host A `%LOCALAPPDATA%\\AirBridge\\` 控制与安全目录及其后代硬拒绝。
 - 句柄级边界验证与 TOCTOU 缓解。
 - RFS CRUD 原语、UUID request_id、去重、状态/结果语义。
 - 细粒度 scopes、所有权、审计和 MCP 工具。
@@ -720,8 +745,9 @@ Root Registry 是本机管理员配置，不得由 Agent Token scope 或 MCP Too
 
 准出：
 
-- 路径穿越、符号链接/Junction、UNC、设备路径、ADS、大小写/尾随点空格、竞态和删除边界负向测试通过。
-- 新 MCP RFS 无法接受任意绝对路径。
+- Host A / Host B 两端的路径穿越、符号链接/Junction、UNC、设备路径、ADS、大小写/尾随点空格、竞态和删除边界负向测试通过。
+- Host A `%LOCALAPPDATA%\\AirBridge\\` 及其后代在 staging root 配置正确或错误时均无法被 Artifact 读取或覆盖。
+- 新 MCP RFS / Artifact-RFS 无法接受任意 Host A 或 Host B 绝对路径。
 - 未授权 root / 操作 scope 一律拒绝并审计。
 - `fs.delete` 默认非递归；递归删除需独立 scope。
 - 真实 Windows CI 覆盖必要原生路径行为；无法由 Hosted CI 证明的部分列入 Host B 实机验收清单。
@@ -800,9 +826,10 @@ MCP STDIO 只传递任务创建和控制元数据，不逐片承载 Artifact 内
 
 - [ ] 第 3 章：Python dataclass 与 MCP/HTTP JSON Schema 是否分层清晰，字段兼容策略是否可接受。
 - [ ] 第 4–5 章：request_id / task_id / transfer_id 责任及七态/三态映射是否准确。
-- [ ] 第 6 章：Root Registry 本机配置权威、Windows 路径安全和 TOCTOU 要求是否可实施。
+- [ ] 第 6 章：Host A 本地 Artifact Staging Root 与 Host B RFS Root Registry 的双端路径安全、控制/安全目录硬拒绝、Windows 路径安全和 TOCTOU 要求是否可实施。
 - [ ] 第 6 / 13 章：新 root_id RFS 与旧绝对路径 GUI API 的兼容边界是否明确。
-- [ ] 第 8 章：Artifact-RFS 独立协议族、SHA-256、恢复和 Worker 生命周期是否完整。
+- [ ] 第 7 章：RFS 修改原语的 request_id 显式参数及 move 禁止跨 root 约定是否清晰。
+- [ ] 第 8 章：Artifact-RFS 独立协议族、双端 staging root、SHA-256、恢复和 Worker 生命周期是否完整。
 - [ ] 第 9 章：McpStdioClient 锁、后台数据面、高优先级取消和 serial.write() 边界是否准确。
 - [ ] 第 11 章：是否接受 Phase 2 只增加 Artifact 专用 TRANSFER_STATUS，通用 REQUEST_STATUS 留 Phase 3。
 - [ ] 第 12 / 14 章：MCP 工具、Scope、Root Registry 和威胁模型是否足够严格。
