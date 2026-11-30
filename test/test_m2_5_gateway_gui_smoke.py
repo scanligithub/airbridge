@@ -90,6 +90,9 @@ class GatewayGuiSmokeTests(unittest.TestCase):
             airbridge_ui.AntigravityIPCServer,
         )
         self.assertTrue(callable(airbridge_app.run_gui))
+        with patch.object(airbridge_app, "_run_gui", return_value=23) as launcher:
+            self.assertEqual(airbridge_app.run_gui(), 23)
+            launcher.assert_called_once_with()
 
     @unittest.skipUnless(os.name == "nt", "Credential Manager GUI controls require Windows")
     def test_agent_credential_buttons_require_registry_and_vault(self):
@@ -204,7 +207,6 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                     )
                 finally:
                     window.close()
-
 
     def test_legacy_opencode_adapter_is_offered_for_explicit_migration(self):
         with tempfile.TemporaryDirectory(prefix="airbridge-gateway-legacy-opencode-") as temp:

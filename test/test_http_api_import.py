@@ -10,19 +10,19 @@ from pathlib import Path
 
 
 class HttpApiImportIsolationTests(unittest.TestCase):
-    def test_import_does_not_load_qt_or_airbridge_app(self):
+    def test_import_does_not_load_qt_or_gui_modules(self):
         child_code = textwrap.dedent(
             """
             import sys
             import http_api
 
             assert "http_api" in sys.modules
-            assert "PySide6" not in sys.modules
             assert not any(
                 name == "PySide6" or name.startswith("PySide6.")
                 for name in sys.modules
             )
-            assert "airbridge_app" not in sys.modules
+            for module_name in ("airbridge_app", "airbridge_ui", "airbridge_gui"):
+                assert module_name not in sys.modules, module_name
             """
         )
         result = subprocess.run(
