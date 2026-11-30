@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -123,6 +124,51 @@ class AgentSecurityStoreTests(unittest.TestCase):
         ):
             with self.subTest(scope=scope):
                 self.assertFalse(legacy.allows(scope))
+
+    def test_rfs_request_contract_binds_owner_operation_and_payload(self):
+        request_id = "913c8b98-dcdf-48d7-9b68-2d17aebd688a"
+        digest = hashlib.sha256(b'{"root_id":"workspace"}').hexdigest()
+
+        self.assertTrue(
+            self.store.bind_rfs_request_contract(
+                request_id, "rfs-agent", "roots_list", digest
+            )
+        )
+        self.assertFalse(
+            self.store.bind_rfs_request_contract(
+                request_id, "rfs-agent", "roots_list", digest
+            )
+        )
+        self.assertTrue(self.store.owns_request(request_id, "rfs-agent"))
+
+        with self.assertRaisesRegex(AgentSecurityError, "REQUEST_ID_CONFLICT"):
+            self.store.bind_rfs_request_contract(
+                request_id,
+                "rfs-agent",
+                "stat",
+                digest,
+            )
+        different_digest = hashlib.sha256(b'{"root_id":"other"}').hexdigest()
+        with self.assertRaisesRegex(AgentSecurityError, "REQUEST_ID_CONFLICT"):
+            self.store.bind_rfs_request_contract(
+                request_id,
+                "rfs-agent",
+                "roots_list",
+                different_digest,
+            )
+        with self.assertRaises(AgentAuthorizationError):
+            self.store.bind_rfs_request_contract(
+                request_id, "other-agent", "roots_list", digest
+            )
+
+    def test_rfs_contract_fails_closed_when_request_uuid_has_legacy_owner(self):
+        request_id = "1c087bba-7022-48c5-a52a-3a9d5bcff005"
+        self.store.bind_request_owner(request_id, "existing-agent")
+        digest = hashlib.sha256(b"{}").hexdigest()
+        with self.assertRaisesRegex(AgentSecurityError, "REQUEST_ID_CONFLICT"):
+            self.store.bind_rfs_request_contract(
+                request_id, "existing-agent", "roots_list", digest
+            )
 
     def test_request_status_is_scoped_to_owning_agent(self):
         a = self.store.issue_token("antigravity", ["request.read"])
