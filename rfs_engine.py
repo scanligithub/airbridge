@@ -1,0 +1,855 @@
+# rfs_engine.py
+# -*- coding: utf-8 -*-
+"""Host-local, root-scoped RFS with Windows handle-based path validation.
+
+The legacy FSEngine remains intentionally separate. This module accepts only
+root_id + relative_path and never accepts an Agent-supplied absolute path.
+"""
+from __future__ import annotations
+
+import base64
+import ctypes
+import json
+import ntpath
+import os
+import re
+import sys
+import time
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
+
+
+MAX_RFS_IO_BYTES = 40 * 1024
+DEFAULT_PAGE_SIZE = 100
+MAX_PAGE_SIZE = 200
+ROOTS_REGISTRY_KEY = r"SOFTWARE\AirBridge\RFS"
+ROOTS_REGISTRY_VALUE = "RootsJson"
+
+RFS_OPERATIONS = frozenset({
+    "stat", "list", "read", "write", "mkdir", "move", "delete",
+})
+ROOT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+RESERVED_WINDOWS_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+
+
+class RFSException(ValueError):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+    def as_error(self) -> Dict[str, str]:
+        return {"code": self.code, "message": self.message}
+
+
+@dataclass(frozen=True)
+class RootConfig:
+    root_id: str
+    path: str
+    enabled: bool
+    allowed_ops: Tuple[str, ...]
+    max_read_bytes: int = MAX_RFS_IO_BYTES
+    max_write_bytes: int = MAX_RFS_IO_BYTES
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> "RootConfig":
+        if not isinstance(value, Mapping):
+            raise RFSException("ROOT_REGISTRY_INVALID", "each root entry must be an object")
+        root_id = value.get("root_id")
+        if not isinstance(root_id, str) or not ROOT_ID_RE.fullmatch(root_id):
+            raise RFSException("ROOT_REGISTRY_INVALID", "root_id has an invalid format")
+        path = value.get("path")
+        if not isinstance(path, str) or not path.strip():
+            raise RFSException("ROOT_REGISTRY_INVALID", f"root {root_id!r} has no path")
+        supplied_path = path.strip()
+        drive, raw_tail = ntpath.splitdrive(supplied_path)
+        if any(part == ".." for part in raw_tail.split("\\")):
+            raise RFSException("ROOT_PATH_INVALID", "registered root path cannot contain parent traversal")
+        path = ntpath.normpath(supplied_path)
+        drive, tail = ntpath.splitdrive(path)
+        if (
+            not ntpath.isabs(path)
+            or not re.fullmatch(r"[A-Za-z]:", drive)
+            or path.startswith(("\\\\", "\\?\\", "\\.\\"))
+            or any(ord(ch) < 32 for ch in path)
+        ):
+            raise RFSException(
+                "ROOT_PATH_INVALID",
+                "registered roots must be absolute local drive paths (UNC/device paths are denied)",
+            )
+        if tail and tail != "\\" and any(part in ("", ".", "..") for part in tail.split("\\")[1:]):
+            raise RFSException("ROOT_PATH_INVALID", "registered root path is not canonical")
+        enabled = value.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise RFSException("ROOT_REGISTRY_INVALID", "enabled must be a boolean")
+        allowed = value.get("allowed_ops", [])
+        if not isinstance(allowed, list) or any(
+            not isinstance(item, str) or item not in RFS_OPERATIONS for item in allowed
+        ):
+            raise RFSException("ROOT_REGISTRY_INVALID", "allowed_ops contains an unknown operation")
+        read_limit = value.get("max_read_bytes", MAX_RFS_IO_BYTES)
+        write_limit = value.get("max_write_bytes", MAX_RFS_IO_BYTES)
+        for name, limit in (("max_read_bytes", read_limit), ("max_write_bytes", write_limit)):
+            if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_RFS_IO_BYTES:
+                raise RFSException(
+                    "ROOT_REGISTRY_INVALID",
+                    f"{name} must be between 1 and {MAX_RFS_IO_BYTES}",
+                )
+        return cls(
+            root_id=root_id,
+            path=path,
+            enabled=enabled,
+            allowed_ops=tuple(sorted(set(allowed))),
+            max_read_bytes=read_limit,
+            max_write_bytes=write_limit,
+        )
+
+
+class RootRegistry:
+    """Read-only view of the locally administered HKLM Root Registry."""
+
+    def __init__(self, roots: Iterable[Mapping[str, Any]] = ()):
+        parsed: Dict[str, RootConfig] = {}
+        for raw in roots:
+            root = RootConfig.from_mapping(raw)
+            if root.root_id in parsed:
+                raise RFSException(
+                    "ROOT_REGISTRY_INVALID", f"duplicate root_id: {root.root_id}"
+                )
+            parsed[root.root_id] = root
+        self._roots = parsed
+
+    @classmethod
+    def from_machine_registry(cls) -> "RootRegistry":
+        if os.name != "nt":
+            raise RFSException(
+                "ROOT_REGISTRY_UNAVAILABLE",
+                "the machine Root Registry is available only on Windows",
+            )
+        try:
+            import winreg
+            access = winreg.KEY_READ | getattr(winreg, "KEY_WOW64_64KEY", 0)
+            with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE, ROOTS_REGISTRY_KEY, 0, access
+            ) as key:
+                raw, value_type = winreg.QueryValueEx(key, ROOTS_REGISTRY_VALUE)
+            if value_type != winreg.REG_SZ or not isinstance(raw, str):
+                raise RFSException(
+                    "ROOT_REGISTRY_INVALID", "RootsJson must be an HKLM REG_SZ value"
+                )
+            document = json.loads(raw)
+            if not isinstance(document, dict) or document.get("version") != 1:
+                raise RFSException(
+                    "ROOT_REGISTRY_INVALID", "Root Registry JSON version must be 1"
+                )
+            roots = document.get("roots")
+            if not isinstance(roots, list):
+                raise RFSException(
+                    "ROOT_REGISTRY_INVALID", "Root Registry JSON must contain a roots array"
+                )
+            return cls(roots)
+        except RFSException:
+            raise
+        except Exception as exc:
+            raise RFSException(
+                "ROOT_REGISTRY_UNAVAILABLE",
+                f"cannot read HKLM\\{ROOTS_REGISTRY_KEY}\\{ROOTS_REGISTRY_VALUE}: {exc}",
+            ) from exc
+
+    def list_roots(self) -> List[Dict[str, Any]]:
+        return [
+            {
+                "root_id": root.root_id,
+                "enabled": root.enabled,
+                "allowed_ops": list(root.allowed_ops),
+                "max_read_bytes": root.max_read_bytes,
+                "max_write_bytes": root.max_write_bytes,
+            }
+            for root in sorted(self._roots.values(), key=lambda item: item.root_id)
+            if root.enabled
+        ]
+
+    def get(self, root_id: Any) -> RootConfig:
+        if not isinstance(root_id, str) or not root_id:
+            raise RFSException("ROOT_ID_REQUIRED", "root_id is required")
+        root = self._roots.get(root_id)
+        if root is None or not root.enabled:
+            raise RFSException("ROOT_NOT_FOUND", "root_id is unknown or disabled")
+        return root
+
+
+def validate_relative_path(value: Any, allow_root: bool = True) -> Tuple[str, ...]:
+    """Validate API paths before any host path is constructed."""
+    if not isinstance(value, str):
+        raise RFSException("INVALID_PATH", "relative_path must be a string")
+    if value == "":
+        if allow_root:
+            return ()
+        raise RFSException("INVALID_PATH", "the root itself cannot be modified")
+    if (
+        value.startswith(("/", "\\\\"))
+        or "\\" in value
+        or ":" in value
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+    ):
+        raise RFSException(
+            "INVALID_PATH",
+            "absolute paths, backslashes, drive/ADS syntax, and control characters are denied",
+        )
+    parts = value.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise RFSException("INVALID_PATH", "empty, dot, and parent path segments are denied")
+    for part in parts:
+        if part.endswith((".", " ")):
+            raise RFSException("INVALID_PATH", "trailing dots and spaces are denied")
+        stem = part.split(".", 1)[0].upper()
+        if stem in RESERVED_WINDOWS_NAMES:
+            raise RFSException("INVALID_PATH", f"reserved Windows device name: {part}")
+        if len(part) > 255:
+            raise RFSException("INVALID_PATH", "path component exceeds 255 characters")
+    if len(value) > 2048:
+        raise RFSException("INVALID_PATH", "relative_path exceeds 2048 characters")
+    return tuple(parts)
+
+
+if os.name == "nt":
+    import msvcrt
+    from ctypes import wintypes
+
+    GENERIC_READ = 0x80000000
+    GENERIC_WRITE = 0x40000000
+    DELETE_ACCESS = 0x00010000
+    FILE_READ_ATTRIBUTES = 0x00000080
+    FILE_SHARE_READ = 0x00000001
+    FILE_SHARE_WRITE = 0x00000002
+    OPEN_EXISTING = 3
+    CREATE_NEW = 1
+    FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+    FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+    FILE_ATTRIBUTE_DIRECTORY = 0x00000010
+    FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
+    DRIVE_FIXED = 3
+    FILE_RENAME_INFO_CLASS = 3
+    FILE_DISPOSITION_INFO_CLASS = 4
+    FILE_BEGIN = 0
+    FILE_END = 2
+
+    class _FILETIME(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+    class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", wintypes.DWORD),
+            ("ftCreationTime", _FILETIME),
+            ("ftLastAccessTime", _FILETIME),
+            ("ftLastWriteTime", _FILETIME),
+            ("dwVolumeSerialNumber", wintypes.DWORD),
+            ("nFileSizeHigh", wintypes.DWORD),
+            ("nFileSizeLow", wintypes.DWORD),
+            ("nNumberOfLinks", wintypes.DWORD),
+            ("nFileIndexHigh", wintypes.DWORD),
+            ("nFileIndexLow", wintypes.DWORD),
+        ]
+
+    class _FILE_RENAME_INFO_HEAD(ctypes.Structure):
+        _fields_ = [
+            ("ReplaceIfExists", wintypes.BOOLEAN),
+            ("RootDirectory", wintypes.HANDLE),
+            ("FileNameLength", wintypes.DWORD),
+        ]
+
+    class _FILE_DISPOSITION_INFO(ctypes.Structure):
+        _fields_ = [("DeleteFile", wintypes.BOOLEAN)]
+
+    _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    _KERNEL32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _KERNEL32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    _KERNEL32.CreateFileW.restype = wintypes.HANDLE
+    _KERNEL32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _KERNEL32.CloseHandle.restype = wintypes.BOOL
+    _KERNEL32.GetCurrentProcess.restype = wintypes.HANDLE
+    _KERNEL32.DuplicateHandle.argtypes = [
+        wintypes.HANDLE, wintypes.HANDLE, wintypes.HANDLE,
+        ctypes.POINTER(wintypes.HANDLE), wintypes.DWORD, wintypes.BOOL, wintypes.DWORD,
+    ]
+    _KERNEL32.DuplicateHandle.restype = wintypes.BOOL
+    _KERNEL32.GetFileInformationByHandle.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION)
+    ]
+    _KERNEL32.GetFileInformationByHandle.restype = wintypes.BOOL
+    _KERNEL32.GetFinalPathNameByHandleW.argtypes = [
+        wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD
+    ]
+    _KERNEL32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+    _KERNEL32.GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
+    _KERNEL32.GetDriveTypeW.restype = wintypes.UINT
+    _KERNEL32.CreateDirectoryW.argtypes = [wintypes.LPCWSTR, wintypes.LPVOID]
+    _KERNEL32.CreateDirectoryW.restype = wintypes.BOOL
+    _KERNEL32.SetFileInformationByHandle.argtypes = [
+        wintypes.HANDLE, wintypes.INT, wintypes.LPVOID, wintypes.DWORD
+    ]
+    _KERNEL32.SetFileInformationByHandle.restype = wintypes.BOOL
+    _KERNEL32.SetFilePointerEx.argtypes = [
+        wintypes.HANDLE, ctypes.c_longlong, ctypes.POINTER(ctypes.c_longlong), wintypes.DWORD
+    ]
+    _KERNEL32.SetFilePointerEx.restype = wintypes.BOOL
+    _KERNEL32.SetEndOfFile.argtypes = [wintypes.HANDLE]
+    _KERNEL32.SetEndOfFile.restype = wintypes.BOOL
+
+
+class _WindowsPathAccess:
+    """Windows path access that holds validated directory handles open.
+
+    Every component is opened with OPEN_REPARSE_POINT. Parent handles omit
+    FILE_SHARE_DELETE so checked directories cannot be renamed/replaced while
+    an operation is in progress. File contents are read/written through the
+    exact validated HANDLE, not by reopening the checked pathname.
+    """
+
+    def __init__(self, root: RootConfig):
+        if os.name != "nt":
+            raise RFSException("PLATFORM_UNSUPPORTED", "secure RFS path access requires Windows")
+        self.root = root
+        self.root_path = ntpath.normpath(root.path)
+
+    @staticmethod
+    def _raise_last_error(action: str) -> None:
+        error = ctypes.get_last_error()
+        if error in (2, 3):
+            code = "NOT_FOUND"
+        elif error == 5:
+            code = "ACCESS_DENIED"
+        elif error in (80, 183):
+            code = "ALREADY_EXISTS"
+        elif error == 32:
+            code = "PATH_IN_USE"
+        else:
+            code = "WINDOWS_IO_ERROR"
+        raise RFSException(code, f"{action} failed (WinError {error})")
+
+    @staticmethod
+    def _open_handle(path: str, access: int, flags: int, creation: int = OPEN_EXISTING):
+        handle = _KERNEL32.CreateFileW(
+            path,
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            creation,
+            flags | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+        if handle == _INVALID_HANDLE_VALUE or handle is None:
+            _WindowsPathAccess._raise_last_error(f"open {path}")
+        return handle
+
+    @staticmethod
+    def _close(handle) -> None:
+        if handle not in (None, _INVALID_HANDLE_VALUE):
+            _KERNEL32.CloseHandle(handle)
+
+    @staticmethod
+    def _info(handle) -> _BY_HANDLE_FILE_INFORMATION:
+        info = _BY_HANDLE_FILE_INFORMATION()
+        if not _KERNEL32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+            _WindowsPathAccess._raise_last_error("GetFileInformationByHandle")
+        return info
+
+    @staticmethod
+    def _final_path(handle) -> str:
+        buffer = ctypes.create_unicode_buffer(32768)
+        length = _KERNEL32.GetFinalPathNameByHandleW(handle, buffer, len(buffer), 0)
+        if not length or length >= len(buffer):
+            _WindowsPathAccess._raise_last_error("GetFinalPathNameByHandleW")
+        value = buffer.value
+        if value.startswith("\\\\?\\UNC\\"):
+            value = "\\\\" + value[8:]
+        elif value.startswith("\\\\?\\"):
+            value = value[4:]
+        return ntpath.normcase(ntpath.normpath(value))
+
+    @staticmethod
+    def _identity(info: _BY_HANDLE_FILE_INFORMATION) -> Tuple[int, int, int]:
+        index = (int(info.nFileIndexHigh) << 32) | int(info.nFileIndexLow)
+        return int(info.dwVolumeSerialNumber), index, int(info.dwFileAttributes)
+
+    @staticmethod
+    def _contained(root_final: str, target_final: str) -> bool:
+        try:
+            return ntpath.commonpath((root_final, target_final)) == root_final
+        except ValueError:
+            return False
+
+    def _open_directory(self, path: str, root_final: Optional[str] = None):
+        handle = self._open_handle(path, FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS)
+        try:
+            info = self._info(handle)
+            if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT:
+                raise RFSException(
+                    "REPARSE_POINT_DENIED", f"reparse point component is denied: {path}"
+                )
+            if not info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY:
+                raise RFSException("NOT_DIRECTORY", f"path component is not a directory: {path}")
+            final = self._final_path(handle)
+            if root_final is not None and not self._contained(root_final, final):
+                raise RFSException(
+                    "PATH_ESCAPE_DENIED", "resolved directory is outside the registered root"
+                )
+            return handle, info, final
+        except Exception:
+            self._close(handle)
+            raise
+
+    @contextmanager
+    def _root_chain(self):
+        drive, tail = ntpath.splitdrive(self.root_path)
+        if not re.fullmatch(r"[A-Za-z]:", drive):
+            raise RFSException("ROOT_PATH_INVALID", "root must be on a local drive")
+        drive_root = drive + "\\"
+        if _KERNEL32.GetDriveTypeW(drive_root) != DRIVE_FIXED:
+            raise RFSException("ROOT_DRIVE_DENIED", "only fixed local drives can be registered as RFS roots")
+        handles = []
+        try:
+            current = drive_root
+            handle, _, _ = self._open_directory(current)
+            handles.append(handle)
+            for component in [part for part in tail.split("\\") if part]:
+                current = ntpath.join(current, component)
+                handle, _, _ = self._open_directory(current)
+                handles.append(handle)
+            root_handle = handles[-1]
+            root_final = self._final_path(root_handle)
+            registered = ntpath.normcase(ntpath.normpath(self.root_path))
+            if root_final != registered:
+                raise RFSException(
+                    "ROOT_PATH_MISMATCH",
+                    "registered root path does not match its handle-resolved path",
+                )
+            yield handles, current, root_handle, root_final
+        finally:
+            for handle in reversed(handles):
+                self._close(handle)
+
+    @contextmanager
+    def _parent_chain(self, parent_parts: Sequence[str]):
+        with self._root_chain() as (handles, root_path, root_handle, root_final):
+            current = root_path
+            for component in parent_parts:
+                current = ntpath.join(current, component)
+                handle, _, _ = self._open_directory(current, root_final=root_final)
+                handles.append(handle)
+            yield handles, current, handles[-1], root_final
+
+    @contextmanager
+    def _target(self, parts: Sequence[str], access: int = FILE_READ_ATTRIBUTES):
+        if not parts:
+            with self._root_chain() as (handles, path, handle, root_final):
+                yield handle, self._info(handle), path, root_final
+            return
+        with self._parent_chain(parts[:-1]) as (handles, parent_path, parent_handle, root_final):
+            path = ntpath.join(parent_path, parts[-1])
+            handle = self._open_handle(
+                path, access, FILE_FLAG_BACKUP_SEMANTICS
+            )
+            try:
+                info = self._info(handle)
+                if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise RFSException(
+                        "REPARSE_POINT_DENIED", f"reparse point target is denied: {path}"
+                    )
+                final = self._final_path(handle)
+                if not self._contained(root_final, final):
+                    raise RFSException(
+                        "PATH_ESCAPE_DENIED", "resolved target is outside the registered root"
+                    )
+                yield handle, info, path, root_final
+            finally:
+                self._close(handle)
+
+    @staticmethod
+    def _file_object(handle, mode: str):
+        # Duplicate the already-validated handle: _target owns and closes the
+        # original, while the file object owns only this duplicate.
+        current = _KERNEL32.GetCurrentProcess()
+        duplicate = ctypes.c_void_p()
+        if not _KERNEL32.DuplicateHandle(
+            current, handle, current, ctypes.byref(duplicate), 0, False, 0x00000002
+        ):
+            _WindowsPathAccess._raise_last_error("DuplicateHandle")
+        try:
+            fd = msvcrt.open_osfhandle(
+                int(duplicate.value),
+                os.O_BINARY | (os.O_RDONLY if "r" in mode else os.O_WRONLY),
+            )
+        except Exception:
+            _WindowsPathAccess._close(duplicate)
+            raise
+        return os.fdopen(fd, mode)
+
+    @staticmethod
+    def _filetime_seconds(value: _FILETIME) -> float:
+        ticks = (int(value.dwHighDateTime) << 32) | int(value.dwLowDateTime)
+        return max(0.0, ticks / 10_000_000.0 - 11644473600.0)
+
+    def stat(self, relative_path: str) -> Dict[str, Any]:
+        parts = validate_relative_path(relative_path)
+        with self._target(parts) as (handle, info, _, _):
+            is_dir = bool(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            size = 0 if is_dir else (int(info.nFileSizeHigh) << 32) | int(info.nFileSizeLow)
+            return {
+                "success": True,
+                "exists": True,
+                "is_dir": is_dir,
+                "size": size,
+                "mtime": self._filetime_seconds(info.ftLastWriteTime),
+            }
+
+    def list_dir(self, relative_path: str, offset: int, limit: int) -> Dict[str, Any]:
+        parts = validate_relative_path(relative_path)
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise RFSException("INVALID_PAGINATION", "offset must be a non-negative integer")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_PAGE_SIZE:
+            raise RFSException("INVALID_PAGINATION", f"limit must be between 1 and {MAX_PAGE_SIZE}")
+        with self._target(parts) as (handle, info, path, root_final):
+            if not info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY:
+                raise RFSException("NOT_DIRECTORY", "list target is not a directory")
+            items = []
+            try:
+                with os.scandir(path) as iterator:
+                    for entry in iterator:
+                        try:
+                            child_handle = self._open_handle(
+                                entry.path, FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS
+                            )
+                            try:
+                                child_info = self._info(child_handle)
+                                if child_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT:
+                                    continue
+                                child_final = self._final_path(child_handle)
+                                if not self._contained(root_final, child_final):
+                                    continue
+                                is_dir = bool(child_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                                size = 0 if is_dir else (
+                                    (int(child_info.nFileSizeHigh) << 32)
+                                    | int(child_info.nFileSizeLow)
+                                )
+                                items.append({"name": entry.name, "is_dir": is_dir, "size": size})
+                            finally:
+                                self._close(child_handle)
+                        except (OSError, RFSException):
+                            # A concurrently removed or inaccessible entry is omitted.
+                            continue
+            except OSError as exc:
+                raise RFSException("DIRECTORY_READ_FAILED", str(exc)) from exc
+            items.sort(key=lambda item: (not item["is_dir"], item["name"].casefold()))
+            page = items[offset:offset + limit]
+            next_offset = offset + len(page)
+            return {
+                "success": True,
+                "items": page,
+                "offset": offset,
+                "limit": limit,
+                "next_offset": next_offset if next_offset < len(items) else None,
+                "total": len(items),
+            }
+
+    def read_file(self, relative_path: str, max_bytes: int) -> Dict[str, Any]:
+        parts = validate_relative_path(relative_path, allow_root=False)
+        with self._target(parts, GENERIC_READ | FILE_READ_ATTRIBUTES) as (handle, info, _, _):
+            if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY:
+                raise RFSException("IS_DIRECTORY", "read target is a directory")
+            size = (int(info.nFileSizeHigh) << 32) | int(info.nFileSizeLow)
+            if size > max_bytes:
+                raise RFSException(
+                    "SIZE_LIMIT",
+                    f"file is {size} bytes; this RFS read is limited to {max_bytes} bytes",
+                )
+            with self._file_object(handle, "rb") as stream:
+                raw = stream.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                raise RFSException("SIZE_LIMIT", "file grew beyond the RFS read limit")
+            return {
+                "success": True,
+                "size": size,
+                "bytes_read": len(raw),
+                "content_base64": base64.b64encode(raw).decode("ascii"),
+                "encoding": "base64",
+            }
+
+    def write_file(self, relative_path: str, raw: bytes, append: bool, max_bytes: int) -> Dict[str, Any]:
+        parts = validate_relative_path(relative_path, allow_root=False)
+        if len(raw) > max_bytes:
+            raise RFSException("SIZE_LIMIT", f"write exceeds the {max_bytes}-byte RFS limit")
+        with self._parent_chain(parts[:-1]) as (handles, parent_path, parent_handle, root_final):
+            path = ntpath.join(parent_path, parts[-1])
+            try:
+                handle = self._open_handle(
+                    path, GENERIC_WRITE | FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS
+                )
+            except RFSException as exc:
+                if exc.code != "NOT_FOUND":
+                    raise
+                handle = self._open_handle(
+                    path, GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+                    FILE_FLAG_BACKUP_SEMANTICS, CREATE_NEW
+                )
+            transferred = False
+            try:
+                info = self._info(handle)
+                if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise RFSException("REPARSE_POINT_DENIED", "write target is a reparse point")
+                if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY:
+                    raise RFSException("IS_DIRECTORY", "write target is a directory")
+                final = self._final_path(handle)
+                if not self._contained(root_final, final):
+                    raise RFSException("PATH_ESCAPE_DENIED", "write target is outside the registered root")
+                if append:
+                    if not _KERNEL32.SetFilePointerEx(handle, 0, None, FILE_END):
+                        self._raise_last_error("SetFilePointerEx")
+                else:
+                    if not _KERNEL32.SetFilePointerEx(handle, 0, None, FILE_BEGIN):
+                        self._raise_last_error("SetFilePointerEx")
+                    if not _KERNEL32.SetEndOfFile(handle):
+                        self._raise_last_error("SetEndOfFile")
+                stream = self._file_object(handle, "ab" if append else "wb")
+                transferred = True
+                with stream:
+                    stream.write(raw)
+                    stream.flush()
+                return {"success": True, "bytes_written": len(raw), "append": append}
+            finally:
+                if not transferred:
+                    self._close(handle)
+
+    def make_dir(self, relative_path: str) -> Dict[str, Any]:
+        parts = validate_relative_path(relative_path, allow_root=False)
+        with self._parent_chain(parts[:-1]) as (_, parent_path, _, _):
+            path = ntpath.join(parent_path, parts[-1])
+            if not _KERNEL32.CreateDirectoryW(path, None):
+                self._raise_last_error("CreateDirectoryW")
+        return {"success": True}
+
+    def move(self, source_relative_path: str, destination_relative_path: str) -> Dict[str, Any]:
+        source_parts = validate_relative_path(source_relative_path, allow_root=False)
+        destination_parts = validate_relative_path(destination_relative_path, allow_root=False)
+        with self._parent_chain(source_parts[:-1]) as (source_handles, source_parent, _, root_final):
+            source_path = ntpath.join(source_parent, source_parts[-1])
+            source_handle = self._open_handle(
+                source_path, DELETE_ACCESS | FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS
+            )
+            try:
+                source_info = self._info(source_handle)
+                if source_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise RFSException("REPARSE_POINT_DENIED", "move source is a reparse point")
+                source_final = self._final_path(source_handle)
+                if not self._contained(root_final, source_final):
+                    raise RFSException("PATH_ESCAPE_DENIED", "move source is outside the registered root")
+                with self._parent_chain(destination_parts[:-1]) as (_, destination_parent, destination_parent_handle, _):
+                    destination_name = destination_parts[-1]
+                    encoded_name = destination_name.encode("utf-16-le")
+                    offset = _FILE_RENAME_INFO_HEAD.FileNameLength.offset + ctypes.sizeof(wintypes.DWORD)
+                    size = offset + len(encoded_name)
+                    buffer = ctypes.create_string_buffer(size)
+                    head = ctypes.cast(
+                        buffer, ctypes.POINTER(_FILE_RENAME_INFO_HEAD)
+                    ).contents
+                    head.ReplaceIfExists = 0
+                    head.RootDirectory = destination_parent_handle
+                    head.FileNameLength = len(encoded_name)
+                    ctypes.memmove(ctypes.addressof(buffer) + offset, encoded_name, len(encoded_name))
+                    if not _KERNEL32.SetFileInformationByHandle(
+                        source_handle, FILE_RENAME_INFO_CLASS, buffer, size
+                    ):
+                        self._raise_last_error("SetFileInformationByHandle(FileRenameInfo)")
+            finally:
+                self._close(source_handle)
+        return {"success": True}
+
+    def delete(self, relative_path: str) -> Dict[str, Any]:
+        parts = validate_relative_path(relative_path, allow_root=False)
+        with self._target(parts, DELETE_ACCESS | FILE_READ_ATTRIBUTES) as (handle, info, _, _):
+            disposition = _FILE_DISPOSITION_INFO()
+            disposition.DeleteFile = 1
+            if not _KERNEL32.SetFileInformationByHandle(
+                handle, FILE_DISPOSITION_INFO_CLASS,
+                ctypes.byref(disposition), ctypes.sizeof(disposition)
+            ):
+                self._raise_last_error("SetFileInformationByHandle(FileDispositionInfo)")
+        return {"success": True, "recursive": False}
+
+
+class RFSService:
+    """Root-aware RFS primitives. No remote Root Registry mutation is provided."""
+
+    def __init__(self, registry: Optional[RootRegistry] = None):
+        self.registry = registry if registry is not None else RootRegistry.from_machine_registry()
+
+    def _root_and_access(self, root_id: Any, operation: str) -> RootConfig:
+        root = self.registry.get(root_id)
+        if operation not in root.allowed_ops:
+            raise RFSException(
+                "ROOT_OPERATION_DENIED",
+                f"operation {operation!r} is not allowed for root {root.root_id!r}",
+            )
+        return root
+
+    def execute(self, operation: str, arguments: Mapping[str, Any]) -> Dict[str, Any]:
+        try:
+            if operation == "roots_list":
+                return {"success": True, "roots": self.registry.list_roots()}
+            if operation not in RFS_OPERATIONS:
+                raise RFSException("UNSUPPORTED_OPERATION", f"unsupported RFS operation: {operation}")
+            root = self._root_and_access(arguments.get("root_id"), operation)
+            relative_path = arguments.get("relative_path", "")
+            access = _WindowsPathAccess(root)
+            if operation == "stat":
+                return access.stat(relative_path)
+            if operation == "list":
+                return access.list_dir(
+                    relative_path,
+                    arguments.get("offset", 0),
+                    arguments.get("limit", DEFAULT_PAGE_SIZE),
+                )
+            if operation == "read":
+                return access.read_file(relative_path, root.max_read_bytes)
+            if operation == "write":
+                encoded = arguments.get("content_base64")
+                if not isinstance(encoded, str):
+                    raise RFSException("INVALID_CONTENT", "content_base64 must be a string")
+                try:
+                    raw = base64.b64decode(encoded.encode("ascii"), validate=True)
+                except (ValueError, UnicodeEncodeError) as exc:
+                    raise RFSException("INVALID_CONTENT", "content_base64 is invalid") from exc
+                return access.write_file(
+                    relative_path, raw, bool(arguments.get("append", False)), root.max_write_bytes
+                )
+            if operation == "mkdir":
+                return access.make_dir(relative_path)
+            if operation == "move":
+                source = arguments.get("source_relative_path")
+                destination = arguments.get("destination_relative_path")
+                return access.move(source, destination)
+            if operation == "delete":
+                recursive = arguments.get("recursive", False)
+                if recursive is not False:
+                    raise RFSException(
+                        "RECURSIVE_DELETE_DISABLED",
+                        "recursive delete is not implemented by this RFS phase; only empty directories can be deleted",
+                    )
+                return access.delete(relative_path)
+            raise RFSException("UNSUPPORTED_OPERATION", f"unsupported RFS operation: {operation}")
+        except RFSException as exc:
+            return {"success": False, "error": exc.as_error()}
+        except Exception as exc:
+            # A low-level exception can occur after a mutation reached disk;
+            # persist UNKNOWN rather than inviting an unsafe duplicate write.
+            return {
+                "success": False,
+                "request_state": "unknown",
+                "error": {"code": "RFS_INTERNAL_ERROR", "message": str(exc)},
+            }
+
+
+def dispatch_brokered_rfs_request(
+    request: Mapping[str, Any], service: RFSService, broker: Any
+) -> Dict[str, Any]:
+    """Execute or replay one RFS logical operation under its stable UUID.
+
+    req_id is a per-frame waiter key and is intentionally excluded from the
+    broker digest. timeout and request_id are likewise transport/correlation
+    metadata, not operation payload.
+    """
+    transport_id = request.get("req_id", 0)
+    operation = request.get("rfs_action")
+    request_id = request.get("request_id")
+
+    def response(state: str, success: bool, **fields: Any) -> Dict[str, Any]:
+        result = {
+            "req_id": transport_id,
+            "action": "rfs",
+            "request_id": request_id,
+            "request_state": state,
+            "success": success,
+        }
+        result.update(fields)
+        return result
+
+    if not isinstance(operation, str) or not operation:
+        return response("failed", False, error={
+            "code": "INVALID_OPERATION", "message": "rfs_action is required"
+        })
+    if operation != "roots_list" and operation not in RFS_OPERATIONS:
+        return response("failed", False, error={
+            "code": "UNSUPPORTED_OPERATION", "message": f"unsupported RFS operation: {operation}"
+        })
+    try:
+        normalized_id = str(uuid.UUID(request_id))
+    except (ValueError, TypeError, AttributeError):
+        return response("failed", False, error={
+            "code": "INVALID_REQUEST_ID", "message": "request_id must be a UUID string"
+        })
+
+    allowed_arguments = {
+        "roots_list": set(),
+        "stat": {"root_id", "relative_path"},
+        "list": {"root_id", "relative_path", "offset", "limit"},
+        "read": {"root_id", "relative_path"},
+        "write": {"root_id", "relative_path", "content_base64", "append"},
+        "mkdir": {"root_id", "relative_path"},
+        "move": {"root_id", "source_relative_path", "destination_relative_path"},
+        "delete": {"root_id", "relative_path", "recursive"},
+    }[operation]
+    envelope_fields = {"action", "req_id", "request_id", "rfs_action", "timeout"}
+    unexpected = set(request.keys()) - allowed_arguments - envelope_fields
+    if unexpected:
+        return response("failed", False, error={
+            "code": "UNEXPECTED_ARGUMENT",
+            "message": "unexpected RFS request fields: " + ", ".join(sorted(map(str, unexpected))),
+        })
+    payload = {key: request[key] for key in sorted(allowed_arguments) if key in request}
+    try:
+        outcome = broker.execute(
+            normalized_id,
+            f"rfs.{operation}",
+            payload,
+            lambda: service.execute(operation, payload),
+        )
+    except Exception as exc:
+        # Broker/database failures are indeterminate: the operation may have
+        # run before the durable result could be committed.
+        return response("unknown", False, error={
+            "code": "BROKER_STORAGE_ERROR", "message": str(exc)
+        })
+
+    disposition = outcome.get("disposition")
+    if disposition == "conflict":
+        return response("failed", False, error=outcome.get("error") or {
+            "code": "REQUEST_ID_CONFLICT", "message": "request_id payload conflict"
+        })
+    if disposition == "capacity_rejected":
+        return response("failed", False, error=outcome.get("error"))
+    if disposition == "in_progress":
+        return response("running", True, result=None)
+
+    state = outcome.get("state")
+    result = outcome.get("result") or {}
+    if state == "unknown" or result.get("request_state") == "unknown":
+        request_state = "unknown"
+    elif state == "failed" or result.get("success") is False:
+        request_state = "failed"
+    else:
+        request_state = "completed"
+    return response(
+        request_state,
+        result.get("success", request_state == "completed"),
+        result=result,
+        **({"error": result["error"]} if result.get("error") else {}),
+    )
