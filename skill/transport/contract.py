@@ -497,3 +497,40 @@ class TaskControlProvider(Protocol):
 
     def cancel_operation(self, request_id: str) -> OperationResponse:
         ...
+
+
+class ArtifactTransferProvider(Protocol):
+    """Optional capability interface for asynchronous Artifact-RFS transfers."""
+
+    def upload_artifact(
+        self,
+        local_root_id: str,
+        local_relative_path: str,
+        root_id: str,
+        relative_path: str,
+        request_id: str,
+        expected_size: int,
+        sha256: str,
+    ) -> OperationResponse:
+        ...
+
+    def download_artifact(
+        self,
+        root_id: str,
+        relative_path: str,
+        local_root_id: str,
+        local_relative_path: str,
+        request_id: str,
+        expected_size: Optional[int] = None,
+        sha256: Optional[str] = None,
+    ) -> OperationResponse:
+        ...
+
+    def get_transfer(self, transfer_id: str, request_id: str) -> OperationResponse:
+        ...
+
+    def cancel_transfer(self, transfer_id: str, request_id: str) -> OperationResponse:
+        ...
+
+    def resume_transfer(self, transfer_id: str, request_id: str) -> OperationResponse:
+        ...
