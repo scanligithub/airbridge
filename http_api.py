@@ -44,6 +44,7 @@ from request_tracker import (
 from request_broker import RequestBroker, RequestBrokerError
 from agent_security import (
     AgentAuthenticationError,
+    AgentAuthorizationError,
     AgentSecurityError,
     AgentSecurityStore,
 )
@@ -1049,70 +1050,117 @@ class AntigravityIPCServer:
 
           existing = worker_ref.request_tracker.get(request_id)
           existing_state = existing.get("state")
-          if existing_state != "not_found":
-            # request.read:any grants status visibility, not authority to
-            # replay an operation under another Agent's request UUID.
-            if not security_ref.owns_request(
-                request_id, self._principal.agent_id
-            ):
-              self._audit_decision = "denied"
-              self._audit_reason = "REQUEST_NOT_OWNED"
-              self._reply_json(404, {
-                  "request_id": request_id,
-                  "state": "not_found",
-                  "error": "request_id is unknown or not owned by this Agent",
-              })
-              return
-            if existing_state in ("pending", "accepted"):
-              self._reply_json(202, {
-                  "request_id": request_id,
-                  "request_state": "running",
-                  "result": existing.get("result"),
-              })
-              return
-            if existing_state in ("completed", "failed"):
-              cached = existing.get("result")
-              if isinstance(cached, dict):
-                status = 200 if existing_state == "completed" else 502
-                self._reply_json(status, cached)
-              else:
-                self._reply_json(200 if existing_state == "completed" else 502, {
-                    "request_id": request_id,
-                    "request_state": existing_state,
-                    "error": existing.get("error"),
-                })
-              return
-            # UNKNOWN is deliberately retried only by an explicit request
-            # carrying the same UUID. The Host B RequestBroker checks payload
-            # identity and returns the cached result or REQUEST_ID_CONFLICT.
+
+          # Canonicalize optional defaults before binding the UUID. A caller
+          # may omit a default parameter on a replay without changing the
+          # logical operation or its payload identity.
+          if operation == "roots_list":
+            normalized_arguments = {}
+          elif operation in ("stat",):
+            normalized_arguments = {
+                "root_id": req_data["root_id"],
+                "relative_path": req_data["relative_path"],
+            }
+          elif operation == "list":
+            normalized_arguments = {
+                "root_id": req_data["root_id"],
+                "relative_path": req_data["relative_path"],
+                "cursor": req_data.get("cursor"),
+                "limit": req_data.get("limit", 100),
+            }
           else:
-            # Request ownership outlives in-memory RequestTracker entries. If
-            # this same Agent still owns an evicted UUID, allow an explicit
-            # same-ID replay so the Host B Broker can return its durable result.
-            if not security_ref.owns_request(
-                request_id, self._principal.agent_id
-            ):
-              try:
-                security_ref.bind_request_owner(
-                    request_id, self._principal.agent_id
-                )
-              except AgentSecurityError:
-                self._audit_decision = "denied"
-                self._audit_reason = "REQUEST_NOT_FOUND_OR_NOT_OWNED"
-                self._reply_json(404, {
-                    "request_id": request_id,
-                    "state": "not_found",
-                    "error": "request_id is unknown or not owned by this Agent",
-                })
-                return
+            normalized_arguments = {
+                "root_id": req_data["root_id"],
+                "relative_path": req_data["relative_path"],
+                "offset": req_data.get("offset", 0),
+                "length": req_data.get("length"),
+            }
+          canonical_contract = json.dumps(
+              {
+                  "rfs_action": operation,
+                  "arguments": normalized_arguments,
+              },
+              ensure_ascii=False,
+              sort_keys=True,
+              separators=(",", ":"),
+              allow_nan=False,
+          ).encode("utf-8")
+          contract_sha256 = hashlib.sha256(canonical_contract).hexdigest()
+          try:
+            security_ref.bind_rfs_request_contract(
+                request_id,
+                self._principal.agent_id,
+                operation,
+                contract_sha256,
+            )
+          except AgentAuthorizationError:
+            self._audit_decision = "denied"
+            self._audit_reason = "REQUEST_NOT_OWNED"
+            self._reply_json(404, {
+                "request_id": request_id,
+                "state": "not_found",
+                "error": "request_id is unknown or not owned by this Agent",
+            })
+            return
+          except AgentSecurityError as exc:
+            if "REQUEST_ID_CONFLICT" in str(exc):
+              self._audit_decision = "denied"
+              self._audit_reason = "RFS_REQUEST_ID_CONFLICT"
+              preserved_state = (
+                  existing_state
+                  if existing_state in ("pending", "accepted", "completed", "failed", "unknown")
+                  else "unknown"
+              )
+              self._reply_json(409, {
+                  "request_id": request_id,
+                  "request_state": preserved_state,
+                  "success": False,
+                  "error": {
+                      "code": "REQUEST_ID_CONFLICT",
+                      "message": "request_id is already bound to a different RFS operation or payload",
+                  },
+              })
+              return
+            self._audit_reason = "RFS_REQUEST_CONTRACT_UNAVAILABLE"
+            self._reply_json(503, {
+                "request_id": request_id,
+                "request_state": "unknown",
+                "success": False,
+                "error": {
+                    "code": "RFS_REQUEST_CONTRACT_UNAVAILABLE",
+                    "message": "The request ownership and payload binding could not be verified; no RFS operation was submitted",
+                },
+            })
+            return
+
+          if existing_state in ("pending", "accepted"):
+            self._reply_json(202, {
+                "request_id": request_id,
+                "request_state": "running",
+                "result": existing.get("result"),
+            })
+            return
+          if existing_state in ("completed", "failed"):
+            cached = existing.get("result")
+            if isinstance(cached, dict):
+              status = 200 if existing_state == "completed" else 502
+              self._reply_json(status, cached)
+            else:
+              self._reply_json(200 if existing_state == "completed" else 502, {
+                  "request_id": request_id,
+                  "request_state": existing_state,
+                  "error": existing.get("error"),
+              })
+            return
+          # UNKNOWN or an evicted Tracker entry may be explicitly re-sent
+          # with the same UUID and exact contract. Host B RequestBroker
+          # returns its cached outcome or applies its own de-duplication guard.
 
           remote_request = {
               "request_id": request_id,
               "rfs_action": operation,
+              **normalized_arguments,
           }
-          for key in allowed_fields - {"request_id"}:
-            if key in req_data:
-              remote_request[key] = req_data[key]
           try:
             result = worker_ref.send_rfs_request_sync(
                 remote_request, timeout=15.0
