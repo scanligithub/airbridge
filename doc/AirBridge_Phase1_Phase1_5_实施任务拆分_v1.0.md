@@ -1,6 +1,6 @@
 # AirBridge Phase 1 / Phase 1.5 实施任务拆分 v1.0
 
-**代码基线：** `main@95e7efd4f6337154642a2674a221358f57846575`  
+**代码基线：** `main@e4be51c05acb466cdb5c3c07976bc3282e19f161`  
 **日期：** 2026-11-30  
 **实施原则：** 先诊断，再结构重构；不提前进入 Phase 2。
 
@@ -146,6 +146,17 @@
 
 ## 2. Phase 1.5：airbridge_app.py 纯结构拆分
 
+**当前状态：已准出（2026-11-30）。** P1.5-04A/B/C/D 分别由 PR #35/#36/#37/#38 合并，main 合并提交依次为 `7f0bc783` / `7d73c10c` / `4d849e07` / `e4be51c0`。最终代码基线为 `main@e4be51c05acb466cdb5c3c07976bc3282e19f161`。归档证据、依赖图、CI Run ID、Frozen EXE 五模块检查、旧 EDA 保留清单和生命周期遗留项见[《AirBridge Phase 1.5 收口归档 v1.0》](AirBridge_Phase1.5_收口归档_v1.0.md)。
+
+| 子步骤 | 交付结果 | 状态 |
+|---|---|---|
+| P1.5-04A | `SerialWorker` → `serial_worker.py`，旧 facade re-export | 已完成，PR #35 |
+| P1.5-04B | `AntigravityIPCServer` → `http_api.py`，旧 facade re-export | 已完成，PR #36 |
+| P1.5-04C | Qt UI → `airbridge_ui.py`，旧 facade re-export | 已完成，PR #37 |
+| P1.5-04D | GUI launcher → `airbridge_gui.py`，`airbridge_app.py` 委托 facade | 已完成，PR #38 |
+
+说明：Phase 1.5 完成的是计划范围内的纯结构搬迁和边界验证；Worker / RequestBroker 关闭生命周期缺口未在本阶段修改，留待独立生命周期 PR。Host A/B 实体机验收本轮未执行。
+
 ### P1.5-01：结构和依赖盘点
 
 先记录：
@@ -226,6 +237,8 @@
 
 ### P1.5-06：验收
 
+**状态：已完成（PR #35–#38 的 PR HEAD 三套 Workflow 全绿；合并后 main Runtime Session CI 与 Windows EXE Build 成功）。** Frozen EXE 五模块归档检查由 PR #38 Windows Build 实际执行并通过。详细 Run ID、PR HEAD 与 main merge SHA 的区分见 Phase 1.5 收口归档。
+
 必须通过适用的：
 
 - Python 单元测试。
@@ -240,6 +253,8 @@
 验收要求：拆包前后的外部行为保持一致。
 
 ## 3. Phase 1.5 交付物
+
+**交付状态：已完成并归档**，详见[Phase 1.5 收口归档](AirBridge_Phase1.5_收口归档_v1.0.md)。
 
 1. `airbridge_app.py` 原始依赖图。
 2. 拆包后的模块依赖图。
@@ -265,7 +280,7 @@
 
 ## 5. 完成后的下一步
 
-Phase 1 和 Phase 1.5 完成后，才进入 Phase 2：
+Phase 1 和 Phase 1.5 完成后，进入 Phase 2。当前 Phase 1.5 已准出，代码基线为 `main@e4be51c0`。下一阶段为：
 
 - TransportProvider v1.1。
 - 七态任务映射。
