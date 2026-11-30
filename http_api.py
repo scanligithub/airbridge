@@ -208,6 +208,14 @@ class AntigravityIPCServer:
           if path.startswith("/api/v1/shell/"):
             return "shell.read"
         elif method == "POST":
+          if path == "/api/v1/rfs/roots":
+            return "fs.roots.read"
+          if path in (
+              "/api/v1/rfs/stat",
+              "/api/v1/rfs/list",
+              "/api/v1/rfs/read",
+          ):
+            return "fs.read"
           if path == "/api/v1/runtime/negotiate":
             return "runtime.manage"
           if path in ("/api/v1/eda/execute", "/api/eda/exec"):
@@ -916,6 +924,238 @@ class AntigravityIPCServer:
               "status": "list_submitted",
               "hint": "任务列表将通过 SHELL_LIST_RESP 回传并打印到控制台",
           })
+
+        elif path.startswith("/api/v1/rfs/"):
+          # New root-aware RFS is a distinct channel. Never route this to the
+          # legacy absolute-path FSEngine or send_fs_request_sync().
+          route_actions = {
+              "/api/v1/rfs/roots": ("roots_list", {"request_id"}, {"request_id"}),
+              "/api/v1/rfs/stat": (
+                  "stat", {"request_id", "root_id", "relative_path"},
+                  {"request_id", "root_id", "relative_path"},
+              ),
+              "/api/v1/rfs/list": (
+                  "list", {"request_id", "root_id", "relative_path", "cursor", "limit"},
+                  {"request_id", "root_id", "relative_path"},
+              ),
+              "/api/v1/rfs/read": (
+                  "read", {"request_id", "root_id", "relative_path", "offset", "length"},
+                  {"request_id", "root_id", "relative_path"},
+              ),
+          }
+          route_config = route_actions.get(path)
+          if route_config is None:
+            self._audit_reason = "RFS_ROUTE_NOT_FOUND"
+            self._reply_json(404, {"success": False, "state": "not_found"})
+            return
+
+          operation, allowed_fields, required_fields = route_config
+          if not isinstance(req_data, dict):
+            self._reply_json(400, {
+                "success": False, "state": "not_submitted",
+                "error": {"code": "INVALID_ARGUMENT", "message": "request body must be a JSON object"},
+            })
+            return
+          supplied_fields = set(req_data)
+          if supplied_fields - allowed_fields or required_fields - supplied_fields:
+            self._reply_json(400, {
+                "success": False, "state": "not_submitted",
+                "error": {
+                    "code": "INVALID_ARGUMENT",
+                    "message": "RFS request has missing or unexpected fields",
+                },
+            })
+            return
+
+          if operation != "roots_list":
+            root_id = req_data.get("root_id")
+            relative_path = req_data.get("relative_path")
+            if (
+                not isinstance(root_id, str)
+                or not root_id
+                or len(root_id) > 128
+                or not isinstance(relative_path, str)
+                or len(relative_path) > 2048
+            ):
+              self._reply_json(400, {
+                  "success": False, "state": "not_submitted",
+                  "error": {
+                      "code": "INVALID_ARGUMENT",
+                      "message": "root_id and relative_path must be bounded strings",
+                  },
+              })
+              return
+          if operation == "list":
+            cursor = req_data.get("cursor")
+            limit = req_data.get("limit")
+            if cursor is not None and (
+                not isinstance(cursor, str) or len(cursor) > 4096
+            ):
+              self._reply_json(400, {
+                  "success": False, "state": "not_submitted",
+                  "error": {"code": "INVALID_ARGUMENT", "message": "cursor is invalid"},
+              })
+              return
+            if limit is not None and (
+                isinstance(limit, bool)
+                or not isinstance(limit, int)
+                or not 1 <= limit <= 1000
+            ):
+              self._reply_json(400, {
+                  "success": False, "state": "not_submitted",
+                  "error": {"code": "INVALID_ARGUMENT", "message": "limit must be an integer in 1..1000"},
+              })
+              return
+          if operation == "read":
+            offset = req_data.get("offset", 0)
+            length = req_data.get("length")
+            if (
+                isinstance(offset, bool)
+                or not isinstance(offset, int)
+                or not 0 <= offset <= (2**63 - 1)
+                or (
+                    length is not None
+                    and (
+                        isinstance(length, bool)
+                        or not isinstance(length, int)
+                        or length < 0
+                    )
+                )
+            ):
+              self._reply_json(400, {
+                  "success": False, "state": "not_submitted",
+                  "error": {
+                      "code": "INVALID_ARGUMENT",
+                      "message": "offset and length must be non-negative integers",
+                  },
+              })
+              return
+
+          try:
+            request_id = worker_ref.request_tracker.validate_request_id(
+                req_data.get("request_id")
+            )
+          except RequestTrackerError as exc:
+            self._reply_json(400, {
+                "success": False, "state": "not_submitted",
+                "error": {"code": "INVALID_REQUEST_ID", "message": str(exc)},
+            })
+            return
+          self._set_request_audit(request_id)
+
+          existing = worker_ref.request_tracker.get(request_id)
+          existing_state = existing.get("state")
+          if existing_state != "not_found":
+            # request.read:any grants status visibility, not authority to
+            # replay an operation under another Agent's request UUID.
+            if not security_ref.owns_request(
+                request_id, self._principal.agent_id
+            ):
+              self._audit_decision = "denied"
+              self._audit_reason = "REQUEST_NOT_OWNED"
+              self._reply_json(404, {
+                  "request_id": request_id,
+                  "state": "not_found",
+                  "error": "request_id is unknown or not owned by this Agent",
+              })
+              return
+            if existing_state in ("pending", "accepted"):
+              self._reply_json(202, {
+                  "request_id": request_id,
+                  "request_state": "running",
+                  "result": existing.get("result"),
+              })
+              return
+            if existing_state in ("completed", "failed"):
+              cached = existing.get("result")
+              if isinstance(cached, dict):
+                status = 200 if existing_state == "completed" else 502
+                self._reply_json(status, cached)
+              else:
+                self._reply_json(200 if existing_state == "completed" else 502, {
+                    "request_id": request_id,
+                    "request_state": existing_state,
+                    "error": existing.get("error"),
+                })
+              return
+            # UNKNOWN is deliberately retried only by an explicit request
+            # carrying the same UUID. The Host B RequestBroker checks payload
+            # identity and returns the cached result or REQUEST_ID_CONFLICT.
+          else:
+            try:
+              security_ref.bind_request_owner(
+                  request_id, self._principal.agent_id
+              )
+            except AgentSecurityError:
+              self._audit_decision = "denied"
+              self._audit_reason = "REQUEST_ID_ALREADY_OWNED"
+              self._reply_json(409, {
+                  "request_id": request_id,
+                  "state": "already_registered",
+                  "error": "request_id already has an owner",
+              })
+              return
+
+          remote_request = {
+              "request_id": request_id,
+              "rfs_action": operation,
+          }
+          for key in allowed_fields - {"request_id"}:
+            if key in req_data:
+              remote_request[key] = req_data[key]
+          try:
+            result = worker_ref.send_rfs_request_sync(
+                remote_request, timeout=15.0
+            )
+          except Exception:
+            # Submission may have crossed the serial boundary. Keep ownership
+            # and report UNKNOWN rather than inviting a new request UUID.
+            self._audit_reason = "RFS_SUBMISSION_OUTCOME_UNKNOWN"
+            self._reply_json(503, {
+                "success": False,
+                "request_id": request_id,
+                "request_state": "unknown",
+                "error": {
+                    "code": "RFS_SUBMISSION_OUTCOME_UNKNOWN",
+                    "message": "RFS submission outcome could not be confirmed; query or retry this request_id",
+                },
+            })
+            return
+
+          if not isinstance(result, dict):
+            result = {
+                "success": False,
+                "request_id": request_id,
+                "request_state": "unknown",
+                "error": {"code": "RFS_RESPONSE_INVALID", "message": "RFS response is not an object"},
+            }
+          if result.get("request_id") is None:
+            result["request_id"] = request_id
+          if (
+              isinstance(result.get("error"), dict)
+              and result["error"].get("code") == "REQUEST_ID_CONFLICT"
+          ):
+            # The B-side response is a conflict attempt, but the logical
+            # request remains UNKNOWN and recoverable with its original body.
+            result["request_state"] = "unknown"
+            self._audit_reason = "RFS_REQUEST_ID_CONFLICT"
+            self._reply_json(409, result)
+            return
+          state = result.get("request_state", "unknown")
+          if state in ("completed", "succeeded"):
+            status_code = 200
+            self._audit_reason = "RFS_REQUEST_COMPLETED"
+          elif state in ("running", "accepted", "pending"):
+            status_code = 202
+            self._audit_reason = "RFS_REQUEST_ACCEPTED"
+          elif state == "failed":
+            status_code = 502
+            self._audit_reason = "RFS_REQUEST_FAILED"
+          else:
+            status_code = 503
+            result["request_state"] = "unknown"
+            self._audit_reason = "RFS_REQUEST_UNKNOWN"
+          self._reply_json(status_code, result)
 
         elif self.path == "/api/v1/fs/pull":
           try:
