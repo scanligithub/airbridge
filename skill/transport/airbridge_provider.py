@@ -8,7 +8,7 @@ import re
 from typing import Any, Mapping, Optional, Sequence
 
 from .contract import (
-    CONTRACT_VERSION,
+    LEGACY_CONTRACT_VERSION,
     Capability,
     OperationResponse,
     ProviderClosedError,
@@ -125,7 +125,7 @@ class AirBridgeProvider:
 
     def get_info(self) -> ProviderInfo:
         self._ensure_open()
-        return ProviderInfo("airbridge", "0.2.0", CONTRACT_VERSION)
+        return ProviderInfo("airbridge", "0.2.0", LEGACY_CONTRACT_VERSION)
 
     def get_capabilities(self) -> list[Capability]:
         self._ensure_open()
@@ -156,13 +156,14 @@ class AirBridgeProvider:
             raise AirBridgeProviderError("AirBridge response request_id did not match")
         state = str(payload.get("state") or "").lower()
         if state in ("pending", "accepted"):
-            return OperationResponse.accepted(request_id)
+            return OperationResponse.accepted(request_id, contract_version=LEGACY_CONTRACT_VERSION)
         if state in ("unknown", "not_found", "unavailable", "unconfirmed"):
             return OperationResponse.unknown(
                 request_id,
                 AirBridgeProvider._error_text(
                     payload.get("error"), "AirBridge outcome is unknown"
                 ),
+                contract_version=LEGACY_CONTRACT_VERSION,
             )
         if state not in ("completed", "failed"):
             detail = AirBridgeProvider._error_text(
@@ -187,7 +188,10 @@ class AirBridgeProvider:
             result.get("stderr") or result.get("error") or payload.get("error"),
             "remote Shell command failed",
         )
-        return OperationResponse.completed(request_id, success, result, error)
+        return OperationResponse.completed(
+            request_id, success, result, error,
+            contract_version=LEGACY_CONTRACT_VERSION,
+        )
 
     def shell_execute(
         self, command: str, options: Optional[Mapping[str, Any]], request_id: str
@@ -250,6 +254,7 @@ class AirBridgeProvider:
             return OperationResponse.unknown(
                 request_id,
                 "AirBridge MCP STDIO response was not confirmed; query the same request_id",
+                contract_version=LEGACY_CONTRACT_VERSION,
             )
         return self._convert(payload, request_id)
 
@@ -267,6 +272,7 @@ class AirBridgeProvider:
             return OperationResponse.unknown(
                 request_id,
                 "AirBridge MCP status response was not confirmed",
+                contract_version=LEGACY_CONTRACT_VERSION,
             )
         return self._convert(payload, request_id)
 
