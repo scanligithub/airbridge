@@ -978,48 +978,123 @@ class _WindowsPathAccess:
                         self._mark_for_delete(temp_handle)
                     self._close(temp_handle)
 
-    def make_dir(self, relative_path: str) -> Dict[str, Any]:
+    def make_dir(self, relative_path: str, parents: bool = False) -> Dict[str, Any]:
         parts = validate_relative_path(relative_path, allow_root=False)
-        with self._parent_chain(parts[:-1]) as (_, parent_path, _, _, _):
-            path = ntpath.join(parent_path, parts[-1])
-            if not _KERNEL32.CreateDirectoryW(self._native_path(path), None):
-                self._raise_last_error("CreateDirectoryW")
-        return {"success": True}
+        if not isinstance(parents, bool):
+            raise RFSException("INVALID_ARGUMENT", "parents must be a boolean")
+        with self._root_chain() as (handles, root_path, root_handle, root_final, root_volume):
+            current = root_path
+            for index, component in enumerate(parts):
+                current = ntpath.join(current, component)
+                is_target = index == len(parts) - 1
+                try:
+                    child_handle, _, _ = self._open_directory(
+                        current, root_final=root_final
+                    )
+                except RFSException as exc:
+                    if exc.code != "NOT_FOUND":
+                        raise
+                    if not is_target and not parents:
+                        raise RFSException(
+                            "PARENT_NOT_FOUND", "parent directory does not exist"
+                        ) from exc
+                    if not _KERNEL32.CreateDirectoryW(self._native_path(current), None):
+                        self._raise_last_error("CreateDirectoryW")
+                    child_handle, _, _ = self._open_directory(
+                        current, root_final=root_final
+                    )
+                    handles.append(child_handle)
+                else:
+                    if is_target:
+                        self._close(child_handle)
+                        raise RFSException("ALREADY_EXISTS", "directory already exists")
+                    handles.append(child_handle)
+            return {
+                "success": True,
+                "path": relative_path,
+                "created": True,
+                "parents": parents,
+            }
 
-    def move(self, source_relative_path: str, destination_relative_path: str) -> Dict[str, Any]:
+    def move(
+        self,
+        source_relative_path: str,
+        destination_relative_path: str,
+        expected_version: Optional[str] = None,
+    ) -> Dict[str, Any]:
         source_parts = validate_relative_path(source_relative_path, allow_root=False)
         destination_parts = validate_relative_path(destination_relative_path, allow_root=False)
+        source_normalized = "/".join(source_parts).casefold()
+        destination_normalized = "/".join(destination_parts).casefold()
+        if destination_normalized.startswith(source_normalized + "/"):
+            raise RFSException("INVALID_MOVE", "a directory cannot be moved into itself")
+        if expected_version is not None and (
+            not isinstance(expected_version, str)
+            or not re.fullmatch(r"[0-9a-fA-F]{64}", expected_version)
+        ):
+            raise RFSException("INVALID_ARGUMENT", "expected_version must be a SHA-256 hex string or null")
+
         with self._parent_chain(source_parts[:-1]) as (
             source_handles, source_parent, _, root_final, root_volume
         ):
             source_path = ntpath.join(source_parent, source_parts[-1])
             source_handle = self._open_handle(
-                source_path, DELETE_ACCESS | FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS
+                source_path,
+                DELETE_ACCESS | GENERIC_READ | FILE_READ_ATTRIBUTES,
+                FILE_FLAG_BACKUP_SEMANTICS,
             )
             try:
                 source_info = self._info(source_handle)
                 if source_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT:
                     raise RFSException("REPARSE_POINT_DENIED", "move source is a reparse point")
+                is_dir = bool(source_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                if not is_dir and int(source_info.nNumberOfLinks) > 1:
+                    raise RFSException("HARD_LINK_DENIED", "move source has multiple hard links")
                 source_final = self._final_path(source_handle)
                 if (
                     int(source_info.dwVolumeSerialNumber) != root_volume
                     or not self._contained(root_final, source_final)
                 ):
                     raise RFSException("PATH_ESCAPE_DENIED", "move source is outside the registered root")
+                source_digest = None if is_dir else self._hash_handle(source_handle)
+                if expected_version is not None and (
+                    source_digest is None
+                    or source_digest.casefold() != expected_version.casefold()
+                ):
+                    raise RFSException("VERSION_CONFLICT", "source version does not match")
+
                 destination_access = FILE_READ_ATTRIBUTES | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY
                 with self._parent_chain(
                     destination_parts[:-1], access=destination_access
                 ) as (_, destination_parent, destination_parent_handle, _, destination_volume):
                     if destination_volume != root_volume:
                         raise RFSException("PATH_ESCAPE_DENIED", "move destination is on another volume")
-                    destination_name = destination_parts[-1]
+                    destination_path = ntpath.join(destination_parent, destination_parts[-1])
+                    try:
+                        existing = self._open_handle(
+                            destination_path,
+                            FILE_READ_ATTRIBUTES,
+                            FILE_FLAG_BACKUP_SEMANTICS,
+                        )
+                    except RFSException as exc:
+                        if exc.code != "NOT_FOUND":
+                            raise
+                    else:
+                        self._close(existing)
+                        raise RFSException("ALREADY_EXISTS", "destination path already exists")
                     self._rename_handle(
                         source_handle, destination_parent_handle,
-                        destination_name, replace_existing=False,
+                        destination_parts[-1], replace_existing=False,
                     )
             finally:
                 self._close(source_handle)
-        return {"success": True}
+        return {
+            "success": True,
+            "source_relative_path": "/".join(source_parts),
+            "destination_relative_path": "/".join(destination_parts),
+            "root_id": self.root.root_id,
+        }
+
 
     @staticmethod
     def _is_protected_delete_target(final_path: str) -> bool:
