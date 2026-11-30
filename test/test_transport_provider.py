@@ -466,6 +466,34 @@ class WireContractTests(TestCase):
         self.assertEqual(unconfirmed.reason, "link unavailable")
         self.assertIsNone(unconfirmed.error)
 
+    def test_legacy_failed_state_maps_to_completed_failed_task(self):
+        request_id = str(uuid.uuid4())
+        failed = operation_response_from_wire({
+            "request_id": request_id,
+            "state": "failed",
+            "error": {"code": "REMOTE_FAILURE", "message": "failed"},
+        })
+        self.assertEqual(failed.status, OperationStatus.COMPLETED)
+        self.assertEqual(failed.task_state, TaskState.FAILED)
+        self.assertFalse(failed.success)
+
+    def test_provider_request_id_survives_python_json_roundtrip(self):
+        request_id = str(uuid.uuid4())
+        response = OperationResponse.accepted(
+            request_id, provider_request_id="downstream-17"
+        )
+        wire = operation_response_to_wire(response)
+        parsed = operation_response_from_wire(wire)
+        self.assertEqual(parsed.provider_request_id, "downstream-17")
+
+    def test_unknown_contract_versions_are_rejected(self):
+        with self.assertRaises(TransportContractError):
+            operation_response_from_wire({
+                "contract_version": "9.9",
+                "request_id": str(uuid.uuid4()),
+                "state": "accepted",
+            })
+
     def test_accepted_running_and_unknown_wire_states_preserve_three_state_mapping(self):
         request_id = str(uuid.uuid4())
         accepted = operation_response_from_wire({
