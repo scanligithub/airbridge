@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import ctypes
+import hashlib
 import json
 import ntpath
 import os
@@ -791,15 +792,27 @@ class _WindowsPathAccess:
             ctypes.byref(disposition), ctypes.sizeof(disposition)
         ))
 
-    def write_file(self, relative_path: str, raw: bytes, append: bool, max_bytes: int) -> Dict[str, Any]:
-        """Write via same-directory temp + handle-based atomic rename.
+    def write_file(
+        self, relative_path: str, raw: bytes, mode: str,
+        expected_version: Optional[str], max_bytes: int,
+    ) -> Dict[str, Any]:
+        """Create/append/overwrite through a same-directory atomic replacement.
 
-        Existing content is copied through its validated handle for append
-        semantics. The destination directory handle stays open until commit.
+        Existing targets are opened with write and read-control rights before
+        replacement. Their DACL is copied to the temporary file so replacing
+        content does not silently broaden access via the parent directory ACL.
         """
         parts = validate_relative_path(relative_path, allow_root=False)
         if len(raw) > max_bytes:
             raise RFSException("SIZE_LIMIT", f"write exceeds the {max_bytes}-byte RFS limit")
+        if mode not in ("create", "overwrite", "append"):
+            raise RFSException("INVALID_ARGUMENT", "mode must be create, overwrite, or append")
+        if expected_version is not None and (
+            not isinstance(expected_version, str)
+            or not re.fullmatch(r"[0-9a-fA-F]{64}", expected_version)
+        ):
+            raise RFSException("INVALID_ARGUMENT", "expected_version must be a SHA-256 hex string or null")
+
         destination_access = FILE_READ_ATTRIBUTES | FILE_ADD_FILE
         with self._parent_chain(parts[:-1], access=destination_access) as (
             handles, parent_path, parent_handle, root_final, root_volume
@@ -813,33 +826,45 @@ class _WindowsPathAccess:
                 try:
                     existing_handle = self._open_handle(
                         destination_path,
-                        GENERIC_READ | FILE_READ_ATTRIBUTES,
+                        GENERIC_READ | GENERIC_WRITE | READ_CONTROL | FILE_READ_ATTRIBUTES,
                         FILE_FLAG_BACKUP_SEMANTICS,
                         share_mode=FILE_SHARE_READ,
                     )
                 except RFSException as exc:
                     if exc.code != "NOT_FOUND":
                         raise
+
+                existing_info = None
+                existing_digest = None
                 if existing_handle is not None:
                     existing_info = self._info(existing_handle)
                     if existing_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT:
                         raise RFSException("REPARSE_POINT_DENIED", "write target is a reparse point")
+                    if existing_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY:
+                        raise RFSException("IS_DIRECTORY", "target path is a directory")
                     if int(existing_info.nNumberOfLinks) > 1:
                         raise RFSException("HARD_LINK_DENIED", "write target has multiple hard links")
-                    if existing_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY:
-                        raise RFSException("IS_DIRECTORY", "write target is a directory")
                     existing_final = self._final_path(existing_handle)
                     if (
                         int(existing_info.dwVolumeSerialNumber) != root_volume
                         or not self._contained(root_final, existing_final)
                     ):
                         raise RFSException("PATH_ESCAPE_DENIED", "write target is outside the registered root")
+                    if mode == "create":
+                        raise RFSException("ALREADY_EXISTS", "target file already exists")
+                    existing_digest = self._hash_handle(existing_handle)
+                elif mode in ("overwrite", "append"):
+                    raise RFSException("NOT_FOUND", "target file does not exist")
+
+                if expected_version is not None:
+                    if existing_digest is None or existing_digest.casefold() != expected_version.casefold():
+                        raise RFSException("VERSION_CONFLICT", "target version does not match")
 
                 temp_name = f".__airbridge_rfs_{uuid.uuid4().hex}.tmp"
                 temp_path = ntpath.join(parent_path, temp_name)
                 temp_handle = self._open_handle(
                     temp_path,
-                    GENERIC_WRITE | DELETE_ACCESS | FILE_READ_ATTRIBUTES,
+                    GENERIC_READ | GENERIC_WRITE | DELETE_ACCESS | READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES,
                     FILE_FLAG_BACKUP_SEMANTICS,
                     CREATE_NEW,
                 )
@@ -856,8 +881,11 @@ class _WindowsPathAccess:
                 ):
                     raise RFSException("PATH_ESCAPE_DENIED", "temporary file is outside the registered root")
 
+                if existing_handle is not None:
+                    self._copy_dacl(existing_handle, temp_handle)
+
                 with self._file_object(temp_handle, "wb") as destination_stream:
-                    if append and existing_handle is not None:
+                    if mode == "append" and existing_handle is not None:
                         with self._file_object(existing_handle, "rb") as source_stream:
                             while True:
                                 chunk = source_stream.read(1024 * 1024)
@@ -869,17 +897,31 @@ class _WindowsPathAccess:
 
                 if not _KERNEL32.FlushFileBuffers(temp_handle):
                     self._raise_last_error("FlushFileBuffers")
-                # Close the checked existing target before replacement. A
-                # concurrent replacement is still replaced as a directory
-                # entry (never followed); the parent remains handle-pinned.
+                final_size = (int(self._info(temp_handle).nFileSizeHigh) << 32) | int(
+                    self._info(temp_handle).nFileSizeLow
+                )
+                final_digest = self._hash_handle(temp_handle)
+
+                # The checked existing target is held without FILE_SHARE_DELETE
+                # while validating/copying. Release it immediately before the
+                # atomic rename; the held parent directory still pins the
+                # destination namespace.
                 if existing_handle is not None:
                     self._close(existing_handle)
                     existing_handle = None
                 self._rename_handle(
-                    temp_handle, parent_handle, destination_name, replace_existing=True
+                    temp_handle, parent_handle, destination_name,
+                    replace_existing=(mode != "create"),
                 )
                 committed = True
-                return {"success": True, "bytes_written": len(raw), "append": append, "atomic": True}
+                return {
+                    "success": True,
+                    "path": relative_path,
+                    "size": final_size,
+                    "sha256": final_digest,
+                    "version": final_digest,
+                    "mode": mode,
+                }
             finally:
                 if existing_handle is not None:
                     self._close(existing_handle)
