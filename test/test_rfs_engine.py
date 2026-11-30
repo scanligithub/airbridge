@@ -134,67 +134,202 @@ class WindowsRFSHandleTests(unittest.TestCase):
 
     def test_handle_backed_write_read_stat_list_move_and_delete(self):
         encoded = base64.b64encode(b"AirBridge RFS handle I/O").decode("ascii")
-        written = self.service.execute("write", {
+        missing_parent = self.service.execute("write", {
             "root_id": "workspace",
             "relative_path": "new/design.txt",
             "content_base64": encoded,
+            "mode": "create",
         })
-        self.assertFalse(written["success"])
-        self.assertEqual(written["error"]["code"], "NOT_FOUND")
+        self.assertFalse(missing_parent["success"])
+        self.assertEqual(missing_parent["error"]["code"], "PARENT_NOT_FOUND")
 
         self.assertTrue(self.service.execute("mkdir", {
             "root_id": "workspace",
             "relative_path": "new",
+            "parents": False,
         })["success"])
         written = self.service.execute("write", {
             "root_id": "workspace",
             "relative_path": "new/design.txt",
             "content_base64": encoded,
+            "mode": "create",
         })
         self.assertTrue(written["success"], written)
-        self.assertTrue(written["atomic"])
+        self.assertEqual(written["size"], len(b"AirBridge RFS handle I/O"))
+        first_version = written["version"]
+
+        duplicate_create = self.service.execute("write", {
+            "root_id": "workspace",
+            "relative_path": "new/design.txt",
+            "content_base64": encoded,
+            "mode": "create",
+        })
+        self.assertFalse(duplicate_create["success"])
+        self.assertEqual(duplicate_create["error"]["code"], "ALREADY_EXISTS")
+
+        wrong_version = self.service.execute("write", {
+            "root_id": "workspace",
+            "relative_path": "new/design.txt",
+            "content_base64": encoded,
+            "mode": "overwrite",
+            "expected_version": "0" * 64,
+        })
+        self.assertFalse(wrong_version["success"])
+        self.assertEqual(wrong_version["error"]["code"], "VERSION_CONFLICT")
+
         appended = self.service.execute("write", {
             "root_id": "workspace",
             "relative_path": "new/design.txt",
             "content_base64": base64.b64encode(b" + appended").decode("ascii"),
-            "append": True,
+            "mode": "append",
+            "expected_version": first_version,
         })
         self.assertTrue(appended["success"], appended)
-        self.assertTrue(appended["atomic"])
+        self.assertEqual(appended["mode"], "append")
+
         read = self.service.execute("read", {
             "root_id": "workspace",
             "relative_path": "new/design.txt",
+            "offset": 0,
+            "length": None,
         })
+        expected_content = b"AirBridge RFS handle I/O + appended"
         self.assertTrue(read["success"], read)
-        self.assertEqual(
-            base64.b64decode(read["content_base64"]),
-            b"AirBridge RFS handle I/O + appended",
-        )
+        self.assertEqual(base64.b64decode(read["content"]), expected_content)
+        self.assertEqual(read["total_size"], len(expected_content))
+        self.assertEqual(read["sha256"], appended["sha256"])
+
+        partial = self.service.execute("read", {
+            "root_id": "workspace",
+            "relative_path": "new/design.txt",
+            "offset": 10,
+            "length": 4,
+        })
+        self.assertEqual(base64.b64decode(partial["content"]), expected_content[10:14])
+        self.assertEqual(partial["offset"], 10)
 
         stat = self.service.execute("stat", {
             "root_id": "workspace",
             "relative_path": "new/design.txt",
         })
         self.assertTrue(stat["success"], stat)
-        self.assertEqual(stat["size"], len(b"AirBridge RFS handle I/O + appended"))
+        self.assertTrue(stat["exists"])
+        self.assertEqual(stat["size"], len(expected_content))
+        self.assertEqual(stat["sha256"], appended["sha256"])
+        self.assertEqual(stat["version"], appended["version"])
 
         listing = self.service.execute("list", {
             "root_id": "workspace",
             "relative_path": "new",
+            "cursor": None,
+            "limit": 100,
         })
         self.assertTrue(listing["success"], listing)
         self.assertEqual([item["name"] for item in listing["items"]], ["design.txt"])
+        self.assertEqual(listing["items"][0]["sha256"], appended["sha256"])
+        self.assertIsNone(listing["next_cursor"])
 
         moved = self.service.execute("move", {
             "root_id": "workspace",
             "source_relative_path": "new/design.txt",
             "destination_relative_path": "new/renamed.txt",
+            "expected_version": appended["version"],
         })
         self.assertTrue(moved["success"], moved)
+        self.assertEqual(moved["root_id"], "workspace")
         self.assertTrue(self.service.execute("delete", {
             "root_id": "workspace",
             "relative_path": "new/renamed.txt",
+            "recursive": False,
         })["success"])
+
+        missing_stat = self.service.execute("stat", {
+            "root_id": "workspace",
+            "relative_path": "new/missing.txt",
+        })
+        self.assertTrue(missing_stat["success"])
+        self.assertFalse(missing_stat["exists"])
+
+    def test_write_modes_return_not_found_and_version_conflict(self):
+        overwrite_missing = self.service.execute("write", {
+            "root_id": "workspace",
+            "relative_path": "missing.txt",
+            "content_base64": base64.b64encode(b"x").decode("ascii"),
+            "mode": "overwrite",
+        })
+        self.assertFalse(overwrite_missing["success"])
+        self.assertEqual(overwrite_missing["error"]["code"], "NOT_FOUND")
+
+        missing_with_expected_version = self.service.execute("write", {
+            "root_id": "workspace",
+            "relative_path": "missing.txt",
+            "content_base64": base64.b64encode(b"x").decode("ascii"),
+            "mode": "create",
+            "expected_version": "0" * 64,
+        })
+        self.assertFalse(missing_with_expected_version["success"])
+        self.assertEqual(missing_with_expected_version["error"]["code"], "VERSION_CONFLICT")
+
+        self.assertTrue(self.service.execute("write", {
+            "root_id": "workspace",
+            "relative_path": "note.txt",
+            "content_base64": base64.b64encode(b"old").decode("ascii"),
+            "mode": "create",
+        })["success"])
+        wrong_version = self.service.execute("move", {
+            "root_id": "workspace",
+            "source_relative_path": "note.txt",
+            "destination_relative_path": "renamed.txt",
+            "expected_version": "f" * 64,
+        })
+        self.assertFalse(wrong_version["success"])
+        self.assertEqual(wrong_version["error"]["code"], "VERSION_CONFLICT")
+
+        overwritten = self.service.execute("write", {
+            "root_id": "workspace",
+            "relative_path": "note.txt",
+            "content_base64": base64.b64encode(b"new").decode("ascii"),
+            "mode": "overwrite",
+        })
+        self.assertTrue(overwritten["success"])
+        self.assertEqual(overwritten["size"], 3)
+
+    def test_mkdir_parents_and_non_recursive_delete_semantics(self):
+        nested = self.service.execute("mkdir", {
+            "root_id": "workspace",
+            "relative_path": "one/two/three",
+            "parents": True,
+        })
+        self.assertTrue(nested["success"], nested)
+        exists = self.service.execute("stat", {
+            "root_id": "workspace",
+            "relative_path": "one/two",
+        })
+        self.assertTrue(exists["exists"])
+        duplicate = self.service.execute("mkdir", {
+            "root_id": "workspace",
+            "relative_path": "one/two/three",
+            "parents": True,
+        })
+        self.assertFalse(duplicate["success"])
+        self.assertEqual(duplicate["error"]["code"], "ALREADY_EXISTS")
+
+        nonempty = self.service.execute("delete", {
+            "root_id": "workspace",
+            "relative_path": "one/two",
+            "recursive": False,
+        })
+        self.assertFalse(nonempty["success"])
+        self.assertEqual(nonempty["error"]["code"], "DIRECTORY_NOT_EMPTY")
+
+        recursive = self.service.execute("delete", {
+            "root_id": "workspace",
+            "relative_path": "one/two",
+            "recursive": True,
+        })
+        self.assertFalse(recursive["success"])
+        self.assertEqual(recursive["error"]["code"], "RECURSIVE_DELETE_DISABLED")
+
 
     def test_directory_listing_caps_json_page_size(self):
         from rfs_engine import MAX_RFS_RESULT_BYTES
@@ -206,7 +341,7 @@ class WindowsRFSHandleTests(unittest.TestCase):
         result = self.service.execute("list", {
             "root_id": "workspace",
             "relative_path": "",
-            "offset": 0,
+            "cursor": None,
             "limit": 200,
         })
         self.assertTrue(result["success"], result)
@@ -214,8 +349,8 @@ class WindowsRFSHandleTests(unittest.TestCase):
             result, ensure_ascii=False, separators=(",", ":")
         ).encode("utf-8")
         self.assertLessEqual(len(encoded), MAX_RFS_RESULT_BYTES)
-        self.assertLess(result["limit"], 100)
-        self.assertIsNotNone(result["next_offset"])
+        self.assertLess(len(result["items"]), 100)
+        self.assertIsNotNone(result["next_cursor"])
 
     def test_read_and_write_enforce_the_40_kibibyte_limit(self):
         oversized = b"x" * (MAX_RFS_IO_BYTES + 1)
@@ -229,11 +364,20 @@ class WindowsRFSHandleTests(unittest.TestCase):
         })
         self.assertFalse(read["success"])
         self.assertEqual(read["error"]["code"], "SIZE_LIMIT")
+        partial = self.service.execute("read", {
+            "root_id": "workspace",
+            "relative_path": "oversized.bin",
+            "offset": MAX_RFS_IO_BYTES,
+            "length": 1,
+        })
+        self.assertTrue(partial["success"], partial)
+        self.assertEqual(base64.b64decode(partial["content"]), b"x")
 
         write = self.service.execute("write", {
             "root_id": "workspace",
             "relative_path": "too-large.bin",
             "content_base64": base64.b64encode(oversized).decode("ascii"),
+            "mode": "create",
         })
         self.assertFalse(write["success"])
         self.assertEqual(write["error"]["code"], "SIZE_LIMIT")
