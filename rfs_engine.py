@@ -856,11 +856,9 @@ class _WindowsPathAccess:
                 raise RFSException("IS_DIRECTORY", "read target is a directory")
             total_size = (int(info.nFileSizeHigh) << 32) | int(info.nFileSizeLow)
             digest = self._hash_handle(handle)
-            if length is None and total_size > max_bytes:
-                raise RFSException(
-                    "SIZE_LIMIT",
-                    f"file is {total_size} bytes; specify an explicit range no larger than {max_bytes} bytes",
-                )
+            # Enforce the limit on the selected range, not the whole file:
+            # an offset at or beyond EOF is a valid empty read even for a
+            # file larger than the per-call transfer limit.
             selected_length = max(0, total_size - offset) if length is None else length
             if selected_length > max_bytes:
                 raise RFSException("SIZE_LIMIT", "read result exceeds the RFS limit")
