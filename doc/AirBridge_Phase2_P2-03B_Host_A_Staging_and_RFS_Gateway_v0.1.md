@@ -103,9 +103,10 @@ P2-03B 只建立受控端点和可测试的本地访问服务，不实现 Artifa
 ### 3.3 request_id / ownership / UNKNOWN
 
 - RFS HTTP 请求由调用者提供 UUID；若某只读 roots discovery 在 HTTP 层生成 UUID，必须在响应中返回该 UUID。
-- 首次受理前，在 AgentSecurityStore 中原子绑定 `request_id -> authenticated agent_id`；冲突返回统一拒绝，不得覆盖原所有者。
+- 首次受理前，在 AgentSecurityStore 中原子绑定 `request_id -> authenticated agent_id`；RFS 还必须在同一 SQLite 事务中创建 `agent_rfs_request_contracts`，持久化 operation 和规范化参数的 SHA-256。请求所有权和 payload contract 不允许远程覆盖或释放。
 - 后续状态查询、相同 ID 重试必须验证原 owner；对其他 Agent 统一返回 404/不可见语义，避免 UUID 探测。
-- 同一 Agent 对已完成请求不得重新执行；对 UNKNOWN 请求允许显式以原 UUID 再次提交，由 Host B RequestBroker 校验同 kind + 同规范化 payload 并返回缓存记录。不同 payload 必须返回 REQUEST_ID_CONFLICT，同时 Host A RequestTracker 保持 UNKNOWN。
+- 同一 Agent 复用 UUID 时，必须先匹配已保存的 operation + payload digest；不同操作或不同参数返回 REQUEST_ID_CONFLICT，不触碰原请求的 pending/completed/failed/UNKNOWN 状态。同一语义的缺省参数与显式默认参数使用相同规范化结果。
+- 对同一 payload 的 UNKNOWN 请求允许显式以原 UUID 再次提交，由 Host B RequestBroker 再次执行最终的去重/缓存判断。Host A Tracker 记录过期时，持久化 contract 仍须保留，并允许同 owner 的原 UUID 显式恢复。
 - 在串口提交可能已发生后，不得释放 owner 或自动换 UUID；只有能证明尚未提交时才允许清理临时 owner/execution reservation。
 - `request.read` 仍控制通用 request status 查询；是否具备 `fs.read` 不自动赋予跨 Agent 查询权。
 
