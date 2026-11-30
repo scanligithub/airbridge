@@ -401,6 +401,24 @@ class AirBridgeGateway:
             },
         )
 
+    def artifact_upload_roots(self) -> dict[str, Any]:
+        denied = self._policy_denial("airbridge_artifact_upload_roots")
+        if denied is not None:
+            return denied
+        try:
+            return self.client.artifact_upload_roots()
+        except AirBridgeTransportError as exc:
+            return self._unavailable(exc)
+
+    def artifact_download_roots(self) -> dict[str, Any]:
+        denied = self._policy_denial("airbridge_artifact_download_roots")
+        if denied is not None:
+            return denied
+        try:
+            return self.client.artifact_download_roots()
+        except AirBridgeTransportError as exc:
+            return self._unavailable(exc)
+
     @staticmethod
     def _validate_rfs_path_arguments(
         root_id: str, relative_path: str, *, allow_empty: bool = True
