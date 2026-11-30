@@ -17,6 +17,7 @@ a = Analysis(
         ('protocol.py', '.'),
         ('eda_engine.py', '.'),
         ('fs_engine.py', '.'),
+        ('rfs_engine.py', '.'),
         ('shell_engine.py', '.'),
     ],
     hiddenimports=[
