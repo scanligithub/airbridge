@@ -253,8 +253,49 @@ class ArtifactStagingService:
         # Injection is for deterministic tests and local administration only.
         self._local_appdata_override = local_appdata
 
-    def list_roots(self) -> Dict[str, Any]:
-        return {"success": True, "roots": self.registry.list_roots()}
+    def list_roots(self, direction: str) -> Dict[str, Any]:
+        """Discover only roots validated for one explicit transfer direction.
+
+        Invalid or unsafe individual roots are omitted. Failure to establish
+        the reserved control-directory boundary aborts the whole discovery.
+        No absolute host path is returned.
+        """
+        if direction not in ("upload", "download"):
+            raise ArtifactStagingError(
+                "INVALID_DIRECTION", "direction must be upload or download"
+            )
+        roots: list[dict[str, Any]] = []
+        omitted = 0
+        for metadata in self.registry.list_roots():
+            local_root_id = metadata["local_root_id"]
+            try:
+                root = self.registry.get(local_root_id, direction)
+            except ArtifactStagingError as exc:
+                if exc.code == "STAGING_DIRECTION_DENIED":
+                    continue
+                raise
+            try:
+                self.validate_root(local_root_id, direction)
+            except ArtifactStagingError as exc:
+                if exc.code in (
+                    "RESERVED_PATH_UNAVAILABLE",
+                    "PLATFORM_UNSUPPORTED",
+                ):
+                    raise
+                omitted += 1
+                continue
+            roots.append({
+                "local_root_id": root.local_root_id,
+                "enabled": root.enabled,
+                "direction": direction,
+                "max_file_bytes": root.max_file_bytes,
+            })
+        return {
+            "success": True,
+            "direction": direction,
+            "roots": roots,
+            "omitted_unsafe_root_count": omitted,
+        }
 
     @staticmethod
     def _is_reserved_overlap(first: str, second: str) -> bool:
