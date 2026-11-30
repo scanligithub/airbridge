@@ -290,14 +290,20 @@ def operation_response_to_wire(response: OperationResponse) -> dict[str, Any]:
 
     error_detail = dict(response.error_detail or {})
     error_text = response.error or response.reason
-    if error_detail and "message" not in error_detail:
-        error_detail["message"] = error_text or "operation returned an error"
-    if error_detail and "code" not in error_detail:
-        error_detail["code"] = (
-            "OUTCOME_UNKNOWN"
-            if response.status == OperationStatus.UNKNOWN
-            else "OPERATION_FAILED"
-        )
+
+    # Do not gate message/code synthesis on the detail mapping already being
+    # non-empty: factories commonly carry only error or reason text.
+    if error_text is not None or error_detail:
+        if "message" not in error_detail:
+            error_detail["message"] = error_text or "operation returned an error"
+        if "code" not in error_detail:
+            if response.status == OperationStatus.UNKNOWN:
+                error_detail["code"] = "OUTCOME_UNKNOWN"
+            elif response.task_state == TaskState.CANCELLED:
+                error_detail["code"] = "OPERATION_CANCELLED"
+            else:
+                error_detail["code"] = "OPERATION_FAILED"
+
     error_value = error_detail or None
 
     return {
