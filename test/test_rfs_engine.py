@@ -132,6 +132,63 @@ class WindowsRFSHandleTests(unittest.TestCase):
         self.root_tmp.cleanup()
         self.outside_tmp.cleanup()
 
+    def test_overwrite_preserves_protected_dacl_without_parent_inheritance(self):
+        import ctypes
+        import rfs_engine
+
+        parent_grant = subprocess.run(
+            [
+                "icacls", self.root_path, "/grant",
+                "*S-1-5-32-545:(OI)(CI)(RX)",
+            ], capture_output=True, text=True,
+        )
+        self.assertEqual(parent_grant.returncode, 0, parent_grant.stdout + parent_grant.stderr)
+
+        target = os.path.join(self.root_path, "protected.txt")
+        with open(target, "wb") as stream:
+            stream.write(b"before")
+        protected = subprocess.run(
+            ["icacls", target, "/inheritance:r"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(protected.returncode, 0, protected.stdout + protected.stderr)
+
+        result = self.service.execute("write", {
+            "root_id": "workspace",
+            "relative_path": "protected.txt",
+            "content_base64": base64.b64encode(b"after").decode("ascii"),
+            "mode": "overwrite",
+        })
+        self.assertTrue(result["success"], result)
+
+        handle = rfs_engine._WindowsPathAccess._open_handle(
+            target, 0x00020000, 0
+        )
+        descriptor = ctypes.c_void_p()
+        dacl = ctypes.c_void_p()
+        try:
+            status = rfs_engine._ADVAPI32.GetSecurityInfo(
+                handle, 1, 0x00000004, None, None, ctypes.byref(dacl), None,
+                ctypes.byref(descriptor),
+            )
+            self.assertEqual(status, 0)
+            control = ctypes.c_ushort()
+            revision = ctypes.c_ulong()
+            self.assertTrue(rfs_engine._ADVAPI32.GetSecurityDescriptorControl(
+                descriptor, ctypes.byref(control), ctypes.byref(revision)
+            ))
+            self.assertTrue(control.value & 0x1000, "SE_DACL_PROTECTED was lost")
+        finally:
+            if descriptor:
+                rfs_engine._KERNEL32.LocalFree(descriptor)
+            rfs_engine._WindowsPathAccess._close(handle)
+
+        final_acl = subprocess.run(
+            ["icacls", target], capture_output=True, text=True, check=True
+        ).stdout
+        self.assertNotIn("S-1-5-32-545", final_acl)
+        self.assertNotIn("BUILTIN\\Users", final_acl)
+
     def test_handle_backed_write_read_stat_list_move_and_delete(self):
         encoded = base64.b64encode(b"AirBridge RFS handle I/O").decode("ascii")
         missing_parent = self.service.execute("write", {
