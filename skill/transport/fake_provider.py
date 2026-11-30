@@ -37,6 +37,11 @@ _KNOWN_CAPABILITIES = frozenset({
     "rfs.move",
     "rfs.delete",
     "rfs.delete_recursive",
+    "artifact.upload",
+    "artifact.download",
+    "artifact.status",
+    "artifact.cancel",
+    "artifact.resume",
 })
 
 _ROOT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
