@@ -114,6 +114,32 @@ class RequestTracker:
             }
             return self._snapshot_locked(self._records[normalized])
 
+    def retry_unknown(self, request_id: str, kind: str) -> bool:
+        """Re-arm an UNKNOWN logical request without changing its UUID.
+
+        This is an explicit caller action, not an automatic retry. The remote
+        RequestBroker remains responsible for enforcing the original payload
+        digest and returning a cached/running/unknown result.
+        """
+        normalized = self.validate_request_id(request_id)
+        if not isinstance(kind, str) or not kind.strip():
+            raise RequestTrackerError("request kind must be a non-empty string")
+        with self._lock:
+            self._prune_locked(time.monotonic())
+            record = self._records.get(normalized)
+            if record is None or record["kind"] != kind.strip():
+                return False
+            if record["state"] != "unknown":
+                return False
+            now = time.monotonic()
+            record["state"] = "pending"
+            record["error"] = None
+            record["result"] = None
+            record["completed_at"] = None
+            record["_created_monotonic"] = now
+            record["event"] = threading.Event()
+            return True
+
     def complete(
         self,
         request_id: str,
