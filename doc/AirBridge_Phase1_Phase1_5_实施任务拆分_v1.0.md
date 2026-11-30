@@ -1,6 +1,6 @@
 # AirBridge Phase 1 / Phase 1.5 实施任务拆分 v1.0
 
-**代码基线：** `main@851ad88de0bd0f9ba2cc925a49d6f0d9487c7a54`  
+**代码基线：** `main@95e7efd4f6337154642a2674a221358f57846575`  
 **日期：** 2026-11-30  
 **实施原则：** 先诊断，再结构重构；不提前进入 Phase 2。
 
@@ -102,7 +102,7 @@
 
 ### P1-05：RequestBroker / RequestTracker 职责边界
 
-**状态：分析文档已形成（本 PR）；不包含代码或协议实现。** 交付物：[《AirBridge P1-05：RequestTracker / RequestBroker / ShellEngine 职责边界与恢复矩阵 v1.0》](AirBridge_P1-05_RequestTracker_RequestBroker_ShellEngine_职责边界与恢复矩阵_v1.0.md)。
+**状态：已完成（PR #31，merge commit `95e7efd4f6337154642a2674a221358f57846575`）；不包含代码或协议实现。** 交付物：[《AirBridge P1-05：RequestTracker / RequestBroker / ShellEngine 职责边界与恢复矩阵 v1.0》](AirBridge_P1-05_RequestTracker_RequestBroker_ShellEngine_职责边界与恢复矩阵_v1.0.md)。
 
 
 梳理：
@@ -123,25 +123,26 @@
 
 本任务先明确现有状态语义和转换，不在 Phase 1 中提前实现新的七态任务模型。P1-05 已明确 Host A Tracker、Host B Broker、ShellEngine 和 Runtime Adapter 的职责边界、查询路径、重启矩阵、404/409 差异及永久所有权保留理由。
 
-### P1-06：Phase 1 文档和测试基线
+### P1-06：Phase 1 文档、测试与 CI 基线归档
 
-**状态：进行中。** P1-05 职责边界与恢复矩阵已作为独立文档交付；仍需汇总 Runtime Session、Build Identity、Gateway 审计/策略即时拦截、请求所有权/UNKNOWN 的测试证据和最终 CI 基线，并明确尚未完成的实机验收项。
+**状态：归档报告已在本分支提交，待 PR 审阅与合并。** 交付物：[《AirBridge P1-06：Phase 1 文档、测试与 CI 基线归档 v1.0》](AirBridge_P1-06_Phase1_文档测试与CI基线归档_v1.0.md)。
 
-形成：
+归档内容：
 
-- Runtime Session 状态机说明。
-- Build Identity 判定规则。
-- STDIO 动态策略测试报告。
-- Request / UNKNOWN 状态与所有权报告。
-- 当前 CI 基线记录。
+1. 汇总 P1-01 至 P1-05 的代码 / 文档交付、合并提交和 CI 证据。
+2. 明确 P1-03 Frozen STDIO 持续进程中的本地 Gateway / Agent 策略切换证据，与 Host A HTTP Token 撤销 / Scope 授权测试的覆盖边界；不夸大为完整跨层联动验收。
+3. 按工作流记录最新 main push 的 Run ID、head SHA 和结果；对仅由 PR / 指定分支触发的 Agent Security / M2.4 Credential 工作流单独列示。
+4. 登记 404/409 外部状态码差异、审计 decision 字段遗漏、永久 owner 生命周期、异步 Shell 重启恢复和物理双机验收待办。
+5. 明确 Phase 1 准出建议与 Phase 1.5 P1.5-01 的只读盘点边界。
 
-Phase 1 准出条件：
+**Phase 1 准出建议：** 自动化证据闭环完成后，可带已明确登记的非阻塞安全一致性修正和物理双机验收待办进入 Phase 1.5；不得将未完成的物理验收或跨层集成场景写成 PASS。最终准出以 P1-06 PR 审阅结果为准。
 
-- 握手状态可准确解释。
-- Build Identity 能区分 match / mismatch / unverified。
-- 服务端动态策略有持续会话测试证据。
-- 请求所有权和 UNKNOWN 处理有回归测试。
-- 现有 Windows EXE、Gateway 和 Transport CI 不回退。
+验收：
+
+- 交付矩阵中的每项结论均能追溯到 PR / Check-Runs / Actions Run 或明确标记为未完成。
+- main CI 按工作流分别记录，不把不同 head SHA 混写成同一提交全绿。
+- 物理 Host A/B 验收与 Hosted CI、Frozen EXE smoke 分层表达。
+- P1.5-01 仅做导入关系和类依赖只读盘点，不提前移动代码或改变行为。
 
 ## 2. Phase 1.5：airbridge_app.py 纯结构拆分
 
