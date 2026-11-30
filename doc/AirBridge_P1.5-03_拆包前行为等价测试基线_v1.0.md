@@ -103,6 +103,8 @@ python -m unittest discover -s test -p "test_runtime_session_protocol.py" -v
 python -m unittest discover -s test -p "test_runtime_session_build_identity.py" -v
 python -m unittest discover -s test -p "test_request_tracker.py" -v
 python -m unittest discover -s test -p "test_request_broker.py" -v
+python -m unittest discover -s test -p "test_agent_security.py" -v
+python -m unittest discover -s mcp_gateway/tests -v
 ```
 
 Windows Frozen EXE 回归：
@@ -118,7 +120,7 @@ Python 版本矩阵按现有 workflow 保持：Runtime 双工模拟与 Agent Sec
 以下是当前源码与测试定义的边界，不应误写为已有覆盖：
 
 1. 没有独立测试直接断言导入 `serial_worker` 不会加载 PySide6；P1.5-04A 应增加该导入隔离回归。
-2. 当前入口分流测试通过注入 runner 验证 dispatch；没有单独的子进程测试验证导入 `airbridge_entry` 后 STDIO 路径完全不加载 GUI / Qt 模块。可在 P1.5-03 补强测试或在 P1.5-04D 作为迁移验收门槛。
+2. 已在 PR #34 增加 `test_stdio_default_runner_does_not_import_qt_or_gui_modules`：通过干净子进程调用默认 `mcp stdio` runner，并 stub STDIO 恢复函数与 Gateway 主函数，断言没有导入 `PySide6`、`airbridge_app`、`airbridge_ui` 或 `airbridge_gui`。该测试验证入口分流与惰性导入边界，不验证 Gateway SDK 自身的完整导入依赖图；测试执行结果以 PR CI 为准。
 3. GUI smoke 目前从 `airbridge_app` 导入并 patch 旧 facade。迁移时必须更新 patch 位置，同时保留外部兼容导入测试。
 4. 当前没有单独的 HTTP API 模块导入隔离测试；P1.5-04B 应验证导入 `http_api` 不需要 PySide6。
 5. 当前 EXE workflow 的构建成功与 STDIO smoke 尚未直接检查四个新模块各自的冻结收集状态；P1.5-04D 应增加显式验证。
@@ -143,10 +145,11 @@ Python 版本矩阵按现有 workflow 保持：Runtime 双工模拟与 Agent Sec
 
 本报告核对的是 GitHub 远端 `main@3f36d7007d215b29cc80fd2d0c7d151f93e180ce` 的源码、测试文件、`AirBridge.spec` 与三个 workflow 定义。
 
-**未执行的事项：**
-- 未在本会话本地运行上述 Python 测试；
-- 未触发 GitHub Actions；
-- 未构建新的 AirBridge.exe；
+**本次更新后的执行状态（截至 commit `fec9584e3602bed1f0b3de0e326c9ea902585c6c`）：**
+- 已增加入口 STDIO 默认 runner 的干净子进程导入隔离测试；尚未取得该测试的 CI 执行结果；
+- 尚未在本会话本地运行上述 Python 测试；
+- 本次测试文件变更匹配 `build-airbridge-exe.yml` 的 paths，预期由 PR #34 触发 Windows EXE 构建与冻结 STDIO smoke；触发和结果待 GitHub Actions 确认；
+- 尚未构建新的 AirBridge.exe（由待执行的 CI 负责）；
 - 未执行 Host A/B 设备操作或实机验收。
 
-因此本报告建立的是“测试定义与验收门槛基线”，不是“本次基线测试全部 PASS”的执行报告。下一步可由 PR CI 对本文件无关的代码改动进行实际测试；P1.5-04A 开始前应先补齐第 7 节中影响结构拆分的导入隔离测试。
+因此本报告当前仍是“测试定义 + 导入隔离测试已补充、CI 结果待确认”的基线，不是“本次基线测试全部 PASS”的执行报告。
