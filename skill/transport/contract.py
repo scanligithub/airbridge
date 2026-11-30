@@ -329,8 +329,15 @@ def operation_response_from_wire(payload: Mapping[str, Any]) -> OperationRespons
     raw_state = payload.get("state")
     if not isinstance(raw_state, str):
         raise TransportContractError("wire response requires string state")
+    legacy_state = raw_state.upper()
+    state_aliases = {
+        "PENDING": OperationStatus.ACCEPTED,
+        "NOT_FOUND": OperationStatus.UNKNOWN,
+        "UNAVAILABLE": OperationStatus.UNKNOWN,
+        "UNCONFIRMED": OperationStatus.UNKNOWN,
+    }
     try:
-        status = OperationStatus(raw_state.upper())
+        status = state_aliases.get(legacy_state) or OperationStatus(legacy_state)
     except ValueError as exc:
         raise TransportContractError("wire state must be completed, accepted, or unknown") from exc
 
@@ -367,6 +374,11 @@ def operation_response_from_wire(payload: Mapping[str, Any]) -> OperationRespons
     if raw_result is not None and not isinstance(raw_result, Mapping):
         raise TransportContractError("wire result must be an object or null")
 
+    reason = payload.get("reason")
+    if status == OperationStatus.UNKNOWN and reason is None:
+        reason = error_text
+        error_text = None
+
     return OperationResponse(
         status=status,
         request_id=normalize_request_id(str(request_id)),
@@ -374,7 +386,7 @@ def operation_response_from_wire(payload: Mapping[str, Any]) -> OperationRespons
         result=raw_result,
         error=error_text,
         provider_request_id=payload.get("provider_request_id"),
-        reason=payload.get("reason"),
+        reason=reason,
         task_state=task_state,
         contract_version=str(payload.get("contract_version") or LEGACY_CONTRACT_VERSION),
         error_detail=error_detail,
