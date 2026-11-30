@@ -189,6 +189,34 @@ class WindowsRFSHandleTests(unittest.TestCase):
         self.assertNotIn("S-1-5-32-545", final_acl)
         self.assertNotIn("BUILTIN\\Users", final_acl)
 
+    def test_directory_listing_hashes_only_the_requested_page(self):
+        from unittest.mock import patch
+        import rfs_engine
+
+        directory = os.path.join(self.root_path, "paged")
+        os.makedirs(directory)
+        for index in range(5):
+            with open(os.path.join(directory, f"item-{index}.txt"), "wb") as stream:
+                stream.write(f"payload-{index}".encode("ascii"))
+
+        with patch.object(
+            rfs_engine._WindowsPathAccess,
+            "_hash_handle",
+            wraps=rfs_engine._WindowsPathAccess._hash_handle,
+        ) as hash_handle:
+            page = self.service.execute("list", {
+                "root_id": "workspace",
+                "relative_path": "paged",
+                "cursor": None,
+                "limit": 2,
+            })
+
+        self.assertTrue(page["success"], page)
+        self.assertEqual(len(page["items"]), 2)
+        self.assertEqual(page["next_cursor"], "2")
+        self.assertEqual(hash_handle.call_count, 2)
+        self.assertTrue(all(item["sha256"] for item in page["items"]))
+
     def test_handle_backed_write_read_stat_list_move_and_delete(self):
         encoded = base64.b64encode(b"AirBridge RFS handle I/O").decode("ascii")
         missing_parent = self.service.execute("write", {
