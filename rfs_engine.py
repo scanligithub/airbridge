@@ -24,7 +24,7 @@ from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Seque
 MAX_RFS_IO_BYTES = 40 * 1024
 MAX_RFS_RESULT_BYTES = 58 * 1024
 DEFAULT_PAGE_SIZE = 100
-MAX_PAGE_SIZE = 200
+MAX_PAGE_SIZE = 1000
 ROOTS_REGISTRY_KEY = r"SOFTWARE\AirBridge\RFS"
 ROOTS_REGISTRY_VALUE = "RootsJson"
 
@@ -227,6 +227,8 @@ def validate_relative_path(value: Any, allow_root: bool = True) -> Tuple[str, ..
     parts = value.split("/")
     if any(part.startswith(".__airbridge_rfs_") for part in parts):
         raise RFSException("INVALID_PATH", "reserved AirBridge temporary path prefix")
+    if len(parts) > 128:
+        raise RFSException("INVALID_PATH", "relative_path exceeds 128 path components")
     if any(part in ("", ".", "..") for part in parts):
         raise RFSException("INVALID_PATH", "empty, dot, and parent path segments are denied")
     for part in parts:
@@ -239,8 +241,8 @@ def validate_relative_path(value: Any, allow_root: bool = True) -> Tuple[str, ..
             raise RFSException("INVALID_PATH", f"reserved Windows device name: {part}")
         if len(part) > 255:
             raise RFSException("INVALID_PATH", "path component exceeds 255 characters")
-    if len(value.encode("utf-16-le")) // 2 > 2048:
-        raise RFSException("INVALID_PATH", "relative_path exceeds 2048 UTF-16 units")
+    if len(value) > 1024 or len(value.encode("utf-16-le")) // 2 > 1024:
+        raise RFSException("INVALID_PATH", "relative_path exceeds the 1024-character contract limit")
     return tuple(parts)
 
 
@@ -1001,7 +1003,6 @@ class _WindowsPathAccess:
                     "size": final_size,
                     "sha256": final_digest,
                     "version": final_digest,
-                    "mode": mode,
                 }
             finally:
                 if existing_handle is not None:
@@ -1046,7 +1047,6 @@ class _WindowsPathAccess:
                 "success": True,
                 "path": relative_path,
                 "created": True,
-                "parents": parents,
             }
 
     def move(
@@ -1202,7 +1202,6 @@ class _WindowsPathAccess:
             "success": True,
             "path": "/".join(parts),
             "deleted": True,
-            "recursive": False,
         }
 
 
@@ -1282,6 +1281,8 @@ class RFSService:
                 return access.delete(relative_path)
             raise RFSException("UNSUPPORTED_OPERATION", f"unsupported RFS operation: {operation}")
         except RFSException as exc:
+            if operation == "list" and exc.code == "NOT_FOUND":
+                exc = RFSException("NOT_DIRECTORY", "list target is not a directory")
             return {"success": False, "error": exc.as_error()}
         except Exception:
             # A low-level exception can occur after a mutation reached disk;
