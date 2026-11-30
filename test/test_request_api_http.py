@@ -27,6 +27,8 @@ class FakeWorker:
         self.auto_complete = True
         self.raise_on_send = False
         self.frames = []
+        self.rfs_requests = []
+        self.rfs_responses = []
         self.shell_task_finished = True
         self.shell_task_missing = False
         self.peer_build_identity = None
@@ -55,6 +57,51 @@ class FakeWorker:
             "size": 5,
             "content": "hello",
         }
+
+    def send_rfs_request_sync(self, request, timeout=15.0):
+        self.rfs_requests.append(dict(request))
+        request_id = request["request_id"]
+        kind = "rfs." + request["rfs_action"]
+        previous = self.request_tracker.get(request_id)
+        if previous.get("state") == "not_found":
+            self.request_tracker.register(request_id, kind)
+        elif previous.get("state") == "unknown":
+            if not self.request_tracker.retry_unknown(request_id, kind):
+                return {
+                    "request_id": request_id,
+                    "request_state": "unknown",
+                    "success": False,
+                    "error": {"code": "REQUEST_RETRY_REJECTED"},
+                }
+        else:
+            return previous.get("result") or {
+                "request_id": request_id,
+                "request_state": previous.get("state"),
+                "success": False,
+            }
+
+        if self.rfs_responses:
+            result = dict(self.rfs_responses.pop(0))
+        else:
+            result = {
+                "request_id": request_id,
+                "request_state": "completed",
+                "success": True,
+                "result": {"success": True, "exists": True},
+            }
+        error = result.get("error")
+        if isinstance(error, dict) and error.get("code") == "REQUEST_ID_CONFLICT":
+            tracker_state = "unknown"
+        else:
+            state = result.get("request_state", "unknown")
+            tracker_state = (
+                "completed" if state == "completed"
+                else "accepted" if state in ("accepted", "running", "pending")
+                else "failed" if state == "failed"
+                else "unknown"
+            )
+        self.request_tracker.complete(request_id, result, state=tracker_state)
+        return result
 
     def get_session_peer_status(self):
         return {
@@ -218,6 +265,88 @@ class CorrelatedRequestHTTPTests(unittest.TestCase):
         except urllib.error.HTTPError as exc:
             self.last_headers = dict(exc.headers.items())
             return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    def test_artifact_staging_root_discovery_requires_directional_scope(self):
+        from unittest.mock import Mock
+
+        service = Mock()
+        service.list_roots.side_effect = lambda direction: {
+            "success": True,
+            "direction": direction,
+            "roots": [{"local_root_id": f"local-{direction}", "max_file_bytes": 4096}],
+            "omitted_unsafe_root_count": 0,
+        }
+        upload_token = self.security.issue_token(
+            "artifact-uploader", ["artifact.upload"]
+        )["token"]
+        download_token = self.security.issue_token(
+            "artifact-downloader", ["artifact.download"]
+        )["token"]
+        rfs_only_token = self.security.issue_token(
+            "rfs-only", ["fs.roots.read"]
+        )["token"]
+
+        with patch("artifact_staging.ArtifactStagingService", return_value=service):
+            upload_status, upload = self._request_json(
+                "GET", "/api/v1/artifact-staging/roots/upload",
+                token=upload_token,
+            )
+            download_status, download = self._request_json(
+                "GET", "/api/v1/artifact-staging/roots/download",
+                token=download_token,
+            )
+            denied_status, denied = self._request_json(
+                "GET", "/api/v1/artifact-staging/roots/upload",
+                token=download_token,
+            )
+            unrelated_status, unrelated = self._request_json(
+                "GET", "/api/v1/artifact-staging/roots/upload",
+                token=rfs_only_token,
+            )
+
+        self.assertEqual(upload_status, 200, upload)
+        self.assertEqual(download_status, 200, download)
+        self.assertEqual(upload["direction"], "upload")
+        self.assertEqual(download["direction"], "download")
+        self.assertEqual(upload["roots"][0]["local_root_id"], "local-upload")
+        self.assertEqual(download["roots"][0]["local_root_id"], "local-download")
+        self.assertNotIn("path", upload["roots"][0])
+        self.assertNotIn("path", download["roots"][0])
+        self.assertEqual(denied_status, 403, denied)
+        self.assertEqual(
+            denied["error"]["required_scope"], "artifact.upload"
+        )
+        self.assertEqual(unrelated_status, 403, unrelated)
+        self.assertEqual(
+            unrelated["error"]["required_scope"], "artifact.upload"
+        )
+        self.assertEqual(
+            service.list_roots.call_args_list,
+            [unittest.mock.call("upload"), unittest.mock.call("download")],
+        )
+
+    def test_artifact_staging_errors_never_disclose_configured_paths(self):
+        from artifact_staging import ArtifactStagingError
+
+        token = self.security.issue_token(
+            "artifact-error-reader", ["artifact.upload"]
+        )["token"]
+        with patch(
+            "artifact_staging.ArtifactStagingService",
+            side_effect=ArtifactStagingError(
+                "STAGING_ROOT_PATH_INVALID",
+                r"C:\Users\owner\AppData\Local\AirBridge\secret",
+            ),
+        ):
+            status, body = self._request_json(
+                "GET",
+                "/api/v1/artifact-staging/roots/upload",
+                token=token,
+            )
+        self.assertEqual(status, 503, body)
+        self.assertEqual(body["error"]["code"], "STAGING_ROOT_PATH_INVALID")
+        self.assertNotIn("C:", str(body))
+        self.assertNotIn("secret", str(body))
 
     def test_rfs_read_and_write_actions_require_separate_scopes(self):
         read_token = self.security.issue_token(
@@ -1367,6 +1496,374 @@ class CorrelatedRequestHTTPTests(unittest.TestCase):
         self.assertEqual(retry["state"], "completed")
         self.assertEqual(len(self.worker.frames), 1)
         self.assertTrue(self.security.can_read_request(request_id, principal))
+
+    def test_root_aware_rfs_stat_uses_new_scope_and_separate_transport(self):
+        issued = self.security.issue_token("rfs-reader", ["fs.read"])
+        request_id = str(uuid.uuid4())
+        status, body = self._request_json(
+            "POST",
+            "/api/v1/rfs/stat",
+            {
+                "request_id": request_id,
+                "root_id": "workspace",
+                "relative_path": "project/design.brd",
+            },
+            token=issued["token"],
+        )
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["request_id"], request_id)
+        self.assertEqual(self.worker.rfs_requests[0]["rfs_action"], "stat")
+        self.assertEqual(self.worker.rfs_requests[0]["root_id"], "workspace")
+        self.assertNotIn("path", self.worker.rfs_requests[0])
+        self.assertEqual(self.worker.frames, [])
+
+    def test_roots_discovery_and_rfs_read_have_distinct_scopes(self):
+        roots_only = self.security.issue_token("roots-only", ["fs.roots.read"])
+        read_only = self.security.issue_token("read-only", ["fs.read"])
+        legacy = self.security.issue_token("legacy-fs", ["filesystem.read"])
+
+        status, roots = self._request_json(
+            "POST",
+            "/api/v1/rfs/roots",
+            {"request_id": str(uuid.uuid4())},
+            token=roots_only["token"],
+        )
+        self.assertEqual(status, 200, roots)
+
+        denied_status, denied = self._request_json(
+            "POST",
+            "/api/v1/rfs/roots",
+            {"request_id": str(uuid.uuid4())},
+            token=read_only["token"],
+        )
+        self.assertEqual(denied_status, 403, denied)
+        self.assertEqual(denied["error"]["required_scope"], "fs.roots.read")
+
+        legacy_status, legacy_denied = self._request_json(
+            "POST",
+            "/api/v1/rfs/stat",
+            {
+                "request_id": str(uuid.uuid4()),
+                "root_id": "workspace",
+                "relative_path": "board.brd",
+            },
+            token=legacy["token"],
+        )
+        self.assertEqual(legacy_status, 403, legacy_denied)
+        self.assertEqual(legacy_denied["error"]["required_scope"], "fs.read")
+
+    def test_rfs_list_default_parameters_have_stable_payload_identity(self):
+        issued = self.security.issue_token("rfs-list-defaults", ["fs.read"])
+        request_id = str(uuid.uuid4())
+
+        first_status, first = self._request_json(
+            "POST",
+            "/api/v1/rfs/list",
+            {
+                "request_id": request_id,
+                "root_id": "workspace",
+                "relative_path": "project",
+            },
+            token=issued["token"],
+        )
+        self.assertEqual(first_status, 200, first)
+        self.assertEqual(
+            self.worker.rfs_requests[0],
+            {
+                "request_id": request_id,
+                "rfs_action": "list",
+                "root_id": "workspace",
+                "relative_path": "project",
+                "cursor": None,
+                "limit": 100,
+            },
+        )
+
+        second_status, second = self._request_json(
+            "POST",
+            "/api/v1/rfs/list",
+            {
+                "request_id": request_id,
+                "root_id": "workspace",
+                "relative_path": "project",
+                "cursor": None,
+                "limit": 100,
+            },
+            token=issued["token"],
+        )
+        self.assertEqual(second_status, 200, second)
+        self.assertEqual(len(self.worker.rfs_requests), 1)
+
+    def test_rfs_completed_uuid_rejects_different_operation_or_payload(self):
+        issued = self.security.issue_token(
+            "rfs-contract", ["fs.roots.read", "fs.read"]
+        )
+        request_id = str(uuid.uuid4())
+        first_status, first = self._request_json(
+            "POST",
+            "/api/v1/rfs/roots",
+            {"request_id": request_id},
+            token=issued["token"],
+        )
+        self.assertEqual(first_status, 200, first)
+        self.assertEqual(len(self.worker.rfs_requests), 1)
+
+        changed_status, changed = self._request_json(
+            "POST",
+            "/api/v1/rfs/stat",
+            {
+                "request_id": request_id,
+                "root_id": "workspace",
+                "relative_path": "different.brd",
+            },
+            token=issued["token"],
+        )
+        self.assertEqual(changed_status, 409, changed)
+        self.assertEqual(changed["error"]["code"], "REQUEST_ID_CONFLICT")
+        self.assertEqual(changed["request_state"], "completed")
+        self.assertEqual(len(self.worker.rfs_requests), 1)
+        self.assertEqual(
+            self.worker.request_tracker.get(request_id)["state"], "completed"
+        )
+        audit = self.security.list_audit(agent_id="rfs-contract", limit=20)
+        conflict_audit = next(
+            row for row in audit
+            if row["request_id"] == request_id
+            and row["path"] == "/api/v1/rfs/stat"
+        )
+        self.assertEqual(conflict_audit["decision"], "denied")
+        self.assertEqual(conflict_audit["reason_code"], "RFS_REQUEST_ID_CONFLICT")
+        self.assertEqual(conflict_audit["http_status"], 409)
+        self.assertEqual(len(conflict_audit["payload_sha256"]), 64)
+        self.assertGreater(conflict_audit["payload_bytes"], 0)
+
+    def test_rfs_unknown_uuid_rejects_changed_payload_but_allows_original_replay(self):
+        issued = self.security.issue_token(
+            "rfs-unknown-contract", ["fs.roots.read", "fs.read"]
+        )
+        request_id = str(uuid.uuid4())
+        self.worker.rfs_responses = [
+            {
+                "request_id": request_id,
+                "request_state": "unknown",
+                "success": False,
+                "error": {"code": "RFS_OUTCOME_UNKNOWN"},
+            },
+        ]
+        original = {"request_id": request_id}
+        first_status, first = self._request_json(
+            "POST", "/api/v1/rfs/roots", original, token=issued["token"]
+        )
+        self.assertEqual(first_status, 503, first)
+        self.assertEqual(first["request_state"], "unknown")
+        self.assertEqual(len(self.worker.rfs_requests), 1)
+
+        changed_status, changed = self._request_json(
+            "POST",
+            "/api/v1/rfs/stat",
+            {
+                "request_id": request_id,
+                "root_id": "workspace",
+                "relative_path": "changed.brd",
+            },
+            token=issued["token"],
+        )
+        self.assertEqual(changed_status, 409, changed)
+        self.assertEqual(changed["error"]["code"], "REQUEST_ID_CONFLICT")
+        self.assertEqual(changed["request_state"], "unknown")
+        self.assertEqual(len(self.worker.rfs_requests), 1)
+        self.assertEqual(
+            self.worker.request_tracker.get(request_id)["state"], "unknown"
+        )
+
+        replay_status, replay = self._request_json(
+            "POST", "/api/v1/rfs/roots", original, token=issued["token"]
+        )
+        self.assertEqual(replay_status, 200, replay)
+        self.assertEqual(len(self.worker.rfs_requests), 2)
+        self.assertTrue(
+            all(item["request_id"] == request_id for item in self.worker.rfs_requests)
+        )
+
+    def test_rfs_request_uuid_is_bound_to_exact_agent_even_with_any_read_scope(self):
+        owner = self.security.issue_token("rfs-owner", ["fs.roots.read"])
+        broad_reader = self.security.issue_token(
+            "rfs-broad-reader", ["fs.roots.read", "request.read:any"]
+        )
+        request_id = str(uuid.uuid4())
+        first_status, first = self._request_json(
+            "POST", "/api/v1/rfs/roots",
+            {"request_id": request_id}, token=owner["token"],
+        )
+        self.assertEqual(first_status, 200, first)
+        self.assertEqual(len(self.worker.rfs_requests), 1)
+
+        foreign_status, foreign = self._request_json(
+            "POST", "/api/v1/rfs/roots",
+            {"request_id": request_id}, token=broad_reader["token"],
+        )
+        self.assertEqual(foreign_status, 404, foreign)
+        self.assertEqual(len(self.worker.rfs_requests), 1)
+
+    def test_unknown_rfs_request_can_only_be_retried_with_original_uuid(self):
+        issued = self.security.issue_token("rfs-retry", ["fs.roots.read"])
+        request_id = str(uuid.uuid4())
+        self.worker.rfs_responses = [
+            {
+                "request_id": request_id,
+                "request_state": "unknown",
+                "success": False,
+                "error": {"code": "RFS_OUTCOME_UNKNOWN"},
+            },
+            {
+                "request_id": request_id,
+                "request_state": "completed",
+                "success": True,
+                "result": {"success": True, "roots": []},
+            },
+        ]
+        payload = {"request_id": request_id}
+        first_status, first = self._request_json(
+            "POST", "/api/v1/rfs/roots", payload, token=issued["token"]
+        )
+        second_status, second = self._request_json(
+            "POST", "/api/v1/rfs/roots", payload, token=issued["token"]
+        )
+        self.assertEqual(first_status, 503, first)
+        self.assertEqual(first["request_state"], "unknown")
+        self.assertEqual(second_status, 200, second)
+        self.assertEqual(len(self.worker.rfs_requests), 2)
+        self.assertEqual(
+            [item["request_id"] for item in self.worker.rfs_requests],
+            [request_id, request_id],
+        )
+
+    def test_request_id_conflict_remains_unknown_and_can_recover_from_broker_cache(self):
+        issued = self.security.issue_token("rfs-conflict", ["fs.roots.read"])
+        request_id = str(uuid.uuid4())
+        self.worker.rfs_responses = [
+            {
+                "request_id": request_id,
+                "request_state": "unknown",
+                "success": False,
+                "error": {"code": "RFS_OUTCOME_UNKNOWN"},
+            },
+            {
+                "request_id": request_id,
+                "request_state": "failed",
+                "success": False,
+                "error": {"code": "REQUEST_ID_CONFLICT"},
+            },
+            {
+                "request_id": request_id,
+                "request_state": "completed",
+                "success": True,
+                "result": {"success": True, "roots": []},
+            },
+        ]
+        payload = {"request_id": request_id}
+        first_status, _ = self._request_json(
+            "POST", "/api/v1/rfs/roots", payload, token=issued["token"]
+        )
+        conflict_status, conflict = self._request_json(
+            "POST", "/api/v1/rfs/roots", payload, token=issued["token"]
+        )
+        final_status, final = self._request_json(
+            "POST", "/api/v1/rfs/roots", payload, token=issued["token"]
+        )
+        self.assertEqual(first_status, 503)
+        self.assertEqual(conflict_status, 409, conflict)
+        self.assertEqual(conflict["request_state"], "unknown")
+        self.assertEqual(final_status, 200, final)
+        self.assertEqual(len(self.worker.rfs_requests), 3)
+        self.assertTrue(
+            all(item["request_id"] == request_id for item in self.worker.rfs_requests)
+        )
+
+    def test_owned_rfs_uuid_can_be_replayed_after_tracker_entry_expires(self):
+        issued = self.security.issue_token("rfs-expired-tracker", ["fs.roots.read"])
+        request_id = str(uuid.uuid4())
+        self.worker.rfs_responses = [
+            {
+                "request_id": request_id,
+                "request_state": "unknown",
+                "success": False,
+                "error": {"code": "RFS_OUTCOME_UNKNOWN"},
+            },
+            {
+                "request_id": request_id,
+                "request_state": "completed",
+                "success": True,
+                "result": {"success": True, "roots": []},
+            },
+        ]
+        payload = {"request_id": request_id}
+        first_status, _ = self._request_json(
+            "POST", "/api/v1/rfs/roots", payload, token=issued["token"]
+        )
+        self.assertEqual(first_status, 503)
+        self.worker.request_tracker._records.pop(request_id)
+        second_status, second = self._request_json(
+            "POST", "/api/v1/rfs/roots", payload, token=issued["token"]
+        )
+        self.assertEqual(second_status, 200, second)
+        self.assertEqual(len(self.worker.rfs_requests), 2)
+
+    def test_rfs_rejects_extra_fields_without_dispatching(self):
+        issued = self.security.issue_token("rfs-strict", ["fs.read"])
+        status, body = self._request_json(
+            "POST",
+            "/api/v1/rfs/stat",
+            {
+                "request_id": str(uuid.uuid4()),
+                "root_id": "workspace",
+                "relative_path": "file.brd",
+                "path": r"C:\Users\Public\secret.txt",
+            },
+            token=issued["token"],
+        )
+        self.assertEqual(status, 400, body)
+        self.assertEqual(len(self.worker.rfs_requests), 0)
+
+    def test_rfs_list_rejects_null_and_invalid_limit_without_binding_uuid(self):
+        issued = self.security.issue_token("rfs-list-limit", ["fs.read"])
+        request_id = str(uuid.uuid4())
+        for invalid_limit in (None, True, 0, 1001, "10"):
+            status, body = self._request_json(
+                "POST",
+                "/api/v1/rfs/list",
+                {
+                    "request_id": request_id,
+                    "root_id": "workspace",
+                    "relative_path": "project",
+                    "limit": invalid_limit,
+                },
+                token=issued["token"],
+            )
+            self.assertEqual(status, 400, (invalid_limit, body))
+            self.assertEqual(body["state"], "not_submitted")
+            self.assertEqual(body["error"]["code"], "INVALID_ARGUMENT")
+            self.assertEqual(self.worker.rfs_requests, [])
+            self.assertFalse(
+                self.security.owns_request(request_id, "rfs-list-limit")
+            )
+
+        ok_status, ok_body = self._request_json(
+            "POST",
+            "/api/v1/rfs/list",
+            {
+                "request_id": request_id,
+                "root_id": "workspace",
+                "relative_path": "project",
+            },
+            token=issued["token"],
+        )
+        self.assertEqual(ok_status, 200, ok_body)
+        self.assertEqual(len(self.worker.rfs_requests), 1)
+        self.assertEqual(self.worker.rfs_requests[0]["limit"], 100)
+        self.assertTrue(
+            self.security.owns_request(request_id, "rfs-list-limit")
+        )
 
 if __name__ == "__main__":
     unittest.main()

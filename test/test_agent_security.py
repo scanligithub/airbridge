@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 import tempfile
 import unittest
 from pathlib import Path
 
 from agent_security import (
     AgentAuthenticationError,
+    AgentAuthorizationError,
     AgentPrincipal,
     AgentSecurityError,
     AgentSecurityStore,
@@ -85,6 +87,90 @@ class AgentSecurityStoreTests(unittest.TestCase):
         with self.assertRaises(AgentSecurityError):
             self.store.issue_token("../other", ["runtime.read"])
 
+    def test_fine_grained_rfs_and_artifact_scopes_are_registered(self):
+        scopes = [
+            "fs.roots.read",
+            "fs.read",
+            "fs.write",
+            "fs.move",
+            "fs.delete",
+            "fs.delete_recursive",
+            "artifact.upload",
+            "artifact.download",
+            "artifact.cancel",
+        ]
+        issued = self.store.issue_token("rfs-agent", scopes)
+        principal = self.store.authenticate("Bearer " + issued["token"])
+        self.assertEqual(set(principal.scopes), set(scopes))
+        for scope in scopes:
+            with self.subTest(scope=scope):
+                self.assertTrue(principal.allows(scope))
+
+    def test_legacy_filesystem_scopes_do_not_grant_new_rfs_scopes(self):
+        legacy = AgentPrincipal(
+            agent_id="legacy-agent",
+            token_id="legacy-token",
+            scopes=("filesystem.read", "filesystem.write"),
+        )
+        for scope in (
+            "fs.roots.read",
+            "fs.read",
+            "fs.write",
+            "fs.move",
+            "fs.delete",
+            "fs.delete_recursive",
+            "artifact.upload",
+            "artifact.download",
+            "artifact.cancel",
+        ):
+            with self.subTest(scope=scope):
+                self.assertFalse(legacy.allows(scope))
+
+    def test_rfs_request_contract_binds_owner_operation_and_payload(self):
+        request_id = "913c8b98-dcdf-48d7-9b68-2d17aebd688a"
+        digest = hashlib.sha256(b'{"root_id":"workspace"}').hexdigest()
+
+        self.assertTrue(
+            self.store.bind_rfs_request_contract(
+                request_id, "rfs-agent", "roots_list", digest
+            )
+        )
+        self.assertFalse(
+            self.store.bind_rfs_request_contract(
+                request_id, "rfs-agent", "roots_list", digest
+            )
+        )
+        self.assertTrue(self.store.owns_request(request_id, "rfs-agent"))
+
+        with self.assertRaisesRegex(AgentSecurityError, "REQUEST_ID_CONFLICT"):
+            self.store.bind_rfs_request_contract(
+                request_id,
+                "rfs-agent",
+                "stat",
+                digest,
+            )
+        different_digest = hashlib.sha256(b'{"root_id":"other"}').hexdigest()
+        with self.assertRaisesRegex(AgentSecurityError, "REQUEST_ID_CONFLICT"):
+            self.store.bind_rfs_request_contract(
+                request_id,
+                "rfs-agent",
+                "roots_list",
+                different_digest,
+            )
+        with self.assertRaises(AgentAuthorizationError):
+            self.store.bind_rfs_request_contract(
+                request_id, "other-agent", "roots_list", digest
+            )
+
+    def test_rfs_contract_fails_closed_when_request_uuid_has_legacy_owner(self):
+        request_id = "1c087bba-7022-48c5-a52a-3a9d5bcff005"
+        self.store.bind_request_owner(request_id, "existing-agent")
+        digest = hashlib.sha256(b"{}").hexdigest()
+        with self.assertRaisesRegex(AgentSecurityError, "REQUEST_ID_CONFLICT"):
+            self.store.bind_rfs_request_contract(
+                request_id, "existing-agent", "roots_list", digest
+            )
+
     def test_request_status_is_scoped_to_owning_agent(self):
         a = self.store.issue_token("antigravity", ["request.read"])
         b = self.store.issue_token("opencode", ["request.read"])
@@ -94,6 +180,19 @@ class AgentSecurityStoreTests(unittest.TestCase):
         self.store.bind_request_owner(request_id, "antigravity")
         self.assertTrue(self.store.can_read_request(request_id, principal_a))
         self.assertFalse(self.store.can_read_request(request_id, principal_b))
+
+    def test_request_read_any_does_not_override_exact_owner_check(self):
+        owner_token = self.store.issue_token("owner-agent", ["request.read"])
+        broad_reader_token = self.store.issue_token(
+            "broad-reader", ["request.read:any"]
+        )
+        broad_reader = self.store.authenticate("Bearer " + broad_reader_token["token"])
+        request_id = "d20f8b2c-6d01-4f9b-9c18-53ddf5dcae31"
+        self.store.bind_request_owner(request_id, "owner-agent")
+
+        self.assertTrue(self.store.can_read_request(request_id, broad_reader))
+        self.assertFalse(self.store.owns_request(request_id, broad_reader.agent_id))
+        self.assertTrue(self.store.owns_request(request_id, "owner-agent"))
 
     def test_release_request_owner_only_removes_matching_agent_binding(self):
         request_id = "d20f8b2c-6d01-4f9b-9c18-53ddf5dcae31"

@@ -121,6 +121,28 @@ class AirBridgeHttpClient:
             timeout_seconds=http_timeout_seconds,
         )
 
+    def rfs_roots(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request_json("POST", "/api/v1/rfs/roots", payload=payload)
+
+    def rfs_stat(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request_json("POST", "/api/v1/rfs/stat", payload=payload)
+
+    def rfs_list(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request_json("POST", "/api/v1/rfs/list", payload=payload)
+
+    def rfs_read(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request_json("POST", "/api/v1/rfs/read", payload=payload)
+
+    def artifact_upload_roots(self) -> dict[str, Any]:
+        return self.request_json(
+            "GET", "/api/v1/artifact-staging/roots/upload"
+        )
+
+    def artifact_download_roots(self) -> dict[str, Any]:
+        return self.request_json(
+            "GET", "/api/v1/artifact-staging/roots/download"
+        )
+
     def get_request_status(self, request_id: str) -> dict[str, Any]:
         encoded_id = quote(request_id, safe="")
         return self.request_json("GET", f"/api/v1/requests/{encoded_id}")

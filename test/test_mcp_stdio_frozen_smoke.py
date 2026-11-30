@@ -29,6 +29,12 @@ EXPECTED_TOOLS = {
     "airbridge_shell_execute",
     "airbridge_eda_execute",
     "airbridge_request_status",
+    "airbridge_rfs_roots",
+    "airbridge_rfs_stat",
+    "airbridge_rfs_list",
+    "airbridge_rfs_read",
+    "airbridge_artifact_upload_roots",
+    "airbridge_artifact_download_roots",
 }
 
 
@@ -45,6 +51,20 @@ class _FakeAirBridgeHandler(BaseHTTPRequestHandler):
             status = 200
         elif self.path == "/api/v1/eda/versions":
             payload = {"success": True, "capture": ["17.2"]}
+            status = 200
+        elif self.path == "/api/v1/artifact-staging/roots/upload":
+            payload = {
+                "success": True,
+                "direction": "upload",
+                "roots": [{"local_root_id": "local-upload"}],
+            }
+            status = 200
+        elif self.path == "/api/v1/artifact-staging/roots/download":
+            payload = {
+                "success": True,
+                "direction": "download",
+                "roots": [{"local_root_id": "local-download"}],
+            }
             status = 200
         elif self.path.startswith("/api/v1/requests/"):
             request_id = self.path.rsplit("/", 1)[-1]
@@ -68,10 +88,7 @@ class _FakeAirBridgeHandler(BaseHTTPRequestHandler):
         size = int(self.headers.get("Content-Length", "0"))
         payload = json.loads(self.rfile.read(size).decode("utf-8"))
         type(self).requests.append("POST " + self.path)
-        if self.path != "/api/v1/shell/exec":
-            response = {"state": "not_submitted", "error": "unexpected path"}
-            status = 404
-        else:
+        if self.path == "/api/v1/shell/exec":
             response = {
                 "request_id": payload["request_id"],
                 "kind": "shell.exec",
@@ -84,6 +101,20 @@ class _FakeAirBridgeHandler(BaseHTTPRequestHandler):
                 },
             }
             status = 200
+        elif self.path == "/api/v1/rfs/roots":
+            response = {
+                "request_id": payload["request_id"],
+                "request_state": "completed",
+                "success": True,
+                "roots": [],
+            }
+            status = 200
+        elif self.path.startswith("/api/v1/rfs/"):
+            response = {"state": "not_implemented", "error": "unexpected RFS test path"}
+            status = 404
+        else:
+            response = {"state": "not_submitted", "error": "unexpected path"}
+            status = 404
         raw = json.dumps(response).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -126,6 +157,20 @@ def _assert_m2_5_input_schemas(tools) -> None:
                 f"{name} must not declare required arguments: {schema!r}"
             )
 
+    for name in (
+        "airbridge_artifact_upload_roots",
+        "airbridge_artifact_download_roots",
+    ):
+        schema = _get_tool_input_schema(by_name[name])
+        if schema.get("type") != "object" or schema.get("properties") != {}:
+            raise AssertionError(
+                f"{name} must expose an empty object schema: {schema!r}"
+            )
+        if "required" in schema:
+            raise AssertionError(
+                f"{name} must not declare required arguments: {schema!r}"
+            )
+
     request_schema = _get_tool_input_schema(
         by_name["airbridge_request_status"]
     )
@@ -138,6 +183,33 @@ def _assert_m2_5_input_schemas(tools) -> None:
         raise AssertionError(
             f"request_id must be published as a UUID string: {request_id!r}"
         )
+
+    roots_schema = _get_tool_input_schema(by_name["airbridge_rfs_roots"])
+    if roots_schema.get("required") != ["request_id"]:
+        raise AssertionError(f"RFS roots schema mismatch: {roots_schema!r}")
+    roots_request_id = roots_schema.get("properties", {}).get("request_id", {})
+    if roots_request_id.get("type") != "string" or roots_request_id.get("format") != "uuid":
+        raise AssertionError(f"RFS request_id must be UUID: {roots_request_id!r}")
+
+    stat_schema = _get_tool_input_schema(by_name["airbridge_rfs_stat"])
+    if stat_schema.get("required") != ["request_id", "root_id"]:
+        raise AssertionError(f"RFS stat required fields mismatch: {stat_schema!r}")
+    stat_properties = stat_schema.get("properties", {})
+    if stat_properties.get("root_id", {}).get("maxLength") != 128:
+        raise AssertionError(f"RFS root_id must be bounded: {stat_properties!r}")
+    if stat_properties.get("relative_path", {}).get("maxLength") != 2048:
+        raise AssertionError(f"RFS relative_path must be bounded: {stat_properties!r}")
+
+    list_schema = _get_tool_input_schema(by_name["airbridge_rfs_list"])
+    list_properties = list_schema.get("properties", {})
+    if list_properties.get("limit", {}).get("maximum") != 1000:
+        raise AssertionError(f"RFS list limit must be bounded: {list_properties!r}")
+
+    read_schema = _get_tool_input_schema(by_name["airbridge_rfs_read"])
+    if read_schema.get("required") != ["request_id", "root_id", "relative_path"]:
+        raise AssertionError(f"RFS read required fields mismatch: {read_schema!r}")
+    if "path" in read_schema.get("properties", {}):
+        raise AssertionError("RFS read must not expose an absolute path field")
 
     shell_schema = _get_tool_input_schema(by_name["airbridge_shell_execute"])
     if shell_schema.get("required") != ["request_id", "command"]:
@@ -260,6 +332,40 @@ async def exercise_frozen_stdio(
             raise AssertionError(
                 f"Frozen generic Shell tool failed: {shell_result.structured_content!r}"
             )
+        rfs_request_id = str(uuid.uuid4())
+        rfs_roots_result = await client.call_tool(
+            "airbridge_rfs_roots",
+            {"request_id": rfs_request_id},
+        )
+        upload_roots_result = await client.call_tool(
+            "airbridge_artifact_upload_roots", {}
+        )
+        download_roots_result = await client.call_tool(
+            "airbridge_artifact_download_roots", {}
+        )
+        if (
+            rfs_roots_result.is_error
+            or rfs_roots_result.structured_content.get("request_id") != rfs_request_id
+            or rfs_roots_result.structured_content.get("request_state") != "completed"
+        ):
+            raise AssertionError(
+                f"Frozen read-only RFS roots tool failed: {rfs_roots_result.structured_content!r}"
+            )
+        if (
+            upload_roots_result.is_error
+            or upload_roots_result.structured_content.get("direction") != "upload"
+        ):
+            raise AssertionError(
+                f"Frozen Artifact upload-root discovery failed: {upload_roots_result.structured_content!r}"
+            )
+        if (
+            download_roots_result.is_error
+            or download_roots_result.structured_content.get("direction") != "download"
+        ):
+            raise AssertionError(
+                f"Frozen Artifact download-root discovery failed: {download_roots_result.structured_content!r}"
+            )
+
         status_result = await client.call_tool(
             "airbridge_request_status",
             {"request_id": shell_request_id},
@@ -308,6 +414,26 @@ async def exercise_frozen_stdio(
                 "command": "SENSITIVE_SHELL_COMMAND_MUST_NOT_BE_STORED",
             }),
             ("airbridge_request_status", {"request_id": str(uuid.uuid4())}),
+            ("airbridge_rfs_roots", {"request_id": str(uuid.uuid4())}),
+            ("airbridge_rfs_stat", {
+                "request_id": str(uuid.uuid4()),
+                "root_id": "workspace",
+                "relative_path": "board.brd",
+            }),
+            ("airbridge_rfs_list", {
+                "request_id": str(uuid.uuid4()),
+                "root_id": "workspace",
+                "relative_path": "",
+            }),
+            ("airbridge_rfs_read", {
+                "request_id": str(uuid.uuid4()),
+                "root_id": "workspace",
+                "relative_path": "board.brd",
+                "offset": 0,
+                "length": 64,
+            }),
+            ("airbridge_artifact_upload_roots", {}),
+            ("airbridge_artifact_download_roots", {}),
             ("airbridge_get_eda_versions", {}),
             ("airbridge_eda_execute", {
                 "script": "SENSITIVE_EDA_SCRIPT_MUST_NOT_BE_STORED",
@@ -364,6 +490,12 @@ async def exercise_frozen_stdio(
             (agent_id, "airbridge_get_capabilities", "DENY", "GATEWAY_DISABLED"),
             (agent_id, "airbridge_shell_execute", "DENY", "GATEWAY_DISABLED"),
             (agent_id, "airbridge_request_status", "DENY", "GATEWAY_DISABLED"),
+            (agent_id, "airbridge_rfs_roots", "DENY", "GATEWAY_DISABLED"),
+            (agent_id, "airbridge_rfs_stat", "DENY", "GATEWAY_DISABLED"),
+            (agent_id, "airbridge_rfs_list", "DENY", "GATEWAY_DISABLED"),
+            (agent_id, "airbridge_rfs_read", "DENY", "GATEWAY_DISABLED"),
+            (agent_id, "airbridge_artifact_upload_roots", "DENY", "GATEWAY_DISABLED"),
+            (agent_id, "airbridge_artifact_download_roots", "DENY", "GATEWAY_DISABLED"),
             (agent_id, "airbridge_get_eda_versions", "DENY", "GATEWAY_DISABLED"),
             (agent_id, "airbridge_eda_execute", "DENY", "GATEWAY_DISABLED"),
             (agent_id, "airbridge_get_eda_versions", "DENY", "AGENT_DISABLED"),
@@ -493,6 +625,9 @@ def main() -> int:
             )
         expected_requests = [
             "POST /api/v1/shell/exec",
+            "POST /api/v1/rfs/roots",
+            "GET /api/v1/artifact-staging/roots/upload",
+            "GET /api/v1/artifact-staging/roots/download",
             "GET /api/v1/requests/" + shell_request_id,
             "POST /api/v1/shell/exec",
             "GET /api/v1/requests/" + custom_client_request_id,

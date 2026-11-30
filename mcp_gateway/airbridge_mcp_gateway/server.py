@@ -26,7 +26,9 @@ def create_server(gateway: AirBridgeGateway | None = None) -> MCPServer:
         instructions=(
             "Provides domain-neutral access to the local AirBridge HTTP API. "
             "It does not interpret EDA scripts or provide Capture/Allegro business APIs. "
-            "Never resubmit an execution whose result is unconfirmed; query its request_id."
+            "Never resubmit an execution whose result is unconfirmed; query its request_id. "
+            "RFS tools are read-only and require root_id plus relative_path; never supply "
+            "an absolute host path."
         ),
     )
 
@@ -107,6 +109,86 @@ def create_server(gateway: AirBridgeGateway | None = None) -> MCPServer:
     def airbridge_request_status(request_id: UUID) -> dict[str, Any]:
         """Read the state/result for a previously returned AirBridge request_id."""
         return service.get_request_status(str(request_id))
+
+    @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+    def airbridge_rfs_roots(request_id: UUID) -> dict[str, Any]:
+        """List non-sensitive Host-B RFS roots; requires fs.roots.read.
+
+        The request_id is a caller-generated UUID. On UNKNOWN, retry only with
+        this same UUID and identical operation payload.
+        """
+        return service.rfs_roots(str(request_id))
+
+    @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+    def airbridge_rfs_stat(
+        request_id: UUID,
+        root_id: Annotated[str, Field(min_length=1, max_length=128)],
+        relative_path: Annotated[str, Field(max_length=2048)] = "",
+    ) -> dict[str, Any]:
+        """Read metadata for one Host-B path; requires fs.read.
+
+        Paths are root-relative. Absolute paths, drive letters and UNC paths
+        are not part of this tool contract.
+        """
+        return service.rfs_stat(
+            str(request_id), root_id=root_id, relative_path=relative_path
+        )
+
+    @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+    def airbridge_rfs_list(
+        request_id: UUID,
+        root_id: Annotated[str, Field(min_length=1, max_length=128)],
+        relative_path: Annotated[str, Field(max_length=2048)] = "",
+        cursor: Annotated[str | None, Field(max_length=4096)] = None,
+        limit: Annotated[int, Field(strict=True, ge=1, le=1000)] = 100,
+    ) -> dict[str, Any]:
+        """List one bounded page in a Host-B root; requires fs.read."""
+        return service.rfs_list(
+            str(request_id),
+            root_id=root_id,
+            relative_path=relative_path,
+            cursor=cursor,
+            limit=limit,
+        )
+
+    @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+    def airbridge_rfs_read(
+        request_id: UUID,
+        root_id: Annotated[str, Field(min_length=1, max_length=128)],
+        relative_path: Annotated[str, Field(min_length=1, max_length=2048)],
+        offset: Annotated[int, Field(strict=True, ge=0)] = 0,
+        length: Annotated[int | None, Field(strict=True, ge=0)] = None,
+    ) -> dict[str, Any]:
+        """Read a bounded byte range from a Host-B file; requires fs.read.
+
+        Large files must use Artifact-RFS in a later phase; do not pass full
+        file content through MCP JSON.
+        """
+        return service.rfs_read(
+            str(request_id),
+            root_id=root_id,
+            relative_path=relative_path,
+            offset=offset,
+            length=length,
+        )
+
+    @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+    def airbridge_artifact_upload_roots() -> dict[str, Any]:
+        """List validated Host-A staging roots permitted as upload sources.
+
+        Requires artifact.upload. Returns local_root_id and safe metadata only;
+        this tool does not read, transfer, or upload any file.
+        """
+        return service.artifact_upload_roots()
+
+    @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+    def airbridge_artifact_download_roots() -> dict[str, Any]:
+        """List validated Host-A staging roots permitted as download targets.
+
+        Requires artifact.download. Returns local_root_id and safe metadata only;
+        this tool does not create, write, or download any file.
+        """
+        return service.artifact_download_roots()
 
     return server
 

@@ -1,0 +1,72 @@
+name: Host A Artifact Staging Security CI
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "artifact_staging.py"
+      - "rfs_engine.py"
+      - "test/test_artifact_staging.py"
+      - "test/test_rfs_engine.py"
+      - "test/test_serial_worker_rfs_retry.py"
+      - "test/test_agent_security.py"
+      - ".github/workflows/artifact-staging-security-ci.yml"
+  push:
+    branches:
+      - feature/p2-03b-host-a-staging-rfs-gateway
+    paths:
+      - "artifact_staging.py"
+      - "rfs_engine.py"
+      - "test/test_artifact_staging.py"
+      - "test/test_rfs_engine.py"
+      - "test/test_serial_worker_rfs_retry.py"
+      - "test/test_agent_security.py"
+      - ".github/workflows/artifact-staging-security-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-artifact-staging:
+    name: Windows Python ${{ matrix.python-version }}
+    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Compile staging, RFS and security modules
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python --version
+          python -m py_compile artifact_staging.py rfs_engine.py request_tracker.py request_broker.py serial_worker.py agent_security.py test/test_artifact_staging.py test/test_rfs_engine.py test/test_serial_worker_rfs_retry.py test/test_agent_security.py
+
+      - name: Run Host A Artifact staging registry and Windows path boundary tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -m unittest discover -s test -p "test_artifact_staging.py" -v
+
+      - name: Run Host B RFS Windows path and handle regression tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -m unittest discover -s test -p "test_rfs_engine.py" -v
+
+      - name: Run Agent scope, ownership, audit and retry integration regressions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -m unittest discover -s test -p "test_agent_security.py" -v
+          python -m unittest discover -s test -p "test_serial_worker_rfs_retry.py" -v

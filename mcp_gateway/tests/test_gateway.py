@@ -53,6 +53,18 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(200, {"state": "negotiated", "features": ["request.correlation"]})
         elif path == "/api/v1/eda/versions":
             self._send(200, {"success": True, "capture": ["17.2"]})
+        elif path == "/api/v1/artifact-staging/roots/upload":
+            self._send(200, {
+                "success": True,
+                "direction": "upload",
+                "roots": [{"local_root_id": "upload-root", "max_file_bytes": 1024}],
+            })
+        elif path == "/api/v1/artifact-staging/roots/download":
+            self._send(200, {
+                "success": True,
+                "direction": "download",
+                "roots": [{"local_root_id": "download-root", "max_file_bytes": 2048}],
+            })
         elif path.startswith("/api/v1/requests/"):
             request_id = unquote(path.rsplit("/", 1)[-1])
             self._send(200, {"request_id": request_id, "state": "completed", "result": {"success": True}})
@@ -92,6 +104,18 @@ class _Handler(BaseHTTPRequestHandler):
                     "exit_code": 0,
                     "stdout": "Host B current directory",
                     "stderr": "",
+                },
+            })
+        elif path.startswith("/api/v1/rfs/"):
+            self._send(200, {
+                "request_id": payload["request_id"],
+                "request_state": "completed",
+                "success": True,
+                "result": {
+                    "success": True,
+                    "operation": path.rsplit("/", 1)[-1],
+                    "root_id": payload.get("root_id"),
+                    "relative_path": payload.get("relative_path", ""),
                 },
             })
         else:
@@ -372,6 +396,119 @@ class GatewayTests(unittest.TestCase):
         result = gateway.execute_eda(script="puts rejected")
         self.assertEqual(result["state"], "rate_limited")
         self.assertNotIn("request_id", result)
+
+    def test_artifact_staging_root_discovery_uses_fixed_read_only_endpoints(self):
+        upload = self.gateway.artifact_upload_roots()
+        download = self.gateway.artifact_download_roots()
+        self.assertEqual(upload["direction"], "upload")
+        self.assertEqual(download["direction"], "download")
+        self.assertEqual(
+            [item[1] for item in _State.requests],
+            [
+                "/api/v1/artifact-staging/roots/upload",
+                "/api/v1/artifact-staging/roots/download",
+            ],
+        )
+        self.assertEqual([item[0] for item in _State.requests], ["GET", "GET"])
+        self.assertEqual(
+            _State.authorization_headers,
+            ["Bearer test-agent-token", "Bearer test-agent-token"],
+        )
+        self.assertTrue(all(item[2] is None for item in _State.requests))
+
+    def test_rfs_roots_uses_fixed_endpoint_and_caller_uuid(self):
+        request_id = str(uuid.uuid4())
+        result = self.gateway.rfs_roots(request_id)
+        self.assertEqual(result["request_id"], request_id)
+        method, path, payload = _State.requests[-1]
+        self.assertEqual(method, "POST")
+        self.assertEqual(path, "/api/v1/rfs/roots")
+        self.assertEqual(payload, {"request_id": request_id})
+        self.assertEqual(_State.authorization_headers[-1], "Bearer test-agent-token")
+
+    def test_rfs_stat_list_and_read_use_root_relative_payloads(self):
+        request_id = str(uuid.uuid4())
+        stat = self.gateway.rfs_stat(
+            request_id, root_id="workspace", relative_path="project/board.brd"
+        )
+        self.assertEqual(stat["request_id"], request_id)
+        self.assertEqual(_State.requests[-1][1], "/api/v1/rfs/stat")
+        self.assertEqual(
+            _State.requests[-1][2],
+            {
+                "request_id": request_id,
+                "root_id": "workspace",
+                "relative_path": "project/board.brd",
+            },
+        )
+
+        next_id = str(uuid.uuid4())
+        listed = self.gateway.rfs_list(
+            next_id, root_id="workspace", relative_path="project",
+            cursor="page-cursor", limit=25,
+        )
+        self.assertEqual(listed["request_id"], next_id)
+        self.assertEqual(_State.requests[-1][1], "/api/v1/rfs/list")
+        self.assertEqual(
+            _State.requests[-1][2],
+            {
+                "request_id": next_id,
+                "root_id": "workspace",
+                "relative_path": "project",
+                "cursor": "page-cursor",
+                "limit": 25,
+            },
+        )
+
+        read_id = str(uuid.uuid4())
+        read = self.gateway.rfs_read(
+            read_id, root_id="workspace", relative_path="project/board.brd",
+            offset=16, length=128,
+        )
+        self.assertEqual(read["request_id"], read_id)
+        self.assertEqual(_State.requests[-1][1], "/api/v1/rfs/read")
+        self.assertEqual(
+            _State.requests[-1][2],
+            {
+                "request_id": read_id,
+                "root_id": "workspace",
+                "relative_path": "project/board.brd",
+                "offset": 16,
+                "length": 128,
+            },
+        )
+        self.assertTrue(all("path" not in item[2] for item in _State.requests if item[2]))
+
+    def test_rfs_rejects_invalid_arguments_without_http_submission(self):
+        bad_uuid = self.gateway.rfs_roots("not-a-uuid")
+        self.assertEqual(bad_uuid["error"]["code"], "INVALID_ARGUMENT")
+        bad_root = self.gateway.rfs_stat(
+            str(uuid.uuid4()), root_id="", relative_path="file.txt"
+        )
+        self.assertEqual(bad_root["error"]["code"], "INVALID_ARGUMENT")
+        bad_limit = self.gateway.rfs_list(
+            str(uuid.uuid4()), root_id="workspace", limit=0
+        )
+        self.assertEqual(bad_limit["error"]["code"], "INVALID_ARGUMENT")
+        bad_read = self.gateway.rfs_read(
+            str(uuid.uuid4()), root_id="workspace", relative_path="file.txt",
+            offset=-1,
+        )
+        self.assertEqual(bad_read["error"]["code"], "INVALID_ARGUMENT")
+        self.assertEqual(_State.requests, [])
+
+    def test_rfs_transport_error_reports_unknown_with_original_uuid(self):
+        class UnavailableClient:
+            def rfs_roots(self, _payload):
+                raise AirBridgeTransportError("simulated response timeout")
+
+        gateway = AirBridgeGateway(self.config, client=UnavailableClient())
+        request_id = str(uuid.uuid4())
+        result = gateway.rfs_roots(request_id)
+        self.assertEqual(result["request_id"], request_id)
+        self.assertEqual(result["request_state"], "unknown")
+        self.assertEqual(result["state"], "unknown")
+        self.assertEqual(result["error"]["code"], "AIRBRIDGE_UNAVAILABLE")
 
 if __name__ == "__main__":
     unittest.main()
