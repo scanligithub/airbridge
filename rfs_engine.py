@@ -15,6 +15,7 @@ import ntpath
 import os
 import re
 import uuid
+import hmac
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
@@ -913,7 +914,9 @@ class _WindowsPathAccess:
                     raise RFSException("NOT_FOUND", "target file does not exist")
 
                 if expected_version is not None:
-                    if existing_digest is None or existing_digest.casefold() != expected_version.casefold():
+                    if existing_digest is None or not hmac.compare_digest(
+                        existing_digest.casefold(), expected_version.casefold()
+                    ):
                         raise RFSException("VERSION_CONFLICT", "target version does not match")
 
                 temp_name = f".__airbridge_rfs_{uuid.uuid4().hex}.tmp"
@@ -1334,6 +1337,18 @@ def dispatch_brokered_rfs_request(
             "message": "unexpected RFS request fields: " + ", ".join(sorted(map(str, unexpected))),
         })
     payload = {key: request[key] for key in sorted(allowed_arguments) if key in request}
+    # Canonicalize contract defaults before Broker digesting; omitted and
+    # explicitly supplied defaults represent the same logical operation.
+    defaults = {
+        "list": {"cursor": None, "limit": DEFAULT_PAGE_SIZE},
+        "read": {"offset": 0, "length": None},
+        "write": {"mode": "create", "expected_version": None},
+        "mkdir": {"parents": False},
+        "move": {"expected_version": None},
+        "delete": {"recursive": False},
+    }.get(operation, {})
+    for key, value in defaults.items():
+        payload.setdefault(key, value)
     try:
         outcome = broker.execute(
             normalized_id,
