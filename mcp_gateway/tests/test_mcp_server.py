@@ -142,7 +142,18 @@ class McpServerRegistrationTests(unittest.TestCase):
         self.assertEqual(list_schema["properties"]["limit"]["minimum"], 1)
         self.assertEqual(list_schema["properties"]["limit"]["maximum"], 1000)
         self.assertEqual(list_schema["properties"]["limit"]["default"], 100)
-        self.assertEqual(list_schema["properties"]["cursor"]["maxLength"], 4096)
+        cursor_schema = list_schema["properties"]["cursor"]
+        # Nullable Pydantic fields can emit a oneOf/anyOf schema wrapper.
+        cursor_variants = cursor_schema.get(
+            "anyOf", cursor_schema.get("oneOf", [cursor_schema])
+        )
+        self.assertTrue(
+            any(
+                item.get("type") == "string" and item.get("maxLength") == 4096
+                for item in cursor_variants
+            ),
+            cursor_schema,
+        )
 
         read_schema = by_name["airbridge_rfs_read"].input_schema
         self.assertEqual(read_schema["required"], ["request_id", "root_id", "relative_path"])
