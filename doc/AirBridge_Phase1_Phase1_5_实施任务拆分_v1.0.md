@@ -1,12 +1,14 @@
 # AirBridge Phase 1 / Phase 1.5 实施任务拆分 v1.0
 
-**代码基线：** `main@ed7140fd940f5e1c3cf391cad052f94d5924e3c4`  
-**日期：** 2026-11-27  
+**代码基线：** `main@851ad88de0bd0f9ba2cc925a49d6f0d9487c7a54`  
+**日期：** 2026-11-30  
 **实施原则：** 先诊断，再结构重构；不提前进入 Phase 2。
 
 ## 1. Phase 1：Core 稳定性与安全闭环
 
 ### P1-01：Runtime Session 握手状态诊断
+
+**状态：已完成（PR #27，merge commit `af81be5aa805c149632d2d8b28f97fa3e845d05c`）。** 握手新鲜度、link generation、并发协商、失败收敛和状态诊断字段已实现；对应 Runtime Session、Agent Security、Windows EXE Build CI 均通过。未据此宣称物理双机验收。
 
 检查：
 
@@ -36,6 +38,8 @@
 
 ### P1-02：Build Identity 可信度表达
 
+**状态：已完成（PR #28，merge commit `b87c46a7a2e839e5e4768d035892b8d3d90ec65c`）。** 已实现 `match / mismatch / unverified` 纯判定和状态只读暴露；对应 Runtime Session、Agent Security、Windows EXE Build CI 均通过。
+
 当前已有 build_commit、build_version、build_timestamp、build_platform 等信息。
 
 定义：
@@ -50,7 +54,11 @@
 
 验收覆盖：正确构建、错误构建、开发构建、旧版本、缺少身份信息、重连后身份刷新。
 
-### P1-03：已建立 STDIO 会话的策略即时拦截
+### P1-03：Gateway 本地拒绝审计与持续会话策略验收
+
+**已交付部分：PR #29（merge commit `f7cd7f6e3e09902d8a80d63c1b6fc9c4957019a8`）完成 Gateway 本地策略拒绝审计闭环。** 五类工具的本地拒绝均写入 DENY 审计；审计写入失败不改变拒绝结果；Frozen Windows EXE STDIO pipe smoke 和 Gateway / Credential Provider / Windows EXE Build CI 成功。
+
+**仍需单独确认：** 原计划中的“保持同一 STDIO 会话存活、服务端策略由允许切换为拒绝、同一会话再次调用被拒绝”的即时策略变更验收，不应仅凭 PR #29 的拒绝审计测试视为已完成。若没有独立测试证据，应在 P1-06 基线归档前补充或明确保留为未验收项。
 
 在隔离自动化测试中：
 
@@ -72,6 +80,8 @@
 
 ### P1-04：请求所有权与 UNKNOWN 闭环
 
+**状态：已完成（PR #30，merge commit `851ad88de0bd0f9ba2cc925a49d6f0d9487c7a54`）。** 所有权永久保留、Tracker 淘汰后防止跨 Agent request ID 重用、UNKNOWN 请求防重放、EDA 配额预约前所有权校验及审计回归已合并；8 个 Check-Runs 全部成功。
+
 检查：
 
 - Agent A 创建请求。
@@ -92,6 +102,9 @@
 
 ### P1-05：RequestBroker / RequestTracker 职责边界
 
+**状态：分析文档已形成（本 PR）；不包含代码或协议实现。** 交付物：[《AirBridge P1-05：RequestTracker / RequestBroker / ShellEngine 职责边界与恢复矩阵 v1.0》](AirBridge_P1-05_RequestTracker_RequestBroker_ShellEngine_职责边界与恢复矩阵_v1.0.md)。
+
+
 梳理：
 
 - Host A RequestTracker。
@@ -108,9 +121,11 @@
 - 哪个模块持久化。
 - 重启后各层如何恢复。
 
-本任务先明确现有状态语义和转换，不在 Phase 1 中提前实现新的七态任务模型。
+本任务先明确现有状态语义和转换，不在 Phase 1 中提前实现新的七态任务模型。P1-05 已明确 Host A Tracker、Host B Broker、ShellEngine 和 Runtime Adapter 的职责边界、查询路径、重启矩阵、404/409 差异及永久所有权保留理由。
 
 ### P1-06：Phase 1 文档和测试基线
+
+**状态：进行中。** P1-05 职责边界与恢复矩阵已作为独立文档交付；仍需汇总 Runtime Session、Build Identity、Gateway 审计/策略即时拦截、请求所有权/UNKNOWN 的测试证据和最终 CI 基线，并明确尚未完成的实机验收项。
 
 形成：
 
@@ -238,9 +253,9 @@ Phase 1 准出条件：
 |---|---|
 | PR-A | Phase 1 握手与状态诊断 |
 | PR-B | Build Identity 和状态判定 |
-| PR-C | STDIO 动态策略测试 |
+| PR-C | Gateway 本地拒绝审计（已由 PR #29 部分交付）；同一 STDIO 会话动态策略变更验收仍需独立证据 |
 | PR-D | 请求所有权与 UNKNOWN 回归 |
-| PR-E | Phase 1 文档和基线归档 |
+| PR-E | Phase 1 文档和基线归档（P1-05 文档已提交；P1-06 汇总待完成） |
 | PR-F | Phase 1.5 第一批纯结构搬迁 |
 | PR-G | Phase 1.5 后续模块搬迁 |
 | PR-H | 行为等价和 Frozen EXE 验收 |
