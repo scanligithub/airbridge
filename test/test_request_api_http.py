@@ -1470,6 +1470,86 @@ class CorrelatedRequestHTTPTests(unittest.TestCase):
         self.assertEqual(legacy_status, 403, legacy_denied)
         self.assertEqual(legacy_denied["error"]["required_scope"], "fs.read")
 
+    def test_rfs_completed_uuid_rejects_different_operation_or_payload(self):
+        issued = self.security.issue_token(
+            "rfs-contract", ["fs.roots.read", "fs.read"]
+        )
+        request_id = str(uuid.uuid4())
+        first_status, first = self._request_json(
+            "POST",
+            "/api/v1/rfs/roots",
+            {"request_id": request_id},
+            token=issued["token"],
+        )
+        self.assertEqual(first_status, 200, first)
+        self.assertEqual(len(self.worker.rfs_requests), 1)
+
+        changed_status, changed = self._request_json(
+            "POST",
+            "/api/v1/rfs/stat",
+            {
+                "request_id": request_id,
+                "root_id": "workspace",
+                "relative_path": "different.brd",
+            },
+            token=issued["token"],
+        )
+        self.assertEqual(changed_status, 409, changed)
+        self.assertEqual(changed["error"]["code"], "REQUEST_ID_CONFLICT")
+        self.assertEqual(changed["request_state"], "completed")
+        self.assertEqual(len(self.worker.rfs_requests), 1)
+        self.assertEqual(
+            self.worker.request_tracker.get(request_id)["state"], "completed"
+        )
+
+    def test_rfs_unknown_uuid_rejects_changed_payload_but_allows_original_replay(self):
+        issued = self.security.issue_token(
+            "rfs-unknown-contract", ["fs.roots.read", "fs.read"]
+        )
+        request_id = str(uuid.uuid4())
+        self.worker.rfs_responses = [
+            {
+                "request_id": request_id,
+                "request_state": "unknown",
+                "success": False,
+                "error": {"code": "RFS_OUTCOME_UNKNOWN"},
+            },
+        ]
+        original = {"request_id": request_id}
+        first_status, first = self._request_json(
+            "POST", "/api/v1/rfs/roots", original, token=issued["token"]
+        )
+        self.assertEqual(first_status, 503, first)
+        self.assertEqual(first["request_state"], "unknown")
+        self.assertEqual(len(self.worker.rfs_requests), 1)
+
+        changed_status, changed = self._request_json(
+            "POST",
+            "/api/v1/rfs/stat",
+            {
+                "request_id": request_id,
+                "root_id": "workspace",
+                "relative_path": "changed.brd",
+            },
+            token=issued["token"],
+        )
+        self.assertEqual(changed_status, 409, changed)
+        self.assertEqual(changed["error"]["code"], "REQUEST_ID_CONFLICT")
+        self.assertEqual(changed["request_state"], "unknown")
+        self.assertEqual(len(self.worker.rfs_requests), 1)
+        self.assertEqual(
+            self.worker.request_tracker.get(request_id)["state"], "unknown"
+        )
+
+        replay_status, replay = self._request_json(
+            "POST", "/api/v1/rfs/roots", original, token=issued["token"]
+        )
+        self.assertEqual(replay_status, 200, replay)
+        self.assertEqual(len(self.worker.rfs_requests), 2)
+        self.assertTrue(
+            all(item["request_id"] == request_id for item in self.worker.rfs_requests)
+        )
+
     def test_rfs_request_uuid_is_bound_to_exact_agent_even_with_any_read_scope(self):
         owner = self.security.issue_token("rfs-owner", ["fs.roots.read"])
         broad_reader = self.security.issue_token(
