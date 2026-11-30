@@ -13,8 +13,6 @@ import json
 import ntpath
 import os
 import re
-import sys
-import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -22,6 +20,7 @@ from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Seque
 
 
 MAX_RFS_IO_BYTES = 40 * 1024
+MAX_RFS_RESULT_BYTES = 58 * 1024
 DEFAULT_PAGE_SIZE = 100
 MAX_PAGE_SIZE = 200
 ROOTS_REGISTRY_KEY = r"SOFTWARE\AirBridge\RFS"
@@ -69,8 +68,14 @@ class RootConfig:
             raise RFSException("ROOT_REGISTRY_INVALID", f"root {root_id!r} has no path")
         supplied_path = path.strip()
         drive, raw_tail = ntpath.splitdrive(supplied_path)
-        if any(part == ".." for part in raw_tail.split("\\")):
-            raise RFSException("ROOT_PATH_INVALID", "registered root path cannot contain parent traversal")
+        raw_parts = [part for part in raw_tail.split("\\") if part]
+        if any(part in (".", "..") for part in raw_parts):
+            raise RFSException("ROOT_PATH_INVALID", "registered root path cannot contain dot or parent traversal")
+        for part in raw_parts:
+            if part.endswith((".", " ")):
+                raise RFSException("ROOT_PATH_INVALID", "registered root path contains a trailing dot or space")
+            if part.split(".", 1)[0].upper() in RESERVED_WINDOWS_NAMES:
+                raise RFSException("ROOT_PATH_INVALID", "registered root path contains a reserved Windows name")
         path = ntpath.normpath(supplied_path)
         drive, tail = ntpath.splitdrive(path)
         if (
@@ -144,7 +149,11 @@ class RootRegistry:
                     "ROOT_REGISTRY_INVALID", "RootsJson must be an HKLM REG_SZ value"
                 )
             document = json.loads(raw)
-            if not isinstance(document, dict) or document.get("version") != 1:
+            if (
+                not isinstance(document, dict)
+                or isinstance(document.get("version"), bool)
+                or document.get("version") != 1
+            ):
                 raise RFSException(
                     "ROOT_REGISTRY_INVALID", "Root Registry JSON version must be 1"
                 )
@@ -234,6 +243,8 @@ if os.name == "nt":
     FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
     FILE_ATTRIBUTE_DIRECTORY = 0x00000010
     FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
+    FILE_ADD_FILE = 0x00000002
+    FILE_ADD_SUBDIRECTORY = 0x00000004
     DRIVE_FIXED = 3
     FILE_RENAME_INFO_CLASS = 3
     FILE_DISPOSITION_INFO_CLASS = 4
@@ -292,6 +303,10 @@ if os.name == "nt":
     _KERNEL32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
     _KERNEL32.GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
     _KERNEL32.GetDriveTypeW.restype = wintypes.UINT
+    _KERNEL32.GetWindowsDirectoryW.argtypes = [wintypes.LPWSTR, wintypes.UINT]
+    _KERNEL32.GetWindowsDirectoryW.restype = wintypes.UINT
+    _KERNEL32.GetSystemDirectoryW.argtypes = [wintypes.LPWSTR, wintypes.UINT]
+    _KERNEL32.GetSystemDirectoryW.restype = wintypes.UINT
     _KERNEL32.CreateDirectoryW.argtypes = [wintypes.LPCWSTR, wintypes.LPVOID]
     _KERNEL32.CreateDirectoryW.restype = wintypes.BOOL
     _KERNEL32.SetFileInformationByHandle.argtypes = [
@@ -388,8 +403,11 @@ class _WindowsPathAccess:
         except ValueError:
             return False
 
-    def _open_directory(self, path: str, root_final: Optional[str] = None):
-        handle = self._open_handle(path, FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS)
+    def _open_directory(
+        self, path: str, root_final: Optional[str] = None,
+        access: int = FILE_READ_ATTRIBUTES,
+    ):
+        handle = self._open_handle(path, access, FILE_FLAG_BACKUP_SEMANTICS)
         try:
             info = self._info(handle)
             if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT:
@@ -427,34 +445,51 @@ class _WindowsPathAccess:
                 handles.append(handle)
             root_handle = handles[-1]
             root_final = self._final_path(root_handle)
+            root_volume = int(self._info(root_handle).dwVolumeSerialNumber)
             registered = ntpath.normcase(ntpath.normpath(self.root_path))
             if root_final != registered:
                 raise RFSException(
                     "ROOT_PATH_MISMATCH",
                     "registered root path does not match its handle-resolved path",
                 )
-            yield handles, current, root_handle, root_final
+            yield handles, current, root_handle, root_final, root_volume
         finally:
             for handle in reversed(handles):
                 self._close(handle)
 
     @contextmanager
-    def _parent_chain(self, parent_parts: Sequence[str]):
-        with self._root_chain() as (handles, root_path, root_handle, root_final):
+    def _parent_chain(
+        self, parent_parts: Sequence[str], access: int = FILE_READ_ATTRIBUTES
+    ):
+        with self._root_chain() as (
+            handles, root_path, root_handle, root_final, root_volume
+        ):
             current = root_path
-            for component in parent_parts:
-                current = ntpath.join(current, component)
-                handle, _, _ = self._open_directory(current, root_final=root_final)
+            parts = list(parent_parts)
+            if not parts and access != FILE_READ_ATTRIBUTES:
+                handle, _, _ = self._open_directory(
+                    current, root_final=root_final, access=access
+                )
                 handles.append(handle)
-            yield handles, current, handles[-1], root_final
+            else:
+                for index, component in enumerate(parts):
+                    current = ntpath.join(current, component)
+                    component_access = access if index == len(parts) - 1 else FILE_READ_ATTRIBUTES
+                    handle, _, _ = self._open_directory(
+                        current, root_final=root_final, access=component_access
+                    )
+                    handles.append(handle)
+            yield handles, current, handles[-1], root_final, root_volume
 
     @contextmanager
     def _target(self, parts: Sequence[str], access: int = FILE_READ_ATTRIBUTES):
         if not parts:
-            with self._root_chain() as (handles, path, handle, root_final):
-                yield handle, self._info(handle), path, root_final
+            with self._root_chain() as (handles, path, handle, root_final, root_volume):
+                yield handle, self._info(handle), path, root_final, root_volume
             return
-        with self._parent_chain(parts[:-1]) as (handles, parent_path, parent_handle, root_final):
+        with self._parent_chain(parts[:-1]) as (
+            handles, parent_path, parent_handle, root_final, root_volume
+        ):
             path = ntpath.join(parent_path, parts[-1])
             handle = self._open_handle(
                 path, access, FILE_FLAG_BACKUP_SEMANTICS
@@ -466,11 +501,12 @@ class _WindowsPathAccess:
                         "REPARSE_POINT_DENIED", f"reparse point target is denied: {path}"
                     )
                 final = self._final_path(handle)
-                if not self._contained(root_final, final):
+                target_volume = int(info.dwVolumeSerialNumber)
+                if target_volume != root_volume or not self._contained(root_final, final):
                     raise RFSException(
                         "PATH_ESCAPE_DENIED", "resolved target is outside the registered root"
                     )
-                yield handle, info, path, root_final
+                yield handle, info, path, root_final, root_volume
             finally:
                 self._close(handle)
 
@@ -501,7 +537,7 @@ class _WindowsPathAccess:
 
     def stat(self, relative_path: str) -> Dict[str, Any]:
         parts = validate_relative_path(relative_path)
-        with self._target(parts) as (handle, info, _, _):
+        with self._target(parts) as (handle, info, _, _, _):
             is_dir = bool(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
             size = 0 if is_dir else (int(info.nFileSizeHigh) << 32) | int(info.nFileSizeLow)
             return {
@@ -518,7 +554,7 @@ class _WindowsPathAccess:
             raise RFSException("INVALID_PAGINATION", "offset must be a non-negative integer")
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_PAGE_SIZE:
             raise RFSException("INVALID_PAGINATION", f"limit must be between 1 and {MAX_PAGE_SIZE}")
-        with self._target(parts) as (handle, info, path, root_final):
+        with self._target(parts) as (handle, info, path, root_final, root_volume):
             if not info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY:
                 raise RFSException("NOT_DIRECTORY", "list target is not a directory")
             items = []
@@ -534,7 +570,10 @@ class _WindowsPathAccess:
                                 if child_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT:
                                     continue
                                 child_final = self._final_path(child_handle)
-                                if not self._contained(root_final, child_final):
+                                if (
+                                    int(child_info.dwVolumeSerialNumber) != root_volume
+                                    or not self._contained(root_final, child_final)
+                                ):
                                     continue
                                 is_dir = bool(child_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
                                 size = 0 if is_dir else (
@@ -551,19 +590,40 @@ class _WindowsPathAccess:
                 raise RFSException("DIRECTORY_READ_FAILED", str(exc)) from exc
             items.sort(key=lambda item: (not item["is_dir"], item["name"].casefold()))
             page = items[offset:offset + limit]
+            # RequestBroker persists compact JSON results and caps them at
+            # 64,000 bytes. Leave margin for the RFS response envelope.
+            while page:
+                candidate = {
+                    "success": True,
+                    "items": page,
+                    "offset": offset,
+                    "limit": len(page),
+                    "next_offset": offset + len(page),
+                    "total": len(items),
+                }
+                encoded_size = len(json.dumps(
+                    candidate, ensure_ascii=False, separators=(",", ":")
+                ).encode("utf-8"))
+                if encoded_size <= MAX_RFS_RESULT_BYTES:
+                    break
+                if len(page) == 1:
+                    raise RFSException(
+                        "SIZE_LIMIT", "one directory entry exceeds the RFS response size limit"
+                    )
+                page = page[:max(1, len(page) // 2)]
             next_offset = offset + len(page)
             return {
                 "success": True,
                 "items": page,
                 "offset": offset,
-                "limit": limit,
+                "limit": len(page),
                 "next_offset": next_offset if next_offset < len(items) else None,
                 "total": len(items),
             }
 
     def read_file(self, relative_path: str, max_bytes: int) -> Dict[str, Any]:
         parts = validate_relative_path(relative_path, allow_root=False)
-        with self._target(parts, GENERIC_READ | FILE_READ_ATTRIBUTES) as (handle, info, _, _):
+        with self._target(parts, GENERIC_READ | FILE_READ_ATTRIBUTES) as (handle, info, _, _, _):
             if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY:
                 raise RFSException("IS_DIRECTORY", "read target is a directory")
             size = (int(info.nFileSizeHigh) << 32) | int(info.nFileSizeLow)
@@ -588,7 +648,9 @@ class _WindowsPathAccess:
         parts = validate_relative_path(relative_path, allow_root=False)
         if len(raw) > max_bytes:
             raise RFSException("SIZE_LIMIT", f"write exceeds the {max_bytes}-byte RFS limit")
-        with self._parent_chain(parts[:-1]) as (handles, parent_path, parent_handle, root_final):
+        with self._parent_chain(parts[:-1]) as (
+            handles, parent_path, parent_handle, root_final, root_volume
+        ):
             path = ntpath.join(parent_path, parts[-1])
             try:
                 handle = self._open_handle(
@@ -609,7 +671,10 @@ class _WindowsPathAccess:
                 if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY:
                     raise RFSException("IS_DIRECTORY", "write target is a directory")
                 final = self._final_path(handle)
-                if not self._contained(root_final, final):
+                if (
+                    int(info.dwVolumeSerialNumber) != root_volume
+                    or not self._contained(root_final, final)
+                ):
                     raise RFSException("PATH_ESCAPE_DENIED", "write target is outside the registered root")
                 if append:
                     if not _KERNEL32.SetFilePointerEx(handle, 0, None, FILE_END):
@@ -631,7 +696,7 @@ class _WindowsPathAccess:
 
     def make_dir(self, relative_path: str) -> Dict[str, Any]:
         parts = validate_relative_path(relative_path, allow_root=False)
-        with self._parent_chain(parts[:-1]) as (_, parent_path, _, _):
+        with self._parent_chain(parts[:-1]) as (_, parent_path, _, _, _):
             path = ntpath.join(parent_path, parts[-1])
             if not _KERNEL32.CreateDirectoryW(path, None):
                 self._raise_last_error("CreateDirectoryW")
@@ -640,7 +705,9 @@ class _WindowsPathAccess:
     def move(self, source_relative_path: str, destination_relative_path: str) -> Dict[str, Any]:
         source_parts = validate_relative_path(source_relative_path, allow_root=False)
         destination_parts = validate_relative_path(destination_relative_path, allow_root=False)
-        with self._parent_chain(source_parts[:-1]) as (source_handles, source_parent, _, root_final):
+        with self._parent_chain(source_parts[:-1]) as (
+            source_handles, source_parent, _, root_final, root_volume
+        ):
             source_path = ntpath.join(source_parent, source_parts[-1])
             source_handle = self._open_handle(
                 source_path, DELETE_ACCESS | FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS
@@ -650,9 +717,17 @@ class _WindowsPathAccess:
                 if source_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT:
                     raise RFSException("REPARSE_POINT_DENIED", "move source is a reparse point")
                 source_final = self._final_path(source_handle)
-                if not self._contained(root_final, source_final):
+                if (
+                    int(source_info.dwVolumeSerialNumber) != root_volume
+                    or not self._contained(root_final, source_final)
+                ):
                     raise RFSException("PATH_ESCAPE_DENIED", "move source is outside the registered root")
-                with self._parent_chain(destination_parts[:-1]) as (_, destination_parent, destination_parent_handle, _):
+                destination_access = FILE_READ_ATTRIBUTES | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY
+                with self._parent_chain(
+                    destination_parts[:-1], access=destination_access
+                ) as (_, destination_parent, destination_parent_handle, _, destination_volume):
+                    if destination_volume != root_volume:
+                        raise RFSException("PATH_ESCAPE_DENIED", "move destination is on another volume")
                     destination_name = destination_parts[-1]
                     encoded_name = destination_name.encode("utf-16-le")
                     offset = _FILE_RENAME_INFO_HEAD.FileNameLength.offset + ctypes.sizeof(wintypes.DWORD)
@@ -673,9 +748,53 @@ class _WindowsPathAccess:
                 self._close(source_handle)
         return {"success": True}
 
+    @staticmethod
+    def _is_protected_delete_target(final_path: str) -> bool:
+        normalized = ntpath.normcase(ntpath.normpath(final_path))
+        protected_roots = []
+        windows_buffer = ctypes.create_unicode_buffer(32768)
+        windows_length = _KERNEL32.GetWindowsDirectoryW(windows_buffer, len(windows_buffer))
+        if windows_length and windows_length < len(windows_buffer):
+            protected_roots.append(windows_buffer.value)
+        system_buffer = ctypes.create_unicode_buffer(32768)
+        system_length = _KERNEL32.GetSystemDirectoryW(system_buffer, len(system_buffer))
+        if system_length and system_length < len(system_buffer):
+            protected_roots.append(system_buffer.value)
+        for key in ("ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
+            value = os.environ.get(key)
+            if value:
+                protected_roots.append(value)
+        for protected in protected_roots:
+            root = ntpath.normcase(ntpath.normpath(protected))
+            try:
+                if ntpath.commonpath((root, normalized)) == root:
+                    return True
+            except ValueError:
+                continue
+        protected_components = {
+            "$recycle.bin", "system volume information",
+        }
+        if any(part.casefold() in protected_components for part in normalized.split("\\")):
+            return True
+        if ntpath.basename(normalized).casefold() in {
+            "pagefile.sys", "hiberfil.sys", "swapfile.sys", "dumpstack.log",
+        }:
+            return True
+        return False
+
     def delete(self, relative_path: str) -> Dict[str, Any]:
         parts = validate_relative_path(relative_path, allow_root=False)
-        with self._target(parts, DELETE_ACCESS | FILE_READ_ATTRIBUTES) as (handle, info, _, _):
+        with self._target(
+            parts, DELETE_ACCESS | FILE_READ_ATTRIBUTES
+        ) as (handle, info, _, root_final, root_volume):
+            final_path = self._final_path(handle)
+            if int(info.dwVolumeSerialNumber) != root_volume:
+                raise RFSException("PATH_ESCAPE_DENIED", "delete target is on another volume")
+            if self._is_protected_delete_target(final_path):
+                raise RFSException(
+                    "PROTECTED_PATH_DENIED",
+                    "deleting Windows, Program Files, system metadata, and protected system files is denied",
+                )
             disposition = _FILE_DISPOSITION_INFO()
             disposition.DeleteFile = 1
             if not _KERNEL32.SetFileInformationByHandle(
@@ -722,14 +841,17 @@ class RFSService:
                 return access.read_file(relative_path, root.max_read_bytes)
             if operation == "write":
                 encoded = arguments.get("content_base64")
+                append = arguments.get("append", False)
                 if not isinstance(encoded, str):
                     raise RFSException("INVALID_CONTENT", "content_base64 must be a string")
+                if not isinstance(append, bool):
+                    raise RFSException("INVALID_ARGUMENT", "append must be a boolean")
                 try:
                     raw = base64.b64decode(encoded.encode("ascii"), validate=True)
                 except (ValueError, UnicodeEncodeError) as exc:
                     raise RFSException("INVALID_CONTENT", "content_base64 is invalid") from exc
                 return access.write_file(
-                    relative_path, raw, bool(arguments.get("append", False)), root.max_write_bytes
+                    relative_path, raw, append, root.max_write_bytes
                 )
             if operation == "mkdir":
                 return access.make_dir(relative_path)
