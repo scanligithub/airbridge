@@ -1,8 +1,8 @@
 # AirBridge 通用架构建设方案与实施计划 v1.0
 
 **状态：** 项目阶段主基线  
-**制定日期：** 2026-11-27  
-**代码基线：** `main@ed7140fd940f5e1c3cf391cad052f94d5924e3c4`  
+**制定日期：** 2026-11-30  
+**代码基线：** `main@851ad88de0bd0f9ba2cc925a49d6f0d9487c7a54`  
 **适用范围：** AirBridge Core、Transport、Agent / Skill 接入与通用集成验收
 
 ## 1. 战略目标
@@ -118,7 +118,7 @@ Skill 身份不能仅由外部脚本自报 `skill_id` 后就被当作可信身�
 2. Build Identity 的 `match / mismatch / unverified` 表达。
 3. 已建立 STDIO 会话期间的服务端动态策略即时拦截测试。
 4. Request ownership、去重、UNKNOWN、审计和只读恢复边界验证。
-5. 明确 RequestTracker、RequestBroker、ShellEngine 的状态权威和职责边界。
+5. 明确 RequestTracker、RequestBroker、ShellEngine 的状态权威和职责边界（P1-05 文档分析已形成，见对应交付物）。
 6. 归档 Phase 1 测试与验收基线。
 
 准出条件：上述关键边界有自动化测试证据，现有 Gateway、Transport 和 Windows EXE 构建无回归。
@@ -183,7 +183,7 @@ Skill 身份不能仅由外部脚本自报 `skill_id` 后就被当作可信身�
 - Agent / Skill / Policy 权限交集的可信执行。
 - 对旧 EDA Adapter、EDAExecutor、专用 HTTP / ABFP 路径做依赖盘点。
 - 只有在新通用能力覆盖并通过兼容性验收后，才分批退役旧 EDA 路径。
-- 在 Phase 1.5 已建立的模块边界基础上，随旧 EDA 路径退役完成相关历史模块清理；不重复开展 Core 主体结构拆分，也不改变双端同一 AirBridge 程序原则。
+- 在 Phase 1.5 已建立的模块边界基础上，清理随旧 EDA 路径退役的历史模块；不重复开展 Core 主体结构拆分，也不改变双端同一 AirBridge 程序原则。
 
 Phase 1–5 期间旧 EDA 路径和现有 EDA Skill 实行特性冻结：不新增业务特性、不为其特化 Core；必要的安全修复、兼容性修复和维持 CI 通过仍允许。
 
@@ -234,14 +234,18 @@ Phase 5 是放开专业 Skill 大规模迁移和扩展的准出门槛。
 
 禁止把结构重构、协议升级、权限模型变化和新功能堆进同一个 PR。
 
-## 6. 当前项目基线
+## 6. 当前项目基线（2026-11-30）
 
-- 当前 main 基线：`ed7140fd940f5e1c3cf391cad052f94d5924e3c4`。
-- PR #25 Transport Fake Provider MVP 已合并。
-- 用户已报告 PR #25 后 CI 成功。
-- PR #25 没有完成新 Provider 的 Host A / Host B 物理双机验收。
-- 当前已有 Runtime Session、Agent Security、Shell、Core RFS、RequestBroker、Provider MVP 等基础能力。
-- 详细现状见 [《AirBridge 当前架构现状报告》](AirBridge_当前架构现状报告_20261127.md)；差距见 [《AirBridge 通用架构差距与风险清单》](AirBridge_通用架构差距与风险清单_20261127.md)。
+- 当前 `main` 基线：`851ad88de0bd0f9ba2cc925a49d6f0d9487c7a54`（PR #30 合并提交）。
+- PR #25（`ed7140f`）：Transport Fake Provider MVP 已合并；Transport Contract、MCP Gateway 和 Windows EXE Build 工作流均成功。该 PR 没有完成新 Provider 的 Host A / Host B 物理双机验收。
+- PR #27（`af81be5`）：P1-01 Runtime Session 握手新鲜度、generation 和并发/失败收敛诊断已合并；Runtime Session、Agent Security、Windows EXE Build CI 成功。
+- PR #28（`b87c46a`）：P1-02 Build Identity 三态判定已合并；Runtime Session、Agent Security、Windows EXE Build CI 成功。
+- PR #29（`f7cd7f6`）：Gateway 本地拒绝审计已合并；覆盖五类 MCP 工具的本地策略拒绝审计、审计写入失败时仍保持拒绝，以及 Frozen Windows EXE STDIO pipe smoke；Gateway、Credential Provider、Windows EXE Build CI 成功。
+- PR #30（`851ad88`）：P1-04 请求所有权与 UNKNOWN 防重放闭环已合并；Agent Security、Runtime Session、Windows EXE Build CI 的全部 8 个 Check-Runs 成功。
+- P1-05：职责边界与重启恢复矩阵文档在本 PR 提交；不代表相关恢复能力已实现。
+- PR #27–#30 的 CI 成功不等同于 Host A / Host B 最新 EXE 部署或物理串口验收；本轮未进行本机工作区同步、EXE 部署或设备操作。
+- 当前已有 Runtime Session、Agent Security、Shell、Core RFS、RequestBroker、Provider MVP 等基础能力。P1-05 现状分析见 [《AirBridge P1-05：RequestTracker / RequestBroker / ShellEngine 职责边界与恢复矩阵 v1.0》](AirBridge_P1-05_RequestTracker_RequestBroker_ShellEngine_职责边界与恢复矩阵_v1.0.md)。
+- 2026-11-27 的架构现状报告与差距清单仍是当日历史快照，分别以 `ed7140f` 代码基线为依据；不应误读为 `851ad88` 的最新代码盘点。
 
 ## 7. 明确非目标
 
