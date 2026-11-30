@@ -1470,6 +1470,48 @@ class CorrelatedRequestHTTPTests(unittest.TestCase):
         self.assertEqual(legacy_status, 403, legacy_denied)
         self.assertEqual(legacy_denied["error"]["required_scope"], "fs.read")
 
+    def test_rfs_list_default_parameters_have_stable_payload_identity(self):
+        issued = self.security.issue_token("rfs-list-defaults", ["fs.read"])
+        request_id = str(uuid.uuid4())
+
+        first_status, first = self._request_json(
+            "POST",
+            "/api/v1/rfs/list",
+            {
+                "request_id": request_id,
+                "root_id": "workspace",
+                "relative_path": "project",
+            },
+            token=issued["token"],
+        )
+        self.assertEqual(first_status, 200, first)
+        self.assertEqual(
+            self.worker.rfs_requests[0],
+            {
+                "request_id": request_id,
+                "rfs_action": "list",
+                "root_id": "workspace",
+                "relative_path": "project",
+                "cursor": None,
+                "limit": 100,
+            },
+        )
+
+        second_status, second = self._request_json(
+            "POST",
+            "/api/v1/rfs/list",
+            {
+                "request_id": request_id,
+                "root_id": "workspace",
+                "relative_path": "project",
+                "cursor": None,
+                "limit": 100,
+            },
+            token=issued["token"],
+        )
+        self.assertEqual(second_status, 200, second)
+        self.assertEqual(len(self.worker.rfs_requests), 1)
+
     def test_rfs_completed_uuid_rejects_different_operation_or_payload(self):
         issued = self.security.issue_token(
             "rfs-contract", ["fs.roots.read", "fs.read"]
@@ -1501,6 +1543,17 @@ class CorrelatedRequestHTTPTests(unittest.TestCase):
         self.assertEqual(
             self.worker.request_tracker.get(request_id)["state"], "completed"
         )
+        audit = self.security.list_audit(agent_id="rfs-contract", limit=20)
+        conflict_audit = next(
+            row for row in audit
+            if row["request_id"] == request_id
+            and row["path"] == "/api/v1/rfs/stat"
+        )
+        self.assertEqual(conflict_audit["decision"], "denied")
+        self.assertEqual(conflict_audit["reason_code"], "RFS_REQUEST_ID_CONFLICT")
+        self.assertEqual(conflict_audit["http_status"], 409)
+        self.assertEqual(len(conflict_audit["payload_sha256"]), 64)
+        self.assertGreater(conflict_audit["payload_bytes"], 0)
 
     def test_rfs_unknown_uuid_rejects_changed_payload_but_allows_original_replay(self):
         issued = self.security.issue_token(
