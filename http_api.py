@@ -1025,7 +1025,7 @@ class AntigravityIPCServer:
               return
           if operation == "list":
             cursor = req_data.get("cursor")
-            limit = req_data.get("limit")
+            limit = req_data.get("limit", 100)
             if cursor is not None and (
                 not isinstance(cursor, str) or len(cursor) > 4096
             ):
@@ -1034,7 +1034,7 @@ class AntigravityIPCServer:
                   "error": {"code": "INVALID_ARGUMENT", "message": "cursor is invalid"},
               })
               return
-            if limit is not None and (
+            if (
                 isinstance(limit, bool)
                 or not isinstance(limit, int)
                 or not 1 <= limit <= 1000

@@ -297,16 +297,6 @@ class ArtifactStagingService:
             "omitted_unsafe_root_count": omitted,
         }
 
-    @staticmethod
-    def _is_reserved_overlap(first: str, second: str) -> bool:
-        first = ntpath.normcase(ntpath.normpath(first))
-        second = ntpath.normcase(ntpath.normpath(second))
-        try:
-            common = ntpath.commonpath((first, second))
-        except ValueError:
-            return False
-        return common == first or common == second
-
     def _reserved_directory_final_path(self) -> str:
         if os.name != "nt":
             raise ArtifactStagingError(

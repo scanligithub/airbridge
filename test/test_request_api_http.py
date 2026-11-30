@@ -1825,5 +1825,45 @@ class CorrelatedRequestHTTPTests(unittest.TestCase):
         self.assertEqual(status, 400, body)
         self.assertEqual(len(self.worker.rfs_requests), 0)
 
+    def test_rfs_list_rejects_null_and_invalid_limit_without_binding_uuid(self):
+        issued = self.security.issue_token("rfs-list-limit", ["fs.read"])
+        request_id = str(uuid.uuid4())
+        for invalid_limit in (None, True, 0, 1001, "10"):
+            status, body = self._request_json(
+                "POST",
+                "/api/v1/rfs/list",
+                {
+                    "request_id": request_id,
+                    "root_id": "workspace",
+                    "relative_path": "project",
+                    "limit": invalid_limit,
+                },
+                token=issued["token"],
+            )
+            self.assertEqual(status, 400, (invalid_limit, body))
+            self.assertEqual(body["state"], "not_submitted")
+            self.assertEqual(body["error"]["code"], "INVALID_ARGUMENT")
+            self.assertEqual(self.worker.rfs_requests, [])
+            self.assertFalse(
+                self.security.owns_request(request_id, "rfs-list-limit")
+            )
+
+        ok_status, ok_body = self._request_json(
+            "POST",
+            "/api/v1/rfs/list",
+            {
+                "request_id": request_id,
+                "root_id": "workspace",
+                "relative_path": "project",
+            },
+            token=issued["token"],
+        )
+        self.assertEqual(ok_status, 200, ok_body)
+        self.assertEqual(len(self.worker.rfs_requests), 1)
+        self.assertEqual(self.worker.rfs_requests[0]["limit"], 100)
+        self.assertTrue(
+            self.security.owns_request(request_id, "rfs-list-limit")
+        )
+
 if __name__ == "__main__":
     unittest.main()
