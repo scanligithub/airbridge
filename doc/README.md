@@ -10,7 +10,7 @@ M2.5 首版已明确改为本机 **STDIO-only** MCP 接入：Antigravity / OpenC
 
 权威规范：[ADR-013：M2.5 STDIO 本机 MCP 接入与客户端托管生命周期](ADR-013_M2.5_Stdio本机MCP接入与客户端托管生命周期.md)。此前 M2.5 v0.3 的 HTTP / OAuth / CA 设计文档为历史评审资料，冲突内容以 ADR-013 为准。Host A ↔ Host B 仍使用原有 ABFP / 串口通信。
 
-## 通用架构建设主基线（2026-11-27）
+## 通用架构建设主基线（2026-11-30）
 
 当前阶段以“先建设领域无关的通用底座，再扩展专业 Skill”为主线。执行顺序为 Phase 1 Core 稳定性与安全闭环、Phase 1.5 纯结构拆包、Phase 2 通用 Transport、Phase 3 轻量 Skill 权限与任务关联、Phase 4 安全治理和旧 EDA 路径渐进退役、Phase 5 transport-demo 领域无关集成验收，最后进入 Phase 6 专业 Skill 生态。
 
@@ -19,9 +19,10 @@ M2.5 首版已明确改为本机 **STDIO-only** MCP 接入：Antigravity / OpenC
 | [AirBridge 通用架构建设方案与实施计划 v1.0](AirBridge_通用架构建设方案与实施计划_v1.0.md) | 六阶段总体路线图、Core / Transport / Agent Host 边界、七态任务模型、可信权限裁剪、Artifact-RFS 控制面与数据面分离、分层验收 | 2026-11-27 项目阶段主基线 |
 | [AirBridge 当前架构现状报告 2026-11-27](AirBridge_当前架构现状报告_20261127.md) | 以 main 提交 ed7140f 为基线的 Core、Runtime Session、Transport、RFS、任务、安全和 EDA 兼容路径现状 | 2026-11-27 只读源码盘点 |
 | [AirBridge 通用架构差距与风险清单 2026-11-27](AirBridge_通用架构差距与风险清单_20261127.md) | 通用架构风险编号、优先级、技术边界和风险关闭标准 | 2026-11-27 规划基线 |
-| [AirBridge Phase 1 / Phase 1.5 实施任务拆分 v1.0](AirBridge_Phase1_Phase1_5_实施任务拆分_v1.0.md) | Core 稳定性与安全闭环、airbridge_app.py 纯结构拆分、测试和准出条件 | 2026-11-27 近期实施基线 |
+| [AirBridge Phase 1 / Phase 1.5 实施任务拆分 v1.0](AirBridge_Phase1_Phase1_5_实施任务拆分_v1.0.md) | P1-01–P1-05 交付状态、P1-06 文档与测试基线收尾、airbridge_app.py 纯结构拆分 | 2026-11-30 近期实施基线 |
+| [AirBridge P1-05：RequestTracker / RequestBroker / ShellEngine 职责边界与恢复矩阵 v1.0](AirBridge_P1-05_RequestTracker_RequestBroker_ShellEngine_职责边界与恢复矩阵_v1.0.md) | Host A / Host B 请求所有权、关联、去重、Shell 任务状态权威、查询路径、重启恢复矩阵及 Phase 2/3 前置设计问题 | 2026-11-30 P1-05 分析交付物 |
 
-以上文档以 `ed7140fd940f5e1c3cf391cad052f94d5924e3c4` 为代码盘点基线；不代表最新 Host A/B 部署验收。串口波特率由实际配置决定，不固定为 115200。Phase 1–5 期间，现有 EDA Skill 和旧 EDA 兼容路径特性冻结，但必要安全、兼容性和 CI 维护仍允许；不提前删除旧路径。
+主方案与 Phase 1 / Phase 1.5 任务拆分以 `main@851ad88de0bd0f9ba2cc925a49d6f0d9487c7a54` 为当前代码基线；2026-11-27 架构现状报告和差距清单仍以 `ed7140f` 为历史快照，不代表 `851ad88` 的最新源码盘点或最新 Host A/B 部署验收。串口波特率由实际配置决定，不固定为 115200。Phase 1–5 期间，现有 EDA Skill 和旧 EDA 兼容路径特性冻结，但必要安全、兼容性和 CI 维护仍允许；不提前删除旧路径。
 
 ## 当前设计基线
 
