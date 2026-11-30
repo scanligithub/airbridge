@@ -14,6 +14,7 @@ class _FakeGateway:
 
     def __init__(self):
         self.execute_calls = 0
+        self.rfs_calls = []
 
     def get_capabilities(self):
         return {"state": "negotiated"}
@@ -33,6 +34,31 @@ class _FakeGateway:
     def get_request_status(self, request_id):
         return {"request_id": request_id}
 
+    def rfs_roots(self, request_id):
+        self.rfs_calls.append(("roots", {"request_id": request_id}))
+        return {"request_id": request_id, "request_state": "completed", "roots": []}
+
+    def rfs_stat(self, request_id, root_id, relative_path=""):
+        payload = {"request_id": request_id, "root_id": root_id, "relative_path": relative_path}
+        self.rfs_calls.append(("stat", payload))
+        return {"request_id": request_id, "request_state": "completed", "exists": True}
+
+    def rfs_list(self, request_id, root_id, relative_path="", cursor=None, limit=100):
+        payload = {
+            "request_id": request_id, "root_id": root_id,
+            "relative_path": relative_path, "cursor": cursor, "limit": limit,
+        }
+        self.rfs_calls.append(("list", payload))
+        return {"request_id": request_id, "request_state": "completed", "entries": []}
+
+    def rfs_read(self, request_id, root_id, relative_path, offset=0, length=None):
+        payload = {
+            "request_id": request_id, "root_id": root_id,
+            "relative_path": relative_path, "offset": offset, "length": length,
+        }
+        self.rfs_calls.append(("read", payload))
+        return {"request_id": request_id, "request_state": "completed", "content_base64": ""}
+
 
 class McpServerRegistrationTests(unittest.TestCase):
     def test_server_registers_the_five_expected_tools(self):
@@ -47,6 +73,10 @@ class McpServerRegistrationTests(unittest.TestCase):
                 "airbridge_shell_execute",
                 "airbridge_eda_execute",
                 "airbridge_request_status",
+                "airbridge_rfs_roots",
+                "airbridge_rfs_stat",
+                "airbridge_rfs_list",
+                "airbridge_rfs_read",
             },
         )
 
@@ -63,6 +93,10 @@ class McpServerRegistrationTests(unittest.TestCase):
                 "airbridge_shell_execute",
                 "airbridge_eda_execute",
                 "airbridge_request_status",
+                "airbridge_rfs_roots",
+                "airbridge_rfs_stat",
+                "airbridge_rfs_list",
+                "airbridge_rfs_read",
             },
         )
 
@@ -93,6 +127,27 @@ class McpServerRegistrationTests(unittest.TestCase):
         request_id = request_schema["properties"]["request_id"]
         self.assertEqual(request_id["type"], "string")
         self.assertEqual(request_id["format"], "uuid")
+
+        roots_schema = by_name["airbridge_rfs_roots"].input_schema
+        self.assertEqual(roots_schema["required"], ["request_id"])
+        self.assertEqual(roots_schema["properties"]["request_id"]["format"], "uuid")
+
+        stat_schema = by_name["airbridge_rfs_stat"].input_schema
+        self.assertEqual(stat_schema["required"], ["request_id", "root_id"])
+        self.assertEqual(stat_schema["properties"]["root_id"]["maxLength"], 128)
+        self.assertEqual(stat_schema["properties"]["relative_path"]["maxLength"], 2048)
+
+        list_schema = by_name["airbridge_rfs_list"].input_schema
+        self.assertEqual(list_schema["required"], ["request_id", "root_id"])
+        self.assertEqual(list_schema["properties"]["limit"]["minimum"], 1)
+        self.assertEqual(list_schema["properties"]["limit"]["maximum"], 1000)
+        self.assertEqual(list_schema["properties"]["limit"]["default"], 100)
+        self.assertEqual(list_schema["properties"]["cursor"]["maxLength"], 4096)
+
+        read_schema = by_name["airbridge_rfs_read"].input_schema
+        self.assertEqual(read_schema["required"], ["request_id", "root_id", "relative_path"])
+        self.assertEqual(read_schema["properties"]["offset"]["minimum"], 0)
+        self.assertNotIn("path", read_schema["properties"])
 
         execute_schema = by_name["airbridge_eda_execute"].input_schema
         self.assertEqual(execute_schema["required"], ["script"])
@@ -132,6 +187,27 @@ class McpServerRegistrationTests(unittest.TestCase):
         self.assertTrue(execute_tool.annotations.destructive_hint)
         self.assertFalse(execute_tool.annotations.idempotent_hint)
 
+    def test_rfs_tools_are_read_only_and_no_mutation_tool_is_registered(self):
+        server = create_server(_FakeGateway())
+        tools = asyncio.run(server.list_tools())
+        by_name = {tool.name: tool for tool in tools}
+        for name in (
+            "airbridge_rfs_roots",
+            "airbridge_rfs_stat",
+            "airbridge_rfs_list",
+            "airbridge_rfs_read",
+        ):
+            annotations = by_name[name].annotations
+            self.assertTrue(annotations.read_only_hint)
+            self.assertFalse(annotations.destructive_hint)
+        self.assertFalse(
+            any(
+                token in name
+                for name in by_name
+                for token in ("write", "mkdir", "move", "delete", "remove")
+            )
+        )
+
     def test_in_process_mcp_client_can_list_and_call_tools(self):
         gateway = _FakeGateway()
         server = create_server(gateway)
@@ -152,9 +228,13 @@ class McpServerRegistrationTests(unittest.TestCase):
                 execution = await client.call_tool(
                     "airbridge_eda_execute", {"script": "puts [pid]"}
                 )
-                return listed, capabilities, shell, execution
+                rfs_request_id = "2b44a798-d8a8-42e3-a72a-4b8de9844ebd"
+                rfs_roots = await client.call_tool(
+                    "airbridge_rfs_roots", {"request_id": rfs_request_id}
+                )
+                return listed, capabilities, shell, execution, rfs_roots, rfs_request_id
 
-        listed, capabilities, shell, execution = asyncio.run(exercise_client())
+        listed, capabilities, shell, execution, rfs_roots, rfs_request_id = asyncio.run(exercise_client())
         self.assertIn(
             "airbridge_get_capabilities",
             {tool.name for tool in listed.tools},
@@ -173,6 +253,14 @@ class McpServerRegistrationTests(unittest.TestCase):
         self.assertFalse(execution.is_error)
         self.assertEqual(execution.structured_content["state"], "disabled")
         self.assertEqual(gateway.execute_calls, 1)
+        self.assertFalse(rfs_roots.is_error)
+        self.assertEqual(
+            rfs_roots.structured_content["request_id"], rfs_request_id
+        )
+        self.assertEqual(
+            gateway.rfs_calls,
+            [("roots", {"request_id": rfs_request_id})],
+        )
 
     def test_mcp_rejects_boolean_and_non_integer_numeric_arguments(self):
         gateway = _FakeGateway()
