@@ -18,6 +18,7 @@ if str(GATEWAY_PACKAGE) not in sys.path:
 from PySide6.QtWidgets import QApplication
 
 import airbridge_app
+import airbridge_ui
 import serial_worker
 
 
@@ -70,6 +71,26 @@ class GatewayGuiSmokeTests(unittest.TestCase):
     def setUpClass(cls):
         cls.qt_app = QApplication.instance() or QApplication(["AirBridge-Gateway-GUI-Smoke"])
 
+    def test_legacy_airbridge_app_exports_are_compatible(self):
+        self.assertIs(airbridge_app.AirBridgeMainWindow, airbridge_ui.AirBridgeMainWindow)
+        self.assertIs(airbridge_app.SerialWorkerSignals, airbridge_ui.SerialWorkerSignals)
+        self.assertIs(airbridge_app.RemoteFileDialog, airbridge_ui.RemoteFileDialog)
+        self.assertIs(airbridge_app.DARK_STYLE, airbridge_ui.DARK_STYLE)
+        self.assertIs(
+            airbridge_app.BUILTIN_TEST_ORCAD_TCL,
+            airbridge_ui.BUILTIN_TEST_ORCAD_TCL,
+        )
+        self.assertIs(
+            airbridge_app.BUILTIN_TEST_ALLEGRO_SKILL,
+            airbridge_ui.BUILTIN_TEST_ALLEGRO_SKILL,
+        )
+        self.assertIs(airbridge_app.SerialWorker, serial_worker.SerialWorker)
+        self.assertIs(
+            airbridge_app.AntigravityIPCServer,
+            airbridge_ui.AntigravityIPCServer,
+        )
+        self.assertTrue(callable(airbridge_app.run_gui))
+
     @unittest.skipUnless(os.name == "nt", "Credential Manager GUI controls require Windows")
     def test_agent_credential_buttons_require_registry_and_vault(self):
         with tempfile.TemporaryDirectory(prefix="airbridge-gateway-agent-controls-") as temp:
@@ -83,12 +104,12 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                 patch.object(serial_worker.SerialWorker, "start", lambda _self: None),
                 patch.object(serial_worker, "RequestBroker", _NoopRequestBroker),
                 patch.object(
-                    airbridge_app,
+                    airbridge_ui,
                     "AntigravityIPCServer",
                     _NoopAntigravityIPCServer,
                 ),
             ):
-                window = airbridge_app.AirBridgeMainWindow()
+                window = airbridge_ui.AirBridgeMainWindow()
                 try:
                     # No M2.4 Registry on the IPC host: fail closed.
                     self.assertFalse(window.btn_gateway_antigravity_provision.isEnabled())
@@ -125,12 +146,12 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                 patch.object(serial_worker.SerialWorker, "start", lambda _self: None),
                 patch.object(serial_worker, "RequestBroker", _NoopRequestBroker),
                 patch.object(
-                    airbridge_app,
+                    airbridge_ui,
                     "AntigravityIPCServer",
                     _NoopAntigravityIPCServer,
                 ),
             ):
-                window = airbridge_app.AirBridgeMainWindow()
+                window = airbridge_ui.AirBridgeMainWindow()
                 try:
                     self.assertFalse(window.chk_gateway_enabled.isChecked())
                     self.assertFalse(window.chk_gateway_antigravity.isChecked())
@@ -222,12 +243,12 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                 patch.object(serial_worker.SerialWorker, "start", lambda _self: None),
                 patch.object(serial_worker, "RequestBroker", _NoopRequestBroker),
                 patch.object(
-                    airbridge_app,
+                    airbridge_ui,
                     "AntigravityIPCServer",
                     _NoopAntigravityIPCServer,
                 ),
             ):
-                window = airbridge_app.AirBridgeMainWindow()
+                window = airbridge_ui.AirBridgeMainWindow()
                 try:
                     # The source-mode guard is normally false; enable only the
                     # UI branch under test, without performing a config write.
