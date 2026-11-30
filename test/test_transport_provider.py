@@ -415,6 +415,46 @@ class WireContractTests(TestCase):
         self.assertEqual(response.provider_request_id, "provider-legacy-id")
         self.assertEqual(response.contract_version, "1.1")
 
+    def test_bare_error_and_unknown_reason_survive_wire_roundtrip(self):
+        request_id = str(uuid.uuid4())
+        cases = (
+            (
+                OperationResponse.unknown(request_id, "cannot confirm"),
+                "OUTCOME_UNKNOWN",
+                "cannot confirm",
+            ),
+            (
+                OperationResponse.completed(
+                    request_id,
+                    success=False,
+                    error="boom",
+                ),
+                "OPERATION_FAILED",
+                "boom",
+            ),
+            (
+                OperationResponse.cancelled(
+                    request_id,
+                    error="user cancelled",
+                ),
+                "OPERATION_CANCELLED",
+                "user cancelled",
+            ),
+        )
+        for original, expected_code, expected_message in cases:
+            with self.subTest(task_state=original.task_state):
+                wire = operation_response_to_wire(original)
+                self.assertEqual(wire["error"]["code"], expected_code)
+                self.assertEqual(wire["error"]["message"], expected_message)
+
+                parsed = operation_response_from_wire(wire)
+                self.assertEqual(parsed.status, original.status)
+                self.assertEqual(parsed.task_state, original.task_state)
+                if original.status == OperationStatus.UNKNOWN:
+                    self.assertEqual(parsed.reason, expected_message)
+                else:
+                    self.assertEqual(parsed.error, expected_message)
+
     def test_python_dataclass_and_json_wire_fields_are_mapped_explicitly(self):
         request_id = str(uuid.uuid4())
         response = OperationResponse.completed(
