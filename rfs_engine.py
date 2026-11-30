@@ -376,7 +376,7 @@ class _WindowsPathAccess:
             code = "PATH_IN_USE"
         else:
             code = "WINDOWS_IO_ERROR"
-        raise RFSException(code, f"Windows file operation failed (WinError {error})")
+        raise RFSException(code, f"{action} failed (WinError {error})")
 
     @staticmethod
     def _open_handle(
