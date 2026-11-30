@@ -85,6 +85,45 @@ class AgentSecurityStoreTests(unittest.TestCase):
         with self.assertRaises(AgentSecurityError):
             self.store.issue_token("../other", ["runtime.read"])
 
+    def test_fine_grained_rfs_and_artifact_scopes_are_registered(self):
+        scopes = [
+            "fs.roots.read",
+            "fs.read",
+            "fs.write",
+            "fs.move",
+            "fs.delete",
+            "fs.delete_recursive",
+            "artifact.upload",
+            "artifact.download",
+            "artifact.cancel",
+        ]
+        issued = self.store.issue_token("rfs-agent", scopes)
+        principal = self.store.authenticate("Bearer " + issued["token"])
+        self.assertEqual(set(principal.scopes), set(scopes))
+        for scope in scopes:
+            with self.subTest(scope=scope):
+                self.assertTrue(principal.allows(scope))
+
+    def test_legacy_filesystem_scopes_do_not_grant_new_rfs_scopes(self):
+        legacy = AgentPrincipal(
+            agent_id="legacy-agent",
+            token_id="legacy-token",
+            scopes=("filesystem.read", "filesystem.write"),
+        )
+        for scope in (
+            "fs.roots.read",
+            "fs.read",
+            "fs.write",
+            "fs.move",
+            "fs.delete",
+            "fs.delete_recursive",
+            "artifact.upload",
+            "artifact.download",
+            "artifact.cancel",
+        ):
+            with self.subTest(scope=scope):
+                self.assertFalse(legacy.allows(scope))
+
     def test_request_status_is_scoped_to_owning_agent(self):
         a = self.store.issue_token("antigravity", ["request.read"])
         b = self.store.issue_token("opencode", ["request.read"])
