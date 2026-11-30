@@ -697,13 +697,21 @@ class _WindowsPathAccess:
         self, source_handle, destination_parent_handle, destination_name: str,
         replace_existing: bool,
     ) -> None:
-        encoded_name = destination_name.encode("utf-16-le")
+        destination_directory = self._final_path(destination_parent_handle)
+        absolute_destination = self._native_path(
+            ntpath.join(destination_directory, destination_name)
+        )
+        # Use the documented common form (RootDirectory=NULL) and an absolute
+        # path derived from the still-pinned, already-validated parent handle.
+        # Include a UTF-16 NUL terminator for compatibility; FileNameLength
+        # deliberately excludes that terminator.
+        encoded_name = absolute_destination.encode("utf-16-le")
         offset = _FILE_RENAME_INFO_HEAD.FileNameLength.offset + ctypes.sizeof(wintypes.DWORD)
-        size = offset + len(encoded_name)
+        size = offset + len(encoded_name) + ctypes.sizeof(wintypes.WCHAR)
         buffer = ctypes.create_string_buffer(size)
         head = ctypes.cast(buffer, ctypes.POINTER(_FILE_RENAME_INFO_HEAD)).contents
         head.ReplaceIfExists = 1 if replace_existing else 0
-        head.RootDirectory = destination_parent_handle
+        head.RootDirectory = None
         head.FileNameLength = len(encoded_name)
         ctypes.memmove(ctypes.addressof(buffer) + offset, encoded_name, len(encoded_name))
         if not _KERNEL32.SetFileInformationByHandle(
