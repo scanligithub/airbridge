@@ -112,7 +112,7 @@ class RuntimeSessionABSimulationTests(unittest.TestCase):
         host_b = _new_worker()
         _connect_duplex(host_a, host_b)
 
-        with patch("airbridge_app.get_build_identity", return_value=local_identity), patch(
+        with patch("serial_worker.get_build_identity", return_value=local_identity), patch(
             "runtime_session_protocol.get_build_identity",
             return_value=peer_identity,
         ):
@@ -143,7 +143,7 @@ class RuntimeSessionABSimulationTests(unittest.TestCase):
         host_b = _new_worker()
         _connect_duplex(host_a, host_b)
 
-        with patch("airbridge_app.get_build_identity", return_value=local_identity), patch(
+        with patch("serial_worker.get_build_identity", return_value=local_identity), patch(
             "runtime_session_protocol.get_build_identity",
             return_value=peer_identity,
         ):
