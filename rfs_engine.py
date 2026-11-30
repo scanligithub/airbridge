@@ -606,6 +606,7 @@ class _WindowsPathAccess:
     def _hash_handle(handle) -> str:
         digest = hashlib.sha256()
         with _WindowsPathAccess._file_object(handle, "rb") as stream:
+            stream.seek(0)
             while True:
                 chunk = stream.read(1024 * 1024)
                 if not chunk:
@@ -789,7 +790,14 @@ class _WindowsPathAccess:
                 raise RFSException("IS_DIRECTORY", "read target is a directory")
             total_size = (int(info.nFileSizeHigh) << 32) | int(info.nFileSizeLow)
             digest = self._hash_handle(handle)
-            selected_length = max_bytes if length is None else length
+            if length is None and total_size > max_bytes:
+                raise RFSException(
+                    "SIZE_LIMIT",
+                    f"file is {total_size} bytes; specify an explicit range no larger than {max_bytes} bytes",
+                )
+            selected_length = (total_size - offset) if length is None else length
+            if selected_length > max_bytes:
+                raise RFSException("SIZE_LIMIT", "read result exceeds the RFS limit")
             with self._file_object(handle, "rb") as stream:
                 stream.seek(offset)
                 raw = stream.read(selected_length)
@@ -935,6 +943,7 @@ class _WindowsPathAccess:
                 with self._file_object(temp_handle, "wb") as destination_stream:
                     if mode == "append" and existing_handle is not None:
                         with self._file_object(existing_handle, "rb") as source_stream:
+                            source_stream.seek(0)
                             while True:
                                 chunk = source_stream.read(1024 * 1024)
                                 if not chunk:
