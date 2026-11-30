@@ -1,69 +1,11 @@
-# http_api.py
 # -*- coding: utf-8 -*-
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import json
-import hashlib
-import math
-import ntpath
-import os
-from pathlib import Path
-import queue
-import sys
-import threading
-import time
-import uuid
-from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urlsplit
-
-from build_identity import evaluate_build_identity, get_build_identity
-from eda_engine import (
-    CadenceVersionManager,
-    EDAExecutor,
-    EDALanguage,
-    detect_script_type,
-    find_cap_autoload_dirs,
-)
-from capture_tcl_bridge import CaptureTclAdapter
-from fs_engine import FSEngine
-from protocol import ABFPFrame, FrameParser, FrameType, MAX_PAYLOAD_LEN
-from runtime_session_protocol import (
-    CLIENT_VERSION,
-    SESSION_PROTOCOL_ID,
-    SessionProtocolError,
-    decode_session_message,
-    encode_session_message,
-    make_session_capabilities,
-    make_session_hello,
-)
-from request_tracker import (
-    RequestTracker,
-    RequestTrackerError,
-    encode_bounded_json_payload,
-)
-from request_broker import RequestBroker, RequestBrokerError
-from agent_security import (
-    AgentAuthenticationError,
-    AgentSecurityError,
-    AgentSecurityStore,
-)
-from runtime_adapter import (
-    RuntimeExecutionContext,
-    RuntimeExecutionRequest,
-    RuntimeProfile,
-    create_legacy_runtime_registry,
-    select_eda_profile,
-)
-from shell_engine import shell_engine, ShellEngine
-"""
-AirBridge HTTP API server
-多版本 Cadence 自适应 + 大文件吞吐 + 远程 Shell (PowerShell/CMD)
-"""
+"""AirBridge HTTP API server."""
 
 from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import json
 import hashlib
+import json
 import math
 import ntpath
 import os
@@ -75,6 +17,7 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
+
 from build_identity import evaluate_build_identity, get_build_identity
 from eda_engine import (
     CadenceVersionManager,
@@ -114,7 +57,6 @@ from runtime_adapter import (
     select_eda_profile,
 )
 from shell_engine import shell_engine, ShellEngine
-
 from serial_worker import SerialWorker
 
 
