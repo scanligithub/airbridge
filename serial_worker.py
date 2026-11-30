@@ -1,0 +1,1758 @@
+# serial_worker.py
+# -*- coding: utf-8 -*-
+"""Transport/runtime worker implementation, independent of the Qt UI layer."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import ntpath
+import os
+from pathlib import Path
+import queue
+import serial
+import sys
+import threading
+import time
+import uuid
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+
+from build_identity import evaluate_build_identity, get_build_identity
+from capture_tcl_bridge import CaptureTclAdapter
+from eda_engine import EDAExecutor
+from fs_engine import FSEngine
+from protocol import ABFPFrame, FrameParser, FrameType, MAX_PAYLOAD_LEN
+from request_broker import RequestBroker
+from request_tracker import (
+    RequestTracker,
+    RequestTrackerError,
+    encode_bounded_json_payload,
+)
+from runtime_adapter import (
+    RuntimeExecutionContext,
+    RuntimeExecutionRequest,
+    RuntimeProfile,
+    create_legacy_runtime_registry,
+    select_eda_profile,
+)
+from runtime_session_protocol import (
+    CLIENT_VERSION,
+    SESSION_PROTOCOL_ID,
+    SessionProtocolError,
+    decode_session_message,
+    encode_session_message,
+    make_session_capabilities,
+    make_session_hello,
+)
+from shell_engine import shell_engine
+
+if TYPE_CHECKING:
+    from airbridge_app import SerialWorkerSignals
+
+
+class SerialWorker(threading.Thread):
+
+  def __init__(self, signals: SerialWorkerSignals):
+    super().__init__(daemon=True)
+    self.sig = signals
+    self.ser: serial.Serial = None
+    self.running = True
+    self.tx_high_queue = queue.Queue()  # 高优先级控制帧队列（ACK, NACK, ABORT, HEARTBEAT）
+    self.tx_low_queue = queue.Queue()   # 常规数据帧队列（FILE_CHUNK, FS_REQ, EDA等）
+    self.parser = FrameParser()
+    self.seq_counter = 0
+    self.eda_executor = EDAExecutor()
+    self.shell_engine = shell_engine
+    self.capture_tcl_adapter = CaptureTclAdapter(
+        workspace_dir=self.eda_executor.workspace_dir
+    )
+    self.runtime_registry = create_legacy_runtime_registry(
+        lambda: self.eda_executor,
+        lambda: self.shell_engine,
+    )
+    self.runtime_registry.register_adapter(self.capture_tcl_adapter)
+    self.runtime_registry.register_profile(
+        RuntimeProfile(
+            profile_id="capture-tcl-session",
+            adapter_id=self.capture_tcl_adapter.adapter_id,
+            display_name="OrCAD Capture persistent Tcl Session",
+            operations=self.capture_tcl_adapter.operations,
+            capabilities=self.capture_tcl_adapter.capabilities,
+            execution_mode="persistent-gui-session",
+        )
+    )
+    self.capture_tcl_adapter_registered = True
+    # 远程 Shell 输出回调：把 stdout/stderr 实时推回对端
+    def _shell_output_cb(task_id: str, stream: str, line: str):
+      payload = json.dumps({
+          "task_id": task_id,
+          "stream": stream,
+          "line": line,
+      }, ensure_ascii=False).encode("utf-8")
+      self.send_frame(FrameType.SHELL_OUTPUT, payload)
+    self.shell_engine.set_output_callback(_shell_output_cb)
+    self.lock = threading.Lock()
+
+    # 滑动窗口流控（Sliding Window Pipeline）状态管理
+    self.file_transfer_abort = False
+    self.is_sending_file = False
+    self.ack_event = threading.Event()
+    self.expected_ack_tag = None
+
+    self.window_lock = threading.Lock()
+    self.window_cv = threading.Condition(self.window_lock)
+    self.unacked_chunks: Dict[int, Dict[str, Any]] = {}
+    self.acked_chunks = set()
+    self.window_base = 0
+    self.tx_total_chunks = 0
+    self.sliding_window_size = 4  # 初始弹性窗口深度 (4KB * 4 = 16KB)，自适应爬升至 16KB~64KB
+
+    self.rx_file_handle = None
+    self.rx_file_name = ""
+    self.rx_target_dir = ""
+    self.rx_filesize = 0
+    self.rx_chunk_size = 4096
+    self.rx_total_chunks = 0
+    self.rx_recv_chunks = 0
+    self.rx_received_set = set()
+    self.rx_expected_chunk = 0
+    self.rx_nak_sent_time: Dict[int, float] = {}
+    self.pending_dup_acks: List[Tuple[bytes, float]] = []
+    self.default_recv_dir = os.path.abspath("./received_files")
+    os.makedirs(self.default_recv_dir, exist_ok=True)
+
+    self.fs_pending_lock = threading.Lock()
+    self.fs_pending_requests: Dict[int, Dict[str, Any]] = {}
+
+    # A-side HTTP <-> ABFP waiter correlation.
+    self.request_tracker = RequestTracker()
+
+    # B-side durable request admission / deduplication. The Broker remains
+    # engine-agnostic; actual execution is resolved through runtime profiles.
+    self.request_broker = RequestBroker()
+
+    # Runtime Session protocol negotiation state. This is transport-level
+    # capability discovery only; it does not create or manage Runtime Sessions.
+    self.session_protocol_lock = threading.RLock()
+    self.session_pending_handshakes: Dict[str, Dict[str, Any]] = {}
+    self.session_link_generation = 0
+    self.session_handshake_timeout = 1.0
+    self.session_pending_retention = 5.0
+    self.session_pending_limit = 32
+    self.session_negotiation_operation: Optional[Dict[str, Any]] = None
+    self.session_auto_negotiation_generation: Optional[int] = None
+    self.session_last_peer_message_at: Optional[float] = None
+    self.session_last_peer_message_monotonic: Optional[float] = None
+    self.session_peer_status: Dict[str, Any] = self._new_session_peer_status("disconnected")
+
+  def is_serial_connected(self) -> bool:
+    with self.lock:
+      return self.ser is not None and bool(getattr(self.ser, "is_open", False))
+
+  def connect_serial(self, port: str, baud: int):
+    self.request_tracker.fail_all_pending("serial connection is being reinitialized")
+    self._reset_session_peer_status("serial connection is being reinitialized")
+    connected = False
+    with self.lock:
+      try:
+        self.parser = FrameParser()
+        self.ser = serial.Serial(port, baudrate=baud, timeout=0.1)
+        # Windows 驱动层缓冲区扩容至 64KB，防止 CH592/BLE 蓝牙或高速串口硬件 FIFO 溢出丢包
+        if sys.platform == "win32":
+          try:
+            self.ser.set_buffer_size(rx_size=65536, tx_size=65536)
+          except Exception:
+            pass
+        self.sig.sig_connected.emit(True, f"已连接 {port} @ {baud}")
+        connected = True
+      except Exception as e:
+        self.ser = None
+        err_str = str(e)
+        if "87" in err_str and baud > 115200:
+          err_str += " (主板原生 COM 端口最高仅支持 115200，请调低波特率！)"
+        self.sig.sig_connected.emit(False, f"连接失败: {err_str}")
+    if connected:
+      self._start_auto_session_negotiation()
+
+  def disconnect_serial(self):
+    with self.lock:
+      if self.ser:
+        try:
+          if self.ser.is_open:
+            self.ser.close()
+        except Exception:
+          pass
+        self.ser = None
+      self.sig.sig_connected.emit(False, "串口已断开")
+    self._reset_session_peer_status("serial link disconnected")
+    self.request_tracker.fail_all_pending("serial link disconnected")
+
+  def _new_session_peer_status(
+      self,
+      state: str,
+      generation: Optional[int] = None,
+      error: Optional[str] = None,
+      last_handshake_id: Optional[str] = None,
+      **values: Any,
+  ) -> Dict[str, Any]:
+    now = time.time()
+    status = {
+        "state": state,
+        "negotiated": state == "negotiated",
+        "protocol": SESSION_PROTOCOL_ID,
+        "supported_protocols": [],
+        "features": [],
+        "profiles": [],
+        "max_frame_payload": None,
+        "peer_version": None,
+        "peer_build_identity": None,
+        "last_handshake_id": last_handshake_id,
+        "error": error,
+        "link_generation": self.session_link_generation if generation is None else generation,
+        "state_updated_at": now,
+        "last_handshake_started_at": None,
+        "last_successful_handshake_at": None,
+        "handshake_duration_ms": None,
+        "peer_capabilities_fresh": False,
+    }
+    status.update(values)
+    return status
+
+  def _expire_session_handshakes_locked(
+      self,
+      now: Optional[float] = None,
+      force_message_id: Optional[str] = None,
+  ) -> None:
+    """Settle expired attempts and prune completed records; caller holds session_protocol_lock."""
+    current = time.monotonic() if now is None else now
+    for message_id, pending in list(self.session_pending_handshakes.items()):
+      if pending.get("response") is None and (
+          current >= pending.get("deadline_monotonic", current + 1.0)
+          or message_id == force_message_id
+      ):
+        response = {
+            "state": "unconfirmed",
+            "error": "peer did not answer the capability handshake",
+        }
+        pending["response"] = response
+        pending["completed_at"] = current
+        pending["event"].set()
+        operation = self.session_negotiation_operation
+        if (
+            operation
+            and operation.get("operation_id") == pending.get("operation_id")
+        ):
+          operation["phase"] = "completed"
+          operation["completed_at"] = current
+          operation["current_message_id"] = message_id
+        if (
+            self.session_peer_status.get("last_handshake_id") == message_id
+            and self.session_peer_status.get("link_generation") == pending.get("generation")
+            and self.session_peer_status.get("state") == "negotiating"
+        ):
+          previous = self.session_peer_status
+          self.session_peer_status = self._new_session_peer_status(
+              "unconfirmed",
+              generation=pending.get("generation"),
+              error=response["error"],
+              last_handshake_id=message_id,
+              last_handshake_started_at=previous.get("last_handshake_started_at"),
+              last_successful_handshake_at=previous.get("last_successful_handshake_at"),
+              handshake_duration_ms=max(
+                  0.0,
+                  (current - pending.get("started_monotonic", current)) * 1000.0,
+              ),
+          )
+      completed_at = pending.get("completed_at")
+      if completed_at is not None and current - completed_at >= self.session_pending_retention:
+        self.session_pending_handshakes.pop(message_id, None)
+
+    operation = self.session_negotiation_operation
+    if (
+        operation
+        and operation.get("phase") == "completed"
+        and current - operation.get("completed_at", current) >= self.session_pending_retention
+    ):
+      if self.session_negotiation_operation is operation:
+        self.session_negotiation_operation = None
+
+  def _settle_session_negotiation_failure_locked(
+      self,
+      operation_id: str,
+      generation: int,
+      state: str,
+      error: Optional[str],
+      message_id: Optional[str] = None,
+  ) -> None:
+    """Finish a failed attempt without leaving a stale negotiating snapshot."""
+    operation = self.session_negotiation_operation
+    if (
+        not operation
+        or operation.get("operation_id") != operation_id
+        or operation.get("generation") != generation
+    ):
+      return
+
+    operation["phase"] = "completed"
+    operation["completed_at"] = time.monotonic()
+
+    status = self.session_peer_status
+    if (
+        status.get("link_generation") != generation
+        or status.get("state") != "negotiating"
+        or (
+            message_id is not None
+            and status.get("last_handshake_id") not in (None, message_id)
+        )
+    ):
+      return
+
+    self.session_peer_status = self._new_session_peer_status(
+        "disconnected" if state == "disconnected" else "unconfirmed",
+        generation=generation,
+        error=error or state,
+        last_handshake_id=message_id or status.get("last_handshake_id"),
+        last_handshake_started_at=status.get("last_handshake_started_at"),
+        last_successful_handshake_at=status.get("last_successful_handshake_at"),
+    )
+
+  def _reset_session_peer_status(self, reason: str):
+    pending = []
+    with self.session_protocol_lock:
+      self.session_link_generation += 1
+      pending = list(self.session_pending_handshakes.values())
+      self.session_pending_handshakes.clear()
+      self.session_negotiation_operation = None
+      self.session_auto_negotiation_generation = None
+      self.session_last_peer_message_at = None
+      self.session_last_peer_message_monotonic = None
+      self.session_peer_status = self._new_session_peer_status(
+          "disconnected", generation=self.session_link_generation, error=reason
+      )
+    for item in pending:
+      item["response"] = {"state": "disconnected", "error": reason}
+      item["completed_at"] = time.monotonic()
+      item["event"].set()
+
+  def get_session_peer_status(self) -> Dict[str, Any]:
+    with self.session_protocol_lock:
+      self._expire_session_handshakes_locked()
+      status = dict(self.session_peer_status)
+      status["supported_protocols"] = list(status.get("supported_protocols", []))
+      status["features"] = list(status.get("features", []))
+      status["profiles"] = list(status.get("profiles", []))
+      identity = status.get("peer_build_identity")
+      status["peer_build_identity"] = dict(identity) if isinstance(identity, dict) else None
+      local_identity = get_build_identity()
+      build_evaluation = evaluate_build_identity(
+          local_identity, status["peer_build_identity"]
+      )
+      status["local_build_identity"] = dict(local_identity)
+      status["build_identity_status"] = build_evaluation["status"]
+      status["build_identity_reason"] = build_evaluation["reason"]
+      status["build_identity_differences"] = list(build_evaluation["differences"])
+      status["last_peer_message_at"] = self.session_last_peer_message_at
+      if self.session_last_peer_message_monotonic is None:
+        status["peer_activity_age_ms"] = None
+      else:
+        status["peer_activity_age_ms"] = max(
+            0.0,
+            (time.monotonic() - self.session_last_peer_message_monotonic) * 1000.0,
+        )
+      status["can_create_session"] = (
+          status.get("state") == "negotiated"
+          and status.get("negotiated") is True
+          and status.get("peer_capabilities_fresh") is True
+          and "session.create" in status["features"]
+      )
+      return status
+
+  def _begin_session_negotiation_attempt(
+      self,
+      generation: int,
+      operation_id: str,
+      timeout: Optional[float] = None,
+      waiter_expected: bool = True,
+  ) -> Dict[str, Any]:
+    envelope = make_session_hello(CLIENT_VERSION)
+    message_id = envelope["message_id"]
+    try:
+      payload = encode_session_message(FrameType.SESSION_HELLO, envelope)
+    except SessionProtocolError as exc:
+      return {"success": False, "state": "failed", "error": str(exc)}
+
+    now = time.monotonic()
+    timeout_value = self.session_handshake_timeout if timeout is None else max(0.0, timeout)
+    with self.lock:
+      connected = self.ser is not None and bool(getattr(self.ser, "is_open", False))
+      if not connected:
+        return {"success": False, "state": "disconnected", "error": "serial link is not connected"}
+      with self.session_protocol_lock:
+        self._expire_session_handshakes_locked(now)
+        if generation != self.session_link_generation:
+          return {"success": False, "state": "stale", "error": "serial link generation changed"}
+        operation = self.session_negotiation_operation
+        if (
+            not operation
+            or operation.get("operation_id") != operation_id
+            or operation.get("generation") != generation
+            or operation.get("phase") not in ("retry_wait", "negotiating")
+        ):
+          return {"success": False, "state": "stale", "error": "negotiation operation is no longer active"}
+        if operation.get("phase") == "negotiating":
+          current_id = operation.get("current_message_id")
+          return {
+              "success": True,
+              "state": "negotiating",
+              "operation_id": operation_id,
+              "message_id": current_id,
+              "attached": True,
+          }
+        if len(self.session_pending_handshakes) >= self.session_pending_limit:
+          return {"success": False, "state": "busy", "error": "too many pending handshakes"}
+
+        started_at = time.time()
+        operation["phase"] = "negotiating"
+        operation["current_message_id"] = message_id
+        operation["attempt_started_monotonic"] = now
+        self.session_pending_handshakes[message_id] = {
+            "event": threading.Event(),
+            "response": None,
+            "generation": generation,
+            "operation_id": operation_id,
+            "owner": operation.get("owner", "manual"),
+            "waiter_expected": waiter_expected,
+            "waiter_attached": False,
+            "started_monotonic": now,
+            "deadline_monotonic": now + timeout_value,
+            "completed_at": None,
+        }
+        previous_success = self.session_peer_status.get("last_successful_handshake_at")
+        self.session_peer_status = self._new_session_peer_status(
+            "negotiating",
+            generation=generation,
+            last_handshake_id=message_id,
+            last_handshake_started_at=started_at,
+            last_successful_handshake_at=previous_success,
+        )
+      try:
+        self.send_frame(FrameType.SESSION_HELLO, payload)
+      except Exception:
+        with self.session_protocol_lock:
+          pending = self.session_pending_handshakes.get(message_id)
+          if pending and pending.get("response") is None:
+            pending["response"] = {
+                "state": "unconfirmed",
+                "error": "failed to submit SESSION_HELLO",
+            }
+            pending["completed_at"] = time.monotonic()
+            pending["event"].set()
+          self._settle_session_negotiation_failure_locked(
+              operation_id,
+              generation,
+              "unconfirmed",
+              "failed to submit SESSION_HELLO",
+              message_id,
+          )
+        raise
+    return {
+        "success": True,
+        "state": "negotiating",
+        "operation_id": operation_id,
+        "message_id": message_id,
+        "attached": False,
+    }
+
+  def begin_session_negotiation(
+      self,
+      expected_generation: Optional[int] = None,
+      timeout: Optional[float] = None,
+      waiter_expected: bool = True,
+  ) -> Dict[str, Any]:
+    if not self.is_serial_connected():
+      return {"success": False, "state": "disconnected", "error": "serial link is not connected"}
+    with self.session_protocol_lock:
+      self._expire_session_handshakes_locked()
+      generation = self.session_link_generation
+      if expected_generation is not None and expected_generation != generation:
+        return {"success": False, "state": "stale", "error": "serial link generation changed"}
+      operation = self.session_negotiation_operation
+      if operation and operation.get("generation") == generation and operation.get("phase") in (
+          "negotiating", "retry_wait"
+      ):
+        return {
+            "success": True,
+            "state": "negotiating",
+            "operation_id": operation["operation_id"],
+            "message_id": operation.get("current_message_id"),
+            "attached": True,
+        }
+      operation_id = str(uuid.uuid4())
+      self.session_negotiation_operation = {
+          "operation_id": operation_id,
+          "generation": generation,
+          "owner": "manual",
+          "phase": "retry_wait",
+          "current_message_id": None,
+          "started_at": time.time(),
+          "peer_hello_seen": False,
+      }
+      previous_success = self.session_peer_status.get("last_successful_handshake_at")
+      self.session_peer_status = self._new_session_peer_status(
+          "negotiating",
+          generation=generation,
+          last_successful_handshake_at=previous_success,
+          last_handshake_started_at=time.time(),
+      )
+    result = self._begin_session_negotiation_attempt(
+        generation, operation_id, timeout=timeout,
+        waiter_expected=waiter_expected,
+    )
+    if not result.get("success"):
+      with self.session_protocol_lock:
+        self._settle_session_negotiation_failure_locked(
+            operation_id,
+            generation,
+            result.get("state", "failed"),
+            result.get("error") or result.get("state", "negotiation failed"),
+            result.get("message_id"),
+        )
+    return result
+
+  def _wait_session_negotiation(
+      self, message_id: Optional[str], timeout: float
+  ) -> Dict[str, Any]:
+    if not message_id:
+      return self.get_session_peer_status()
+    with self.session_protocol_lock:
+      self._expire_session_handshakes_locked()
+      pending = self.session_pending_handshakes.get(message_id)
+      if pending is not None:
+        pending["waiter_attached"] = True
+    if pending is None:
+      return {"success": False, "state": "unknown", "error": "handshake is no longer pending"}
+
+    if not pending["event"].wait(timeout=max(0.0, timeout)):
+      with self.session_protocol_lock:
+        self._expire_session_handshakes_locked(force_message_id=message_id)
+    with self.session_protocol_lock:
+      pending = self.session_pending_handshakes.get(message_id, pending)
+      response = pending.get("response")
+      self.session_pending_handshakes.pop(message_id, None)
+    if response:
+      if response.get("state") == "disconnected":
+        return {"success": False, **response}
+      return {
+          "success": response.get("state") == "negotiated",
+          "state": response.get("state"),
+          "negotiated": response.get("state") == "negotiated",
+          "message_id": message_id,
+          "peer_capabilities": response.get("payload", {}),
+          "error": response.get("error"),
+      }
+    return self.get_session_peer_status()
+
+  def _start_auto_session_negotiation(self):
+    with self.session_protocol_lock:
+      generation = self.session_link_generation
+      self._expire_session_handshakes_locked()
+      operation = self.session_negotiation_operation
+      if operation and operation.get("generation") == generation and operation.get("phase") in (
+          "negotiating", "retry_wait"
+      ):
+        return False
+      operation_id = str(uuid.uuid4())
+      self.session_negotiation_operation = {
+          "operation_id": operation_id,
+          "generation": generation,
+          "owner": "auto",
+          "phase": "retry_wait",
+          "current_message_id": None,
+          "started_at": time.time(),
+          "peer_hello_seen": False,
+      }
+      previous_success = self.session_peer_status.get("last_successful_handshake_at")
+      self.session_peer_status = self._new_session_peer_status(
+          "negotiating",
+          generation=generation,
+          last_successful_handshake_at=previous_success,
+          last_handshake_started_at=time.time(),
+      )
+      self.session_auto_negotiation_generation = generation
+    threading.Thread(
+        target=self._auto_negotiate_session_peer,
+        args=(generation, operation_id),
+        name="AirBridgeSessionNegotiation",
+        daemon=True,
+    ).start()
+    return True
+
+  def _auto_negotiate_session_peer(
+      self, generation: int, operation_id: Optional[str] = None
+  ):
+    if operation_id is None:
+      with self.session_protocol_lock:
+        operation = self.session_negotiation_operation
+        if not operation or operation.get("generation") != generation:
+          return
+        operation_id = operation.get("operation_id")
+    try:
+      for attempt in range(1, 4):
+        with self.session_protocol_lock:
+          if generation != self.session_link_generation:
+            return
+          operation = self.session_negotiation_operation
+          if (
+              not operation
+              or operation.get("operation_id") != operation_id
+              or operation.get("phase") not in ("retry_wait", "negotiating")
+          ):
+            return
+          operation["phase"] = "retry_wait"
+          operation["current_message_id"] = None
+        submitted = self._begin_session_negotiation_attempt(
+            generation, operation_id, timeout=self.session_handshake_timeout
+        )
+        if not submitted.get("success"):
+          with self.session_protocol_lock:
+            self._settle_session_negotiation_failure_locked(
+                operation_id,
+                generation,
+                submitted.get("state", "failed"),
+                submitted.get("error") or submitted.get("state", "negotiation failed"),
+                submitted.get("message_id"),
+            )
+          return
+        status = self._wait_session_negotiation(
+            submitted.get("message_id"), timeout=self.session_handshake_timeout
+        )
+        with self.session_protocol_lock:
+          if generation != self.session_link_generation:
+            return
+          operation = self.session_negotiation_operation
+          if not operation or operation.get("operation_id") != operation_id:
+            return
+        if status.get("state") == "negotiated":
+          self.sig.sig_rx_log.emit(
+              "INFO",
+              "Runtime Session protocol handshake complete; features=" +
+              ",".join(status.get("peer_capabilities", {}).get("features", [])),
+          )
+          return
+        if status.get("state") in ("no_common_protocol", "handshake_not_supported"):
+          self.sig.sig_rx_log.emit(
+              "WARN", "对端未声明可用的 Runtime Session 握手能力。"
+          )
+          return
+        if status.get("state") == "disconnected":
+          return
+        if attempt < 3:
+          with self.session_protocol_lock:
+            operation = self.session_negotiation_operation
+            if operation and operation.get("operation_id") == operation_id:
+              operation["phase"] = "retry_wait"
+              operation["current_message_id"] = None
+          time.sleep(0.25)
+      self.sig.sig_rx_log.emit(
+          "WARN",
+          "Runtime Session 能力协商未得到确认；对端可能是旧版本，也可能是链路暂时无响应。",
+      )
+    finally:
+      with self.session_protocol_lock:
+        operation = self.session_negotiation_operation
+        if operation and operation.get("operation_id") == operation_id:
+          operation["phase"] = "completed"
+          operation["completed_at"] = time.monotonic()
+        current_operation = self.session_negotiation_operation
+        if (
+            self.session_auto_negotiation_generation == generation
+            and current_operation
+            and current_operation.get("operation_id") == operation_id
+        ):
+          self.session_auto_negotiation_generation = None
+
+  def _handle_session_hello(self, frame: ABFPFrame):
+    try:
+      hello = decode_session_message(FrameType.SESSION_HELLO, frame.payload)
+      response = make_session_capabilities(hello["message_id"], CLIENT_VERSION)
+      encoded = encode_session_message(FrameType.SESSION_CAPABILITIES, response)
+      self.send_frame(FrameType.SESSION_CAPABILITIES, encoded)
+
+      start_recovery = False
+      with self.session_protocol_lock:
+        operation = self.session_negotiation_operation
+        current_pending_exists = any(
+            item.get("generation") == self.session_link_generation
+            and (
+                item.get("response") is None
+                or (
+                    item.get("waiter_expected", True)
+                    and item.get("response", {}).get("state")
+                    not in ("unconfirmed", "disconnected")
+                )
+            )
+            for item in self.session_pending_handshakes.values()
+        )
+        if current_pending_exists or (
+            operation
+            and operation.get("generation") == self.session_link_generation
+            and operation.get("phase") in ("negotiating", "retry_wait")
+        ):
+          if operation and operation.get("generation") == self.session_link_generation:
+            operation["peer_hello_seen"] = True
+        elif self.session_peer_status.get("state") in (
+            "unconfirmed", "negotiated", "no_common_protocol", "handshake_not_supported"
+        ):
+          previous_success = self.session_peer_status.get("last_successful_handshake_at")
+          self.session_peer_status = self._new_session_peer_status(
+              "negotiating",
+              generation=self.session_link_generation,
+              last_successful_handshake_at=previous_success,
+          )
+          start_recovery = True
+      if start_recovery:
+        self.sig.sig_rx_log.emit(
+            "INFO",
+            "收到对端 Runtime Session HELLO；重新发起能力协商以刷新对端构建身份。",
+        )
+        self._start_auto_session_negotiation()
+    except SessionProtocolError as exc:
+      self.sig.sig_rx_log.emit("WARN", f"Runtime Session HELLO 无效: {exc}")
+
+  def _handle_session_capabilities(self, frame: ABFPFrame):
+    try:
+      capabilities = decode_session_message(
+          FrameType.SESSION_CAPABILITIES, frame.payload
+      )
+    except SessionProtocolError as exc:
+      self.sig.sig_rx_log.emit("WARN", f"Runtime Session CAPABILITIES 无效: {exc}")
+      return
+
+    correlation_id = capabilities.get("correlation_id")
+    with self.session_protocol_lock:
+      self._expire_session_handshakes_locked()
+      pending = self.session_pending_handshakes.get(correlation_id)
+      if (
+          pending is None
+          or pending.get("generation") != self.session_link_generation
+          or pending.get("response") is not None
+          or time.monotonic() >= pending.get("deadline_monotonic", 0.0)
+      ):
+        self.sig.sig_rx_log.emit(
+            "WARN", "收到未关联或已过期的 Runtime Session CAPABILITIES，已忽略。"
+        )
+        return
+      payload = capabilities["payload"]
+      supported = payload.get("supported_protocols", [])
+      features = list(payload.get("features", []))
+      protocol_common = SESSION_PROTOCOL_ID in supported
+      handshake_supported = "handshake" in features
+      common = protocol_common and handshake_supported
+      if common:
+        state = "negotiated"
+      elif not protocol_common:
+        state = "no_common_protocol"
+      else:
+        state = "handshake_not_supported"
+
+      now = time.monotonic()
+      operation = self.session_negotiation_operation
+      if (
+          operation
+          and operation.get("operation_id") == pending.get("operation_id")
+          and operation.get("generation") == pending.get("generation")
+      ):
+        operation["phase"] = "completed"
+        operation["completed_at"] = now
+      previous_success = self.session_peer_status.get("last_successful_handshake_at")
+      started_at = self.session_peer_status.get("last_handshake_started_at")
+      duration = max(0.0, (now - pending.get("started_monotonic", now)) * 1000.0)
+      if self.session_peer_status.get("last_handshake_id") == correlation_id:
+        self.session_peer_status = self._new_session_peer_status(
+            state,
+            generation=pending.get("generation"),
+            error=None if common else state,
+            last_handshake_id=correlation_id,
+            supported_protocols=list(supported),
+            features=features,
+            profiles=list(payload.get("profiles", [])),
+            max_frame_payload=payload.get("max_frame_payload"),
+            peer_version=payload.get("server_version"),
+            peer_build_identity=payload.get("build_identity"),
+            last_handshake_started_at=started_at,
+            last_successful_handshake_at=time.time() if common else previous_success,
+            handshake_duration_ms=duration,
+            peer_capabilities_fresh=common,
+        )
+      pending["response"] = {"state": state, "payload": payload}
+      pending["completed_at"] = now
+      pending["event"].set()
+
+  def send_frame(self, frame_type: int, payload: bytes = b""):
+    self.seq_counter = (self.seq_counter + 1) & 0xFFFF
+    frame = ABFPFrame(frame_type, self.seq_counter, payload)
+    # 高优先级控制帧（ACK/NACK/ABORT/HEARTBEAT/Session 握手）入高优队列，防止被大文件数据包队头阻塞
+    if frame_type in (
+        FrameType.ACK,
+        FrameType.NACK,
+        FrameType.FILE_ABORT,
+        FrameType.HEARTBEAT,
+        FrameType.SESSION_HELLO,
+        FrameType.SESSION_CAPABILITIES,
+    ):
+      self.tx_high_queue.put(frame)
+    else:
+      self.tx_low_queue.put(frame)
+
+  def send_fs_request_sync(
+      self, req_dict: Dict[str, Any], timeout: float = 15.0
+  ) -> Dict[str, Any]:
+    wait_event = threading.Event()
+    with self.fs_pending_lock:
+      req_id = int(time.time() * 1000) & 0x7FFFFFFF
+      while req_id in self.fs_pending_requests:
+        req_id = (req_id + 1) & 0x7FFFFFFF
+      req_dict["req_id"] = req_id
+      self.fs_pending_requests[req_id] = {
+          "event": wait_event,
+          "response": None,
+      }
+
+    compressed_payload = FSEngine.pack_payload(req_dict)
+    self.send_frame(FrameType.FS_REQUEST, compressed_payload)
+
+    ok = wait_event.wait(timeout=timeout)
+    with self.fs_pending_lock:
+      data = self.fs_pending_requests.pop(req_id, None)
+
+    if not ok or not data or not data["response"]:
+      return {
+          "success": False,
+          "error": f"远程调用超时 ({timeout}s) 或对端无响应",
+          "action": req_dict.get("action"),
+      }
+    return data["response"]
+
+  def abort_file_send(self):
+    if self.is_sending_file:
+      self.file_transfer_abort = True
+      with self.window_cv:
+        self.window_cv.notify_all()
+      self.ack_event.set()
+
+  def _on_chunk_ack_received(self, chunk_idx: int):
+    """滑动窗口 ACK 响应回调：推进窗口右滑，并自适应测量 RTT 进行弹性伸缩"""
+    with self.window_cv:
+      if chunk_idx not in self.acked_chunks:
+        self.acked_chunks.add(chunk_idx)
+        info = self.unacked_chunks.pop(chunk_idx, None)
+
+        # 动态自适应 RTT 测速：自动识别 USB CDC 高速通道与慢速物理串口
+        if info and info.get("tx_time", 0.0) > 0.0:
+          rtt = time.time() - info["tx_time"]
+          if rtt < 0.08:
+            # 极低延时 (<80ms)，判定为 USB CDC / 虚拟串口高速通道，逐步放开窗口
+            if self.sliding_window_size < 16:
+              self.sliding_window_size += 1
+          elif rtt > 0.35:
+            # 较长延时 (>350ms)，判定为 115200 等窄带物理串口，收敛窗口以减轻信道压力
+            if self.sliding_window_size > 4:
+              self.sliding_window_size = 4
+
+        while self.window_base in self.acked_chunks:
+          self.window_base += 1
+        if self.tx_total_chunks > 0:
+          self.sig.sig_file_progress.emit(len(self.acked_chunks), self.tx_total_chunks)
+        self.window_cv.notify_all()
+
+  def _on_chunk_nack_received(self, chunk_idx: int):
+    """收到对端 NAK 快速负确认：无需等待 2.5s 超时，毫秒级就地重传缺失分片"""
+    with self.window_cv:
+      if chunk_idx in self.unacked_chunks:
+        info = self.unacked_chunks[chunk_idx]
+        if info["retries"] < 5:
+          info["retries"] += 1
+          info["tx_time"] = 0.0  # 重新入队，等待物理硬件真正写出时刷新时间戳
+          payload_to_resend = info["payload"]
+          retries = info["retries"]
+          self.sig.sig_rx_log.emit(
+              "WARN", f"[BLE快速重传] 收到对端 NAK，立刻重传分片 #{chunk_idx} ({retries}/5)..."
+          )
+          self.send_frame(FrameType.FILE_CHUNK, payload_to_resend)
+          # 发生丢包时动态收敛窗口，保护弱网/蓝牙信道
+          if self.sliding_window_size > 4:
+            self.sliding_window_size = 4
+
+  def pull_file_async(self, remote_file_path: str):
+    """向对端发起反向拉取文件请求"""
+    self.sig.sig_rx_log.emit(
+        "INFO", f"正在请求对端回传文件: {remote_file_path}"
+    )
+    payload = json.dumps({"remote_path": remote_file_path}).encode("utf-8")
+    self.send_frame(FrameType.FILE_PULL_REQ, payload)
+
+  def send_file_async(self, file_path: str, remote_dest_dir: str = ""):
+    threading.Thread(
+        target=self._send_file_worker,
+        args=(file_path, remote_dest_dir),
+        daemon=True,
+    ).start()
+
+  def _wait_for_ack(
+      self, expected_tag: bytes, timeout: float = 1.2, max_retries: int = 3
+  ) -> bool:
+    self.expected_ack_tag = expected_tag
+    for retry in range(max_retries):
+      if self.file_transfer_abort:
+        return False
+      self.ack_event.clear()
+      if self.ack_event.wait(timeout=timeout):
+        return True
+      if retry < max_retries - 1:
+        self.sig.sig_rx_log.emit(
+            "WARN", f"分片确认重试 ({retry + 1}/{max_retries})..."
+        )
+    return False
+
+  def _send_file_worker(self, file_path: str, remote_dest_dir: str = ""):
+    if not os.path.exists(file_path):
+      self.sig.sig_rx_log.emit("ERROR", f"文件不存在: {file_path}")
+      return
+
+    self.is_sending_file = True
+    self.file_transfer_abort = False
+
+    filename = os.path.basename(file_path)
+    filesize = os.path.getsize(file_path)
+    chunk_size = 4096  # 方案2：固定 4KB 高抗干扰分片
+    total_chunks = math.ceil(filesize / chunk_size) if filesize > 0 else 1
+
+    self.sig.sig_rx_log.emit(
+        "INFO",
+        f"启动大文件传输 [流水线模式]: {filename} ({filesize/1024/1024:.2f} MB, 共"
+        f" {total_chunks} 包, 单包 4KB, 窗口深度 {self.sliding_window_size})...",
+    )
+
+    meta = json.dumps({
+        "filename": filename,
+        "filesize": filesize,
+        "chunk_size": chunk_size,
+        "total_chunks": total_chunks,
+        "dest_dir": remote_dest_dir,
+    }).encode("utf-8")
+
+    handshake_ok = False
+    for _ in range(3):
+      if self.file_transfer_abort:
+        break
+      self.send_frame(FrameType.FILE_START, meta)
+      if self._wait_for_ack(b"START_ACK", timeout=1.5, max_retries=1):
+        handshake_ok = True
+        break
+
+    if not handshake_ok:
+      self.sig.sig_rx_log.emit(
+          "ERROR", "【超时熔断】对端未响应传输握手，传输已终止！"
+      )
+      self.sig.sig_file_aborted.emit("对端未响应握手")
+      self.is_sending_file = False
+      return
+
+    self.sig.sig_rx_log.emit("INFO", "对端就绪，开始流式滑动窗口全速推流...")
+
+    # 初始化滑动窗口状态
+    with self.window_cv:
+      self.unacked_chunks.clear()
+      self.acked_chunks.clear()
+      self.window_base = 0
+      self.tx_total_chunks = total_chunks
+
+    chunk_timeout = 2.5      # 单分片物理重传超时 (仅计算真实出厂后的耗时，彻底排除队列排队延时)
+    max_chunk_retries = 5    # 单分片最大重试次数
+
+    with open(file_path, "rb") as f:
+      next_seq = 0
+      while len(self.acked_chunks) < total_chunks:
+        if self.file_transfer_abort:
+          self.send_frame(FrameType.FILE_ABORT, filename.encode("utf-8"))
+          self.sig.sig_rx_log.emit("WARN", "传输已手动终止！")
+          self.sig.sig_file_aborted.emit("传输已手动终止")
+          self.is_sending_file = False
+          return
+
+        # 1. 窗口内快速推流（只要未超出滑动窗口深度且还有后续分片）
+        while next_seq < total_chunks:
+          with self.window_cv:
+            if (next_seq - self.window_base) >= self.sliding_window_size:
+              break
+
+          f.seek(next_seq * chunk_size)
+          data = f.read(chunk_size)
+          chunk_header = (next_seq & 0xFFFF).to_bytes(2, byteorder="big")
+          frame_payload = chunk_header + data
+
+          with self.window_cv:
+            self.unacked_chunks[next_seq] = {
+                "payload": frame_payload,
+                "tx_time": 0.0,  # 0.0 表示尚在串口队列排队，未真正写入物理线缆，不计入超时倒计时！
+                "retries": 0,
+            }
+
+          self.send_frame(FrameType.FILE_CHUNK, frame_payload)
+          next_seq += 1
+
+        # 2. 检查窗口内已真正写入物理串口但尚未确认的分片是否超时
+        now = time.time()
+        resend_list = []
+        with self.window_cv:
+          for idx, info in list(self.unacked_chunks.items()):
+            tx_time = info.get("tx_time", 0.0)
+            if tx_time <= 0.0:
+              continue  # 关键保障：仍在串口排队中，硬件尚未发出，绝不误判超时！
+            if now - tx_time > chunk_timeout:
+              if info["retries"] >= max_chunk_retries:
+                self.sig.sig_rx_log.emit(
+                    "ERROR", f"【物理中断】分片 #{idx} 重试超限 ({max_chunk_retries} 次)！"
+                )
+                self.send_frame(FrameType.FILE_ABORT, filename.encode("utf-8"))
+                self.sig.sig_file_aborted.emit(f"分片 #{idx} 重传超限")
+                self.is_sending_file = False
+                return
+              resend_list.append((idx, info["payload"], info["retries"] + 1))
+              info["tx_time"] = 0.0  # 重发包重新进入排队等待物理发送状态
+              info["retries"] += 1
+
+        # 针对超时的分片重发
+        for r_idx, r_payload, r_retry_cnt in resend_list:
+          self.sig.sig_rx_log.emit(
+              "WARN", f"分片 #{r_idx} 超时重试 ({r_retry_cnt}/{max_chunk_retries})..."
+          )
+          self.send_frame(FrameType.FILE_CHUNK, r_payload)
+
+        # 3. 阻塞挂起等待：窗口占满或全部发完等待对端 ACK 收尾
+        with self.window_cv:
+          need_wait = (
+              (next_seq - self.window_base >= self.sliding_window_size)
+              or (next_seq >= total_chunks and len(self.acked_chunks) < total_chunks)
+          )
+          if need_wait and not self.file_transfer_abort:
+            self.window_cv.wait(timeout=0.03)  # 30ms 细粒度轮转兼顾 ACK 唤醒与超时扫描
+
+    self.send_frame(FrameType.FILE_END, filename.encode("utf-8"))
+    if self._wait_for_ack(b"END_ACK", timeout=3.0, max_retries=2):
+      self.sig.sig_rx_log.emit(
+          "SUCCESS", f"大文件 [{filename}] 双端校验通过，全量安全落盘！"
+      )
+      self.sig.sig_file_done.emit(filename)
+    else:
+      self.sig.sig_rx_log.emit(
+          "WARN", f"文件 [{filename}] 已传完，落盘确认超时。"
+      )
+      self.sig.sig_file_aborted.emit("落盘确认超时")
+    self.is_sending_file = False
+
+  def run(self):
+    while self.running:
+      had_activity = False
+      with self.lock:
+        ser_inst = self.ser
+        is_open = ser_inst is not None and ser_inst.is_open
+
+      if is_open:
+        try:
+          if ser_inst.in_waiting > 0:
+            raw = ser_inst.read(ser_inst.in_waiting)
+            self.sig.sig_rx_activity.emit()
+            frames = self.parser.feed(raw)
+            for f in frames:
+              self._handle_incoming_frame(f)
+            had_activity = True
+        except (OSError, serial.SerialException) as e:
+          self.sig.sig_rx_log.emit("WARN", f"物理链路断开: {e}")
+          self.disconnect_serial()
+          continue
+
+      # BLE 增强：处理延时冗余 ACK（抵御蓝牙透传信道逆向丢包）
+      if is_open and self.pending_dup_acks:
+        now_t = time.time()
+        ready_acks = [ack for ack, due in self.pending_dup_acks if now_t >= due]
+        self.pending_dup_acks = [(ack, due) for ack, due in self.pending_dup_acks if now_t < due]
+        for ack_tag in ready_acks:
+          self.send_frame(FrameType.ACK, ack_tag)
+          had_activity = True
+
+      if is_open:
+        # 优先级流控调度：控制帧（ACK/NACK/ABORT）优先出队，避免大文件数据帧队头阻塞
+        frame = None
+        try:
+          frame = self.tx_high_queue.get_nowait()
+        except queue.Empty:
+          try:
+            frame = self.tx_low_queue.get_nowait()
+          except queue.Empty:
+            frame = None
+
+        if frame is not None:
+          try:
+            with self.lock:
+              if self.ser and self.ser.is_open:
+                self.ser.write(frame.pack())
+                self.sig.sig_tx_activity.emit()
+            had_activity = True
+
+            # 核心机制：真实物理硬件写入时间戳注入，彻底剥离软件队列排队延时
+            if frame.frame_type == FrameType.FILE_CHUNK and len(frame.payload) >= 2:
+              chunk_idx = int.from_bytes(frame.payload[:2], byteorder="big")
+              with self.window_cv:
+                if chunk_idx in self.unacked_chunks:
+                  self.unacked_chunks[chunk_idx]["tx_time"] = time.time()
+          except (OSError, serial.SerialException) as e:
+            self.sig.sig_rx_log.emit("WARN", f"写入异常: {e}")
+            self.disconnect_serial()
+            continue
+
+      if had_activity:
+        time.sleep(0.0005)
+      else:
+        time.sleep(0.003)
+
+  def _handle_incoming_frame(self, frame: ABFPFrame):
+    with self.session_protocol_lock:
+      self.session_last_peer_message_at = time.time()
+      self.session_last_peer_message_monotonic = time.monotonic()
+    if frame.frame_type == FrameType.SESSION_HELLO:
+      self._handle_session_hello(frame)
+
+    elif frame.frame_type == FrameType.SESSION_CAPABILITIES:
+      self._handle_session_capabilities(frame)
+
+    elif frame.frame_type == FrameType.ACK:
+      if self.expected_ack_tag and frame.payload == self.expected_ack_tag:
+        self.ack_event.set()
+      # 支持流水线滑动窗口的分块 ACK
+      if frame.payload.startswith(b"CHUNK_") and len(frame.payload) == 8:
+        ack_idx = int.from_bytes(frame.payload[6:8], byteorder="big")
+        self._on_chunk_ack_received(ack_idx)
+
+    elif frame.frame_type == FrameType.NACK:
+      # BLE 增强：处理对端快速 NAK 负确认
+      if len(frame.payload) >= 2:
+        nak_idx = int.from_bytes(frame.payload[:2], byteorder="big")
+        self._on_chunk_nack_received(nak_idx)
+
+    elif frame.frame_type == FrameType.TEXT_MSG:
+      msg = frame.payload.decode("utf-8", errors="ignore")
+      self.sig.sig_rx_log.emit("MSG", f"[对端消息] {msg}")
+
+    elif frame.frame_type == FrameType.FILE_PULL_REQ:
+      try:
+        p_data = json.loads(frame.payload.decode("utf-8"))
+        target_path = p_data.get("remote_path", "")
+        self.sig.sig_rx_log.emit(
+            "INFO", f"对端请求拉取本地文件: {target_path}，正在准备推流..."
+        )
+        if os.path.exists(target_path):
+          self.send_file_async(target_path)
+        else:
+          self.sig.sig_rx_log.emit("ERROR", f"被请求的文件不存在: {target_path}")
+      except Exception as e:
+        self.sig.sig_rx_log.emit("ERROR", f"处理拉取请求失败: {e}")
+
+    elif frame.frame_type == FrameType.FILE_START:
+      meta = json.loads(frame.payload.decode("utf-8"))
+      self.rx_file_name = meta["filename"]
+      self.rx_filesize = meta.get("filesize", 0)
+      self.rx_chunk_size = meta.get("chunk_size", 4096)
+      self.rx_total_chunks = meta["total_chunks"]
+      dest_dir = meta.get("dest_dir", "").strip()
+      self.rx_target_dir = (
+          dest_dir
+          if dest_dir and os.path.isdir(dest_dir)
+          else self.default_recv_dir
+      )
+      os.makedirs(self.rx_target_dir, exist_ok=True)
+      self.rx_recv_chunks = 0
+      self.rx_received_set = set()
+      self.rx_expected_chunk = 0
+      self.rx_nak_sent_time.clear()
+      temp_path = os.path.join(self.rx_target_dir, f"_temp_{self.rx_file_name}")
+      self.rx_file_handle = open(temp_path, "wb")
+      self.sig.sig_rx_log.emit(
+          "INFO", f"正在接收文件: {self.rx_file_name} -> {self.rx_target_dir}..."
+      )
+      self.sig.sig_file_progress.emit(0, self.rx_total_chunks)
+      self.send_frame(FrameType.ACK, b"START_ACK")
+
+    elif frame.frame_type == FrameType.FILE_CHUNK:
+      if self.rx_file_handle:
+        chunk_header = frame.payload[:2]
+        chunk_idx = int.from_bytes(chunk_header, byteorder="big")
+        chunk_data = frame.payload[2:]
+
+        # BLE 增强：快速 NAK 探测。若检测到序号跳变（空洞），立即主动索取丢失的分片
+        if chunk_idx > self.rx_expected_chunk and self.rx_expected_chunk not in self.rx_received_set:
+          now_n = time.time()
+          if now_n - self.rx_nak_sent_time.get(self.rx_expected_chunk, 0) > 0.25:
+            self.rx_nak_sent_time[self.rx_expected_chunk] = now_n
+            self.send_frame(FrameType.NACK, self.rx_expected_chunk.to_bytes(2, byteorder="big"))
+
+        # 基于分片索引随机寻址幂等写入，完全适应乱序或重传分片
+        if chunk_idx not in self.rx_received_set:
+          self.rx_file_handle.seek(chunk_idx * self.rx_chunk_size)
+          self.rx_file_handle.write(chunk_data)
+          self.rx_received_set.add(chunk_idx)
+          while self.rx_expected_chunk in self.rx_received_set:
+            self.rx_expected_chunk += 1
+          self.rx_recv_chunks = len(self.rx_received_set)
+          self.sig.sig_file_progress.emit(
+              self.rx_recv_chunks, self.rx_total_chunks
+          )
+
+        # 立即回送当前分片 ACK
+        self.send_frame(FrameType.ACK, b"CHUNK_" + chunk_header)
+        # BLE 增强：延时 8ms 预约一次微冗余 ACK，抗击下行单向饱和导致的逆向 ACK 丢失
+        if len(self.pending_dup_acks) < 16:
+          self.pending_dup_acks.append((b"CHUNK_" + chunk_header, time.time() + 0.008))
+
+    elif frame.frame_type == FrameType.FILE_END:
+      if self.rx_file_handle:
+        if self.rx_filesize > 0:
+          self.rx_file_handle.truncate(self.rx_filesize)
+        self.rx_file_handle.flush()
+        self.rx_file_handle.close()
+        self.rx_file_handle = None
+        temp_path = os.path.join(
+            self.rx_target_dir, f"_temp_{self.rx_file_name}"
+        )
+        final_path = os.path.join(self.rx_target_dir, self.rx_file_name)
+        if os.path.exists(final_path):
+          os.remove(final_path)
+        os.rename(temp_path, final_path)
+        self.sig.sig_rx_log.emit(
+            "SUCCESS",
+            f"文件 [{self.rx_file_name}] 已成功落盘于 {final_path}！",
+        )
+        self.sig.sig_file_done.emit(self.rx_file_name)
+        self.send_frame(FrameType.ACK, b"END_ACK")
+
+    elif frame.frame_type == FrameType.FILE_ABORT:
+      if self.rx_file_handle:
+        self.rx_file_handle.close()
+        self.rx_file_handle = None
+        temp_path = os.path.join(
+            self.rx_target_dir, f"_temp_{self.rx_file_name}"
+        )
+        if os.path.exists(temp_path):
+          try:
+            os.remove(temp_path)
+          except Exception:
+            pass
+      self.sig.sig_rx_log.emit(
+          "WARN", "对端中止了文件传输，已清理临时碎片。"
+      )
+      self.sig.sig_file_aborted.emit("对端已取消发送")
+
+    elif frame.frame_type == FrameType.EDA_LOG_STREAM:
+      self.sig.sig_eda_log.emit(frame.payload.decode("utf-8", errors="ignore"))
+
+    elif frame.frame_type == FrameType.EDA_TASK_FIN:
+      try:
+        result = json.loads(frame.payload.decode("utf-8", errors="replace"))
+        request_id = result.get("request_id")
+        response_state = (
+            "unknown"
+            if result.get("request_state") == "unknown"
+            else "failed"
+            if (
+                result.get("request_state") == "failed"
+                or isinstance(result.get("error"), dict)
+                or result.get("returncode", 0) not in (0, None)
+            )
+            else "completed"
+        )
+        if request_id and self.request_tracker.complete(
+            request_id, result, state=response_state
+        ):
+          self.sig.sig_rx_log.emit(
+              "EDA",
+              f"请求 {request_id} 状态={response_state}，returncode={result.get('returncode')}",
+          )
+        else:
+          self.sig.sig_rx_log.emit(
+              "EDA",
+              f"收到未关联或重复的 EDA_TASK_FIN: {json.dumps(result, ensure_ascii=False)[:500]}",
+          )
+      except Exception as exc:
+        self.sig.sig_rx_log.emit("ERROR", f"EDA_TASK_FIN 解码失败: {exc}")
+
+    elif frame.frame_type == FrameType.EDA_TASK_SUBMIT:
+      self.sig.sig_rx_log.emit(
+          "EDA", "[任务调度] 收到 Cadence 自动化脚本，启动执行..."
+      )
+      try:
+        task_data = json.loads(frame.payload.decode("utf-8"))
+
+        def stream_back_log(line: str):
+          self.send_frame(FrameType.EDA_LOG_STREAM, line.encode("utf-8"))
+
+        threading.Thread(
+            target=self._exec_eda_async,
+            args=(
+                task_data.get("script", ""),
+                task_data.get("hint", "auto.tcl"),
+                stream_back_log,
+                task_data.get("version", "auto"),
+                task_data.get("target_file", ""),
+                task_data.get("timeout", 60),
+                task_data.get("keep_open", False),
+                task_data.get("request_id"),
+            ),
+            daemon=True,
+        ).start()
+      except Exception as e:
+        self.send_frame(
+            FrameType.EDA_LOG_STREAM, f"[Fatal] 载荷解析失败: {e}".encode("utf-8")
+        )
+
+    elif frame.frame_type == FrameType.EDA_APP_CLOSE:
+      try:
+        close_data = json.loads(frame.payload.decode("utf-8"))
+        application = close_data.get("application", "")
+        self.sig.sig_rx_log.emit(
+            "EDA", f"[任务调度] 收到关闭 Cadence 应用请求: {application}"
+        )
+        threading.Thread(
+            target=self._close_eda_application_async,
+            args=(application,),
+            daemon=True,
+        ).start()
+      except Exception as e:
+        self.send_frame(
+            FrameType.EDA_LOG_STREAM,
+            f"[EDA Close] 关闭请求解析失败: {e}".encode("utf-8"),
+        )
+
+    elif frame.frame_type == FrameType.EDA_FORCE_KILL:
+      self.sig.sig_rx_log.emit("WARN", "[任务调度] 收到强杀指令，正在终止进程...")
+      self.eda_executor.kill_active_task()
+
+    # ---------- Remote Shell ----------
+    elif frame.frame_type == FrameType.SHELL_EXEC:
+      try:
+        req = json.loads(frame.payload.decode("utf-8", errors="replace"))
+      except Exception:
+        req = {}
+      threading.Thread(target=self._handle_shell_exec, args=(req,), daemon=True).start()
+
+    elif frame.frame_type == FrameType.SHELL_KILL:
+      try:
+        req = json.loads(frame.payload.decode("utf-8", errors="replace"))
+      except Exception:
+        req = {}
+      res = self.shell_engine.kill_task(
+          task_id=req.get("task_id", ""),
+          pid=int(req.get("pid", 0) or 0),
+      )
+      self.send_frame(
+          FrameType.SHELL_RESULT,
+          json.dumps(res, ensure_ascii=False).encode("utf-8"),
+      )
+
+    elif frame.frame_type == FrameType.SHELL_LIST:
+      tasks = self.shell_engine.list_tasks()
+      self.send_frame(
+          FrameType.SHELL_LIST_RESP,
+          json.dumps({"success": True, "tasks": tasks}, ensure_ascii=False).encode("utf-8"),
+      )
+
+    elif frame.frame_type == FrameType.SHELL_TASK_GET:
+      # Read-only query: return the current state of an existing Shell task.
+      try:
+        req = json.loads(frame.payload.decode("utf-8", errors="replace"))
+      except Exception:
+        req = {}
+      request_id = req.get("request_id")
+      try:
+        request_id = str(uuid.UUID(request_id))
+      except (ValueError, TypeError, AttributeError):
+        self.sig.sig_rx_log.emit("WARN", "Shell task query 缺少有效 request_id，已忽略")
+        return
+
+      task_id = req.get("task_id", "")
+      try:
+        result = self.shell_engine.get_task_result(task_id)
+      except Exception as exc:
+        result = {
+            "success": False,
+            "request_state": "unknown",
+            "error": {"code": "SHELL_TASK_QUERY_ERROR", "message": str(exc)},
+        }
+
+      if result.get("success") is False and result.get("error") == "任务不存在":
+        result["request_state"] = "unknown"
+      elif result.get("finished") is False:
+        result["request_state"] = "accepted"
+      else:
+        result.setdefault("request_state", "completed")
+      result["request_id"] = request_id
+      try:
+        response_payload = encode_bounded_json_payload(result, MAX_PAYLOAD_LEN)
+      except RequestTrackerError as exc:
+        response_payload = encode_bounded_json_payload({
+            "request_id": request_id,
+            "success": False,
+            "request_state": "failed",
+            "error": {
+                "code": "RESULT_ENCODING_ERROR",
+                "message": str(exc),
+            },
+        }, MAX_PAYLOAD_LEN)
+      self.send_frame(FrameType.SHELL_RESULT, response_payload)
+
+    elif frame.frame_type == FrameType.SHELL_OUTPUT:
+      # 对端推来的实时输出，转成日志显示
+      try:
+        obj = json.loads(frame.payload.decode("utf-8", errors="replace"))
+        tid = obj.get("task_id", "")
+        stream = obj.get("stream", "stdout")
+        line = obj.get("line", "")
+        self.sig.sig_rx_log.emit("SHELL", f"[{tid}][{stream}] {line}")
+      except Exception:
+        pass
+
+    elif frame.frame_type == FrameType.SHELL_RESULT:
+      try:
+        obj = json.loads(frame.payload.decode("utf-8", errors="replace"))
+        request_id = obj.get("request_id")
+        response_state = (
+            "unknown"
+            if obj.get("request_state") == "unknown"
+            else "failed"
+            if obj.get("request_state") == "failed" or obj.get("success") is False and obj.get("error")
+            else "accepted"
+            if (
+                obj.get("finished") is False
+                or obj.get("status") == "running" and obj.get("async") is True
+            )
+            else "completed"
+        )
+        if request_id and self.request_tracker.complete(
+            request_id, obj, state=response_state
+        ):
+          self.sig.sig_rx_log.emit(
+              "SHELL",
+              f"请求 {request_id} 已返回 task_id={obj.get('task_id', '')}",
+          )
+        else:
+          self.sig.sig_rx_log.emit(
+              "SHELL",
+              f"任务结果: {json.dumps(obj, ensure_ascii=False)[:500]}",
+          )
+      except Exception as exc:
+        self.sig.sig_rx_log.emit("ERROR", f"SHELL_RESULT 解码失败: {exc}")
+
+    elif frame.frame_type == FrameType.SHELL_LIST_RESP:
+      try:
+        obj = json.loads(frame.payload.decode("utf-8", errors="replace"))
+        self.sig.sig_rx_log.emit(
+            "SHELL",
+            f"任务列表: {len(obj.get('tasks', []))} 个",
+        )
+      except Exception:
+        pass
+
+    elif frame.frame_type == FrameType.FS_REQUEST:
+      try:
+        req_obj = FSEngine.unpack_payload(frame.payload)
+        threading.Thread(
+            target=self._handle_fs_request_worker, args=(req_obj,), daemon=True
+        ).start()
+      except Exception as e:
+        self.sig.sig_rx_log.emit("ERROR", f"FS Request 解码异常: {e}")
+
+    elif frame.frame_type == FrameType.FS_RESPONSE:
+      try:
+        resp_obj = FSEngine.unpack_payload(frame.payload)
+        req_id = resp_obj.get("req_id")
+        with self.fs_pending_lock:
+          if req_id in self.fs_pending_requests:
+            self.fs_pending_requests[req_id]["response"] = resp_obj
+            self.fs_pending_requests[req_id]["event"].set()
+        self.sig.sig_fs_response.emit(resp_obj)
+      except Exception as e:
+        self.sig.sig_rx_log.emit("ERROR", f"FS Response 解码异常: {e}")
+
+  def _handle_fs_request_worker(self, req_obj: Dict[str, Any]):
+    # 扩展支持探测远端安装的 Cadence 多版本列表
+    if req_obj.get("action") == "eda_versions":
+      installs = CadenceVersionManager.discover_installations()
+      result = {
+          "req_id": req_obj.get("req_id", 0),
+          "action": "eda_versions",
+          "success": True,
+          "versions": installs,
+      }
+    else:
+      result = FSEngine.dispatch(req_obj)
+    compressed_resp = FSEngine.pack_payload(result)
+    self.send_frame(FrameType.FS_RESPONSE, compressed_resp)
+
+  def _ensure_runtime_registry(self):
+    """Return the local generic registry, including for lightweight test workers."""
+    registry = getattr(self, "runtime_registry", None)
+    if registry is None:
+      registry = create_legacy_runtime_registry(
+          lambda: self.eda_executor,
+          lambda: self.shell_engine,
+      )
+      self.runtime_registry = registry
+    return registry
+
+  def _exec_eda_async(
+      self,
+      script: str,
+      hint: str,
+      log_fn,
+      version: str = "auto",
+      target_file: str = "",
+      timeout: int = 60,
+      keep_open: bool = False,
+      request_id: Optional[str] = None,
+  ):
+    def execute_script() -> Dict[str, Any]:
+      request = RuntimeExecutionRequest(
+          operation="execute",
+          request_id=request_id,
+          payload={
+              "script": script,
+              "hint": hint,
+              "version": version,
+              "target_file": target_file,
+              "timeout": timeout,
+              "keep_open": keep_open,
+          },
+      )
+      profile_id = select_eda_profile(
+          script,
+          hint,
+          capture_session_enabled=getattr(
+              self, "capture_tcl_adapter_registered", False
+          ),
+      )
+      return self._ensure_runtime_registry().execute(
+          profile_id,
+          request,
+          RuntimeExecutionContext(log_callback=log_fn),
+      )
+
+    if request_id:
+      broker_payload = {
+          "script": script,
+          "hint": hint,
+          "version": version,
+          "target_file": target_file,
+          "timeout": timeout,
+          "keep_open": keep_open,
+      }
+      try:
+        outcome = self.request_broker.execute(
+            request_id,
+            "eda.execute",
+            broker_payload,
+            execute_script,
+        )
+      except Exception as exc:
+        outcome = {
+            "disposition": "unknown",
+            "state": "unknown",
+            "error": {
+                "code": "BROKER_STORAGE_ERROR",
+                "message": str(exc),
+            },
+        }
+
+      if outcome.get("disposition") == "in_progress":
+        # The original worker owns execution and will publish the single result.
+        return
+
+      if outcome.get("error"):
+        response = {
+            "returncode": -1,
+            "request_state": "failed",
+            "error": outcome["error"],
+        }
+      else:
+        response = dict(outcome.get("result") or {})
+        if outcome.get("state") == "unknown":
+          response["request_state"] = "unknown"
+          response.setdefault("returncode", -1)
+        elif outcome.get("state") == "failed":
+          response["request_state"] = "failed"
+          response.setdefault("returncode", -1)
+
+      response["request_id"] = request_id
+      try:
+        encoded = encode_bounded_json_payload(response, MAX_PAYLOAD_LEN)
+      except RequestTrackerError as exc:
+        fallback = {
+            "request_id": request_id,
+            "returncode": -1,
+            "request_state": "failed",
+            "error": {
+                "code": "RESULT_ENCODING_ERROR",
+                "message": str(exc),
+            },
+        }
+        encoded = encode_bounded_json_payload(fallback, MAX_PAYLOAD_LEN)
+      self.send_frame(FrameType.EDA_TASK_FIN, encoded)
+      return
+
+    # Legacy GUI-originated one-shot task: preserve the old response shape.
+    try:
+      result = execute_script()
+      response = {"returncode": result["returncode"]}
+    except Exception as exc:
+      response = {"returncode": -1}
+      log_fn(f"[AirBridge] EDA execution failed: {exc}")
+    self.send_frame(
+        FrameType.EDA_TASK_FIN,
+        json.dumps(response).encode("utf-8"),
+    )
+
+
+# ==============================================================================
+
+  def _close_eda_application_async(self, application: str):
+    """Close a previously launched Cadence GUI without force-killing it."""
+    def stream_log(line: str):
+      self.send_frame(FrameType.EDA_LOG_STREAM, line.encode("utf-8"))
+
+    try:
+      app_key = (application or "").strip().lower()
+      if app_key == "capture":
+        adapter = getattr(self, "capture_tcl_adapter", None)
+        if adapter is None:
+          stream_log(
+              "[EDA Close] Capture Runtime Adapter 不可用；"
+              "不会尝试关闭用户手动启动的 Capture"
+          )
+          return
+        success, message = adapter.close_session(
+            RuntimeExecutionContext(log_callback=stream_log)
+        )
+        if not success:
+          stream_log(message)
+        return
+      self.eda_executor.close_application(application, stream_log)
+    except Exception as exc:
+      stream_log(f"[EDA Close] 关闭 {application} 时发生异常: {exc}")
+
+  def _handle_shell_exec(self, req: Dict[str, Any]):
+    """Execute a remote Shell request through the generic B-side request broker."""
+    command = req.get("command") or req.get("cmd") or ""
+    shell = req.get("shell", "powershell")
+    cwd = req.get("cwd", "")
+    try:
+      timeout = int(req.get("timeout", 60) or 60)
+    except (TypeError, ValueError):
+      timeout = 60
+    async_mode = bool(req.get("async", False))
+    env = req.get("env") or {}
+    safe_env = env if isinstance(env, dict) else {}
+
+    request_id = req.get("request_id")
+
+    def execute_shell() -> Dict[str, Any]:
+      request = RuntimeExecutionRequest(
+          operation="execute",
+          request_id=request_id,
+          payload={
+              "command": command,
+              "shell": shell,
+              "cwd": cwd,
+              "timeout": timeout,
+              "async": async_mode,
+              "env": safe_env,
+          },
+      )
+      return self._ensure_runtime_registry().execute(
+          "legacy-shell-process",
+          request,
+      )
+    if request_id:
+      broker_payload = {
+          key: value
+          for key, value in req.items()
+          if key not in ("request_id", "wait_timeout_ms")
+      }
+      try:
+        outcome = self.request_broker.execute(
+            request_id,
+            "shell.exec",
+            broker_payload,
+            execute_shell,
+        )
+      except Exception as exc:
+        outcome = {
+            "disposition": "unknown",
+            "state": "unknown",
+            "error": {
+                "code": "BROKER_STORAGE_ERROR",
+                "message": str(exc),
+            },
+        }
+
+      if outcome.get("disposition") == "in_progress":
+        # A duplicate frame must not launch a second process. The original
+        # request thread will deliver its result when execution returns.
+        return
+
+      if outcome.get("error"):
+        res = {
+            "success": False,
+            "request_state": "failed",
+            "error": outcome["error"],
+        }
+      else:
+        res = dict(outcome.get("result") or {})
+        if outcome.get("state") == "unknown":
+          res["request_state"] = "unknown"
+          res.setdefault("success", False)
+        elif outcome.get("state") == "failed":
+          res["request_state"] = "failed"
+          res.setdefault("success", False)
+      res["request_id"] = request_id
+    else:
+      # Legacy uncorrelated GUI request: keep the previous direct behavior.
+      try:
+        res = execute_shell()
+      except Exception as exc:
+        res = {"success": False, "error": str(exc)}
+
+    # Sync result or async-start acknowledgement is returned as one bounded frame.
+    try:
+      response_payload = encode_bounded_json_payload(res, MAX_PAYLOAD_LEN)
+    except RequestTrackerError as exc:
+      bounded = {
+          "success": False,
+          "request_id": request_id,
+          "error": {
+              "code": "RESULT_ENCODING_ERROR",
+              "message": f"result exceeds ABFP frame capacity: {exc}",
+          },
+      }
+      response_payload = encode_bounded_json_payload(bounded, MAX_PAYLOAD_LEN)
+    self.send_frame(FrameType.SHELL_RESULT, response_payload)
+    if not async_mode:
+      if res.get("success"):
+        self.sig.sig_rx_log.emit(
+            "SHELL",
+            f"[{res.get('task_id')}] exit={res.get('exit_code')} "
+            f"stdout_len={len(res.get('stdout') or '')}",
+        )
+      else:
+        self.sig.sig_rx_log.emit(
+            "SHELL",
+            f"执行失败: {res.get('error', res)}",
+        )

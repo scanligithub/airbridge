@@ -18,6 +18,7 @@ if str(GATEWAY_PACKAGE) not in sys.path:
 from PySide6.QtWidgets import QApplication
 
 import airbridge_app
+import serial_worker
 
 
 class _CredentialStoreProbe:
@@ -79,8 +80,8 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                     "airbridge_mcp_gateway.credential_store.default_credential_store",
                     return_value=_CredentialStoreProbe(),
                 ),
-                patch.object(airbridge_app.SerialWorker, "start", lambda _self: None),
-                patch.object(airbridge_app, "RequestBroker", _NoopRequestBroker),
+                patch.object(serial_worker.SerialWorker, "start", lambda _self: None),
+                patch.object(serial_worker, "RequestBroker", _NoopRequestBroker),
                 patch.object(
                     airbridge_app,
                     "AntigravityIPCServer",
@@ -121,8 +122,8 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                     "airbridge_mcp_gateway.credential_store.default_credential_store",
                     return_value=_CredentialStoreProbe(),
                 ),
-                patch.object(airbridge_app.SerialWorker, "start", lambda _self: None),
-                patch.object(airbridge_app, "RequestBroker", _NoopRequestBroker),
+                patch.object(serial_worker.SerialWorker, "start", lambda _self: None),
+                patch.object(serial_worker, "RequestBroker", _NoopRequestBroker),
                 patch.object(
                     airbridge_app,
                     "AntigravityIPCServer",
@@ -218,8 +219,8 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                     "airbridge_mcp_gateway.credential_store.default_credential_store",
                     return_value=_CredentialStoreProbe(),
                 ),
-                patch.object(airbridge_app.SerialWorker, "start", lambda _self: None),
-                patch.object(airbridge_app, "RequestBroker", _NoopRequestBroker),
+                patch.object(serial_worker.SerialWorker, "start", lambda _self: None),
+                patch.object(serial_worker, "RequestBroker", _NoopRequestBroker),
                 patch.object(
                     airbridge_app,
                     "AntigravityIPCServer",
