@@ -1,6 +1,6 @@
 # AirBridge Phase 2 P2-01：Transport v1.1、RFS 与 Artifact-RFS 架构设计
 
-**状态：** P2-01 设计提案，待项目负责人逐节审阅定稿  
+**状态：** 已审阅定稿（Phase 2 实施基线）  
 **文档版本：** v0.1  
 **代码基线：** `main@9cf00aead3b08b96993774ce61208013e77c38d8`  
 **基线日期：** 2026-11-30  
@@ -26,14 +26,17 @@ P2-01 本身不授权 P2-02 及后续代码变更。P2-02 至 P2-05 必须在本
 7. CI / FakeProvider / Windows Frozen EXE 证据与 Host A/B 真实物理链路证据分层，不得互相替代。
 8. 串口波特率、分片、窗口、重试和超时不得写死为 115200 或其他固定值；按实际链路能力配置或协商。
 
-### 0.2 本文待审阅的关键决策
+### 0.2 关键决策及审阅结论
 
-| 编号 | 设计决策 | 本文建议 |
+| 编号 | 设计决策 | 审阅结论 |
 |---|---|---|
-| D-01 | v1.1 Python / JSON 两层契约 | 分开定义；保留 v1.0 字段语义并增加显式字段 |
-| D-02 | 新旧 RFS 通道边界 | 新 Provider/MCP RFS 强制 root_id + relative_path；旧 GUI API 暂留 |
-| D-03 | 跨重启、跨串口重连的恢复范围 | Phase 2 为 Artifact-RFS 增加只读远端 TRANSFER_STATUS；通用 REQUEST_STATUS 留 Phase 3 |
-| D-04 | 控制面串行锁与取消帧 | 控制 RPC 短交互；取消控制帧进入高优先级队列，但不能中断已开始的 serial.write() |
+| D-01 | v1.1 Python / JSON 两层契约 | **已审阅同意**：保留 v1.0 Python 字段和三态语义，JSON 线格式独立定义并显式映射 |
+| D-02 | 新旧 RFS 通道边界 | **已审阅同意**：新 Provider/MCP RFS 强制 root_id + relative_path；旧 GUI API 暂留；Root Registry 仅本机管理员可改 |
+| D-03 | 跨重启、跨串口重连的恢复范围 | **已审阅同意**：Phase 2 增加 Artifact 专用只读 TRANSFER_STATUS；通用 REQUEST_STATUS 留 Phase 3；候选 FrameType 号段仍须 P2-04 核查后分配 |
+| D-04 | 控制面串行锁与取消帧 | **已审阅同意**：控制 RPC 短交互；取消控制帧进入高优先级队列，但不能中断已开始的 serial.write() |
+| D-05 | Host A 本地 Artifact Staging Root | **已审阅同意**：Host A 上传源/下载目标同样受 local_root_id + relative_path 约束；控制与安全目录硬拒绝 |
+| D-06 | RFS 修改操作关联与 move 边界 | **已审阅同意**：修改原语显式携带 request_id；move 仅限同一个 root_id |
+
 
 ---
 
@@ -702,17 +705,20 @@ Host A 的 `%LOCALAPPDATA%\\AirBridge\\` 是保留的控制/安全目录，必�
 
 ### P2-01：本设计文档（当前 PR）
 
+**状态：已审阅定稿（2026-11-30）；本 PR 合并后作为 Phase 2 设计实施基线。**
+
 交付：
 
-- 本文完整定义目标架构、双层契约、安全模型、Artifact-RFS、恢复分级、兼容策略和阶段验收。
-- 在 `doc/README.md` 登记。
-- 不修改代码、测试、Workflow、配置或 EXE。
+- 本文完整定义目标架构、双层契约、安全模型、Artifact-RFS、双端 staging、恢复分级、兼容策略和阶段验收。
+- 已在 `doc/README.md` 登记。
+- 仅修改文档，不修改运行时代码、测试、Workflow、配置或 EXE。
 
 准出：
 
-- 项目负责人逐节审阅并明确批准设计决策。
-- 对待定 API 字段、FrameType 分配、Windows 句柄策略和恢复边界形成明确结论。
-- 本 PR CI 只验证文档/链接/格式适用检查；无运行时功能验收。
+- 项目负责人已逐段审阅全文，并明确同意 D-01 至 D-06 的架构约定和 P2-02 至 P2-05 阶段边界。
+- v1.1 精确 Python 方法签名由 P2-02 契约实现与测试固定；Windows 原生句柄/reparse-point 细节由 P2-03 实施设计和 Windows 测试固定；Artifact FrameType 具体号码由 P2-04 核对协议注册表、旧版兼容和协商能力后分配。这些实现级细节不改变本文已审定的架构边界。
+- PR #40 的 Capture Process Inventory CI Run `46360056434` 在 Python 3.10 / 3.11 / 3.12 全部成功。该 Run 对应前一文档 HEAD `2b84d2c`；之后只追加了文档内容，未修改被测运行时代码或测试，最新文档提交没有触发新的 Workflow Run。
+- 本文不提供运行时功能验收，也不宣称 Host A/B 已部署或完成物理链路验收。
 
 ### P2-02：TransportProvider v1.1 + FakeProvider VFS + 故障注入
 
@@ -824,15 +830,15 @@ MCP STDIO 只传递任务创建和控制元数据，不逐片承载 Artifact 内
 
 ## 附录 B：P2-01 设计审阅清单
 
-- [ ] 第 3 章：Python dataclass 与 MCP/HTTP JSON Schema 是否分层清晰，字段兼容策略是否可接受。
-- [ ] 第 4–5 章：request_id / task_id / transfer_id 责任及七态/三态映射是否准确。
-- [ ] 第 6 章：Host A 本地 Artifact Staging Root 与 Host B RFS Root Registry 的双端路径安全、控制/安全目录硬拒绝、Windows 路径安全和 TOCTOU 要求是否可实施。
-- [ ] 第 6 / 13 章：新 root_id RFS 与旧绝对路径 GUI API 的兼容边界是否明确。
-- [ ] 第 7 章：RFS 修改原语的 request_id 显式参数及 move 禁止跨 root 约定是否清晰。
-- [ ] 第 8 章：Artifact-RFS 独立协议族、双端 staging root、SHA-256、恢复和 Worker 生命周期是否完整。
-- [ ] 第 9 章：McpStdioClient 锁、后台数据面、高优先级取消和 serial.write() 边界是否准确。
-- [ ] 第 11 章：是否接受 Phase 2 只增加 Artifact 专用 TRANSFER_STATUS，通用 REQUEST_STATUS 留 Phase 3。
-- [ ] 第 12 / 14 章：MCP 工具、Scope、Root Registry 和威胁模型是否足够严格。
-- [ ] 第 15 章：P2-02 至 P2-05 阶段边界和准出证据是否合理。
+- [x] 第 3 章：Python dataclass 与 MCP/HTTP JSON Schema 分层及 v1.0 字段兼容。
+- [x] 第 4–5 章：request_id / task_id / transfer_id 责任及七态/三态映射。
+- [x] 第 6 章：Host A 本地 Artifact Staging Root 与 Host B RFS Root Registry 的双端路径安全、控制/安全目录硬拒绝、Windows 路径安全和 TOCTOU 要求。
+- [x] 第 6 / 13 章：新 root_id RFS 与旧绝对路径 GUI API 的兼容边界。
+- [x] 第 7 章：RFS 修改原语的 request_id 显式参数及 move 禁止跨 root 约定。
+- [x] 第 8 章：Artifact-RFS 独立协议族、双端 staging root、SHA-256、恢复和 Worker 生命周期。
+- [x] 第 9 章：McpStdioClient 锁、后台数据面、高优先级取消和 serial.write() 边界。
+- [x] 第 11 章：Phase 2 Artifact 专用 TRANSFER_STATUS 与 Phase 3 通用 REQUEST_STATUS 边界。
+- [x] 第 12 / 14 章：MCP 工具、Scope、Root Registry 和威胁模型。
+- [x] 第 15 章：P2-02 至 P2-05 阶段边界和准出证据。
 
 **在审阅清单和关键决策未定稿前，不启动 P2-02。**
