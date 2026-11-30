@@ -892,13 +892,21 @@ class _WindowsPathAccess:
             try:
                 try:
                     if mode == "create":
-                        existing_handle = self._open_handle(
+                        probe = self._open_handle(
                             destination_path,
                             FILE_READ_ATTRIBUTES,
                             FILE_FLAG_BACKUP_SEMANTICS,
                         )
-                        self._close(existing_handle)
-                        existing_handle = None
+                        try:
+                            probe_info = self._info(probe)
+                            if probe_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT:
+                                raise RFSException(
+                                    "REPARSE_POINT_DENIED", "write target is a reparse point"
+                                )
+                            if probe_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY:
+                                raise RFSException("IS_DIRECTORY", "target path is a directory")
+                        finally:
+                            self._close(probe)
                         raise RFSException(
                             "ALREADY_EXISTS", "target file already exists"
                         )
