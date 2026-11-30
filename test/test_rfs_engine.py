@@ -165,7 +165,7 @@ class WindowsRFSHandleTests(unittest.TestCase):
             "relative_path": "new/design.txt",
         })
         self.assertTrue(stat["success"], stat)
-        self.assertEqual(stat["size"], len(b"AirBridge RFS handle I/O"))
+        self.assertEqual(stat["size"], len(b"AirBridge RFS handle I/O + appended"))
 
         listing = self.service.execute("list", {
             "root_id": "workspace",
@@ -189,7 +189,7 @@ class WindowsRFSHandleTests(unittest.TestCase):
         from rfs_engine import MAX_RFS_RESULT_BYTES
         # One byte per UTF-16 unit but three UTF-8 bytes after JSON encoding.
         for index in range(100):
-            name = f"{index:03d}-" + ("界" * 170)
+            name = f"{index:03d}-" + ("界" * 200)
             open(os.path.join(self.root_path, name), "wb").close()
 
         result = self.service.execute("list", {
