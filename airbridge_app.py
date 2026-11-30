@@ -441,6 +441,8 @@ from http_api import AntigravityIPCServer
 
 
 # ==============================================================================
+# 现代暗黑工程 GUI 界面
+# ==============================================================================
 DARK_STYLE = """
 QMainWindow, QWidget { background-color: #1E1E1E; color: #D4D4D4; font-family: 'Segoe UI', Consolas; }
 QGroupBox { border: 1px solid #3E3E42; margin-top: 6px; padding: 10px; font-weight: bold; }
