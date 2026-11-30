@@ -7,6 +7,7 @@ on:
     paths:
       - "agent_security.py"
       - "airbridge_app.py"
+      - "airbridge_ui.py"
       - "http_api.py"
       - "test/test_http_api_import.py"
       - "serial_worker.py"
@@ -20,6 +21,7 @@ on:
     paths:
       - "agent_security.py"
       - "airbridge_app.py"
+      - "airbridge_ui.py"
       - "http_api.py"
       - "test/test_http_api_import.py"
       - "serial_worker.py"
@@ -64,7 +66,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          python -m py_compile agent_security.py airbridge_app.py serial_worker.py http_api.py tools/airbridge_agent_admin.py tools/airbridge_agent_hosta_acceptance.py
+          python -m py_compile agent_security.py airbridge_app.py airbridge_ui.py serial_worker.py http_api.py tools/airbridge_agent_admin.py tools/airbridge_agent_hosta_acceptance.py
 
       - name: Run Agent credential, scope, ownership and audit tests
         shell: pwsh

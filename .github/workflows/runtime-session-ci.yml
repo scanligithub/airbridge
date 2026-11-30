@@ -11,6 +11,7 @@ on:
       - "runtime_session_protocol.py"
       - "build_identity.py"
       - "airbridge_app.py"
+      - "airbridge_ui.py"
       - "http_api.py"
       - "test/test_http_api_import.py"
       - "serial_worker.py"
@@ -40,6 +41,7 @@ on:
       - "runtime_session_protocol.py"
       - "build_identity.py"
       - "airbridge_app.py"
+      - "airbridge_ui.py"
       - "http_api.py"
       - "test/test_http_api_import.py"
       - "serial_worker.py"
@@ -97,7 +99,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          python -m py_compile build_identity.py runtime_adapter.py capture_tcl_bridge.py process_supervisor.py airbridge_app.py serial_worker.py http_api.py test/test_http_api_import.py scripts/capture_session_e2e.py skill/airbridge/scripts/shell_exec.py skill/airbridge/scripts/diag_temp.py
+          python -m py_compile build_identity.py runtime_adapter.py capture_tcl_bridge.py process_supervisor.py airbridge_app.py airbridge_ui.py serial_worker.py http_api.py test/test_http_api_import.py scripts/capture_session_e2e.py skill/airbridge/scripts/shell_exec.py skill/airbridge/scripts/diag_temp.py
 
       - name: Run Host-A Capture Session E2E harness tests
         shell: pwsh

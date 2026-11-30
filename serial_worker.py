@@ -48,7 +48,7 @@ from runtime_session_protocol import (
 from shell_engine import shell_engine
 
 if TYPE_CHECKING:
-    from airbridge_app import SerialWorkerSignals
+    from airbridge_ui import SerialWorkerSignals
 
 
 class SerialWorker(threading.Thread):
