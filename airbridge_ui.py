@@ -47,6 +47,7 @@ from PySide6.QtWidgets import (
 
 from http_api import AntigravityIPCServer
 from serial_worker import SerialWorker
+from protocol import FrameType
 
 
 BUILTIN_TEST_ORCAD_TCL = """puts "=============================================="
