@@ -238,6 +238,23 @@ class WindowsRFSHandleTests(unittest.TestCase):
         self.assertFalse(write["success"])
         self.assertEqual(write["error"]["code"], "SIZE_LIMIT")
 
+    def test_hardlinked_file_cannot_expose_content_from_outside_root(self):
+        outside_secret = os.path.join(self.outside_path, "hardlink-secret.txt")
+        with open(outside_secret, "w", encoding="utf-8") as stream:
+            stream.write("outside-root-secret")
+        linked_path = os.path.join(self.root_path, "linked-secret.txt")
+        try:
+            os.link(outside_secret, linked_path)
+        except OSError as exc:
+            self.skipTest(f"hard links are unavailable on this Windows volume: {exc}")
+
+        result = self.service.execute("read", {
+            "root_id": "workspace",
+            "relative_path": "linked-secret.txt",
+        })
+        self.assertFalse(result["success"])
+        self.assertEqual(result["error"]["code"], "HARD_LINK_DENIED")
+
     def test_real_directory_junction_escape_is_denied(self):
         outside_secret = os.path.join(self.outside_path, "secret.txt")
         with open(outside_secret, "w", encoding="utf-8") as stream:
