@@ -22,6 +22,7 @@ M2.5 首版已明确改为本机 **STDIO-only** MCP 接入：Antigravity / OpenC
 | [AirBridge Phase 1 / Phase 1.5 实施任务拆分 v1.0](AirBridge_Phase1_Phase1_5_实施任务拆分_v1.0.md) | P1-01–P1-06 交付状态、Phase 1 准出建议、airbridge_app.py 纯结构拆分 | 2026-11-30 近期实施基线 |
 | [AirBridge P1-05：RequestTracker / RequestBroker / ShellEngine 职责边界与恢复矩阵 v1.0](AirBridge_P1-05_RequestTracker_RequestBroker_ShellEngine_职责边界与恢复矩阵_v1.0.md) | Host A / Host B 请求所有权、关联、去重、Shell 任务状态权威、查询路径、重启恢复矩阵及 Phase 2/3 前置设计问题 | 2026-11-30 P1-05 分析交付物 |
 | [AirBridge P1-06：Phase 1 文档、测试与 CI 基线归档 v1.0](AirBridge_P1-06_Phase1_文档测试与CI基线归档_v1.0.md) | P1-01–P1-05 交付证据、按工作流拆分的 main CI 基线、未关闭事项、Phase 1 准出建议及 Phase 1.5 衔接 | 2026-11-30 P1-06 归档报告（待 PR 审阅） |
+| [AirBridge P1.5-03：拆包前行为等价测试基线 v1.0](AirBridge_P1.5-03_拆包前行为等价测试基线_v1.0.md) | `airbridge_app.py` 结构拆分前的入口 / GUI / Worker / HTTP / Frozen STDIO 测试矩阵、Facade 兼容、Monkeypatch 迁移、CI / PyInstaller 验收门槛 | PR #34：已补充 STDIO 子进程导入隔离测试；Windows EXE CI 结果待确认 |
 
 主方案与 Phase 1 / Phase 1.5 任务拆分以 `main@95e7efd4f6337154642a2674a221358f57846575` 为当前代码基线；2026-11-27 架构现状报告和差距清单仍以 `ed7140f` 为历史快照，不代表 `95e7efd` 的最新源码盘点或最新 Host A/B 部署验收。串口波特率由实际配置决定，不固定为 115200。Phase 1–5 期间，现有 EDA Skill 和旧 EDA 兼容路径特性冻结，但必要安全、兼容性和 CI 维护仍允许；不提前删除旧路径。
 
