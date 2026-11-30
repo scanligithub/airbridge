@@ -1,0 +1,44 @@
+"""Verify the HTTP API module is independent from the Qt GUI facade."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import textwrap
+import unittest
+from pathlib import Path
+
+
+class HttpApiImportIsolationTests(unittest.TestCase):
+    def test_import_does_not_load_qt_or_airbridge_app(self):
+        child_code = textwrap.dedent(
+            """
+            import sys
+            import http_api
+
+            assert "http_api" in sys.modules
+            assert "PySide6" not in sys.modules
+            assert not any(
+                name == "PySide6" or name.startswith("PySide6.")
+                for name in sys.modules
+            )
+            assert "airbridge_app" not in sys.modules
+            """
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", child_code],
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            msg=f"child stdout:\n{result.stdout}\nchild stderr:\n{result.stderr}",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
