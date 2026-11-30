@@ -207,6 +207,16 @@ class WindowsRFSHandleTests(unittest.TestCase):
         self.assertEqual(base64.b64decode(partial["content"]), expected_content[10:14])
         self.assertEqual(partial["offset"], 10)
 
+        beyond_eof = self.service.execute("read", {
+            "root_id": "workspace",
+            "relative_path": "new/design.txt",
+            "offset": len(expected_content) + 100,
+            "length": None,
+        })
+        self.assertTrue(beyond_eof["success"], beyond_eof)
+        self.assertEqual(base64.b64decode(beyond_eof["content"]), b"")
+        self.assertEqual(beyond_eof["bytes_read"], 0)
+
         stat = self.service.execute("stat", {
             "root_id": "workspace",
             "relative_path": "new/design.txt",
