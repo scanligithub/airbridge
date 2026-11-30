@@ -303,6 +303,7 @@ def operation_response_to_wire(response: OperationResponse) -> dict[str, Any]:
     return {
         "contract_version": response.contract_version,
         "request_id": response.request_id,
+        "provider_request_id": response.provider_request_id,
         "state": response.status.value.lower(),
         "task_state": response.task_state.value if response.task_state else None,
         "success": response.success,
@@ -335,6 +336,7 @@ def operation_response_from_wire(payload: Mapping[str, Any]) -> OperationRespons
         "NOT_FOUND": OperationStatus.UNKNOWN,
         "UNAVAILABLE": OperationStatus.UNKNOWN,
         "UNCONFIRMED": OperationStatus.UNKNOWN,
+        "FAILED": OperationStatus.COMPLETED,
     }
     try:
         status = state_aliases.get(legacy_state) or OperationStatus(legacy_state)
@@ -343,6 +345,9 @@ def operation_response_from_wire(payload: Mapping[str, Any]) -> OperationRespons
 
     raw_task_state = payload.get("task_state")
     task_state: Optional[TaskState] = None
+    success_value = payload.get("success")
+    if legacy_state == "FAILED" and success_value is None:
+        success_value = False
     if raw_task_state is not None:
         try:
             task_state = TaskState(str(raw_task_state).upper())
@@ -354,11 +359,14 @@ def operation_response_from_wire(payload: Mapping[str, Any]) -> OperationRespons
         elif status == OperationStatus.UNKNOWN:
             task_state = TaskState.UNKNOWN
         elif status == OperationStatus.COMPLETED:
-            success_value = payload.get("success")
             if success_value is True:
                 task_state = TaskState.SUCCEEDED
             elif success_value is False:
                 task_state = TaskState.FAILED
+
+    contract_version = str(payload.get("contract_version") or LEGACY_CONTRACT_VERSION)
+    if contract_version not in (LEGACY_CONTRACT_VERSION, CONTRACT_VERSION):
+        raise TransportContractError("unsupported Transport contract_version")
 
     raw_error = payload.get("error")
     error_text: Optional[str] = None
@@ -382,13 +390,13 @@ def operation_response_from_wire(payload: Mapping[str, Any]) -> OperationRespons
     return OperationResponse(
         status=status,
         request_id=normalize_request_id(str(request_id)),
-        success=payload.get("success"),
+        success=success_value,
         result=raw_result,
         error=error_text,
         provider_request_id=payload.get("provider_request_id"),
         reason=reason,
         task_state=task_state,
-        contract_version=str(payload.get("contract_version") or LEGACY_CONTRACT_VERSION),
+        contract_version=contract_version,
         error_detail=error_detail,
         transfer_id=payload.get("transfer_id"),
     )
