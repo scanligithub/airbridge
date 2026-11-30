@@ -134,6 +134,19 @@ class AgentSecurityStoreTests(unittest.TestCase):
         self.assertTrue(self.store.can_read_request(request_id, principal_a))
         self.assertFalse(self.store.can_read_request(request_id, principal_b))
 
+    def test_request_read_any_does_not_override_exact_owner_check(self):
+        owner_token = self.store.issue_token("owner-agent", ["request.read"])
+        broad_reader_token = self.store.issue_token(
+            "broad-reader", ["request.read:any"]
+        )
+        broad_reader = self.store.authenticate("Bearer " + broad_reader_token["token"])
+        request_id = "d20f8b2c-6d01-4f9b-9c18-53ddf5dcae31"
+        self.store.bind_request_owner(request_id, "owner-agent")
+
+        self.assertTrue(self.store.can_read_request(request_id, broad_reader))
+        self.assertFalse(self.store.owns_request(request_id, broad_reader.agent_id))
+        self.assertTrue(self.store.owns_request(request_id, "owner-agent"))
+
     def test_release_request_owner_only_removes_matching_agent_binding(self):
         request_id = "d20f8b2c-6d01-4f9b-9c18-53ddf5dcae31"
         issued = self.store.issue_token("antigravity", ["request.read"])
