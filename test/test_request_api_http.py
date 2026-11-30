@@ -266,6 +266,88 @@ class CorrelatedRequestHTTPTests(unittest.TestCase):
             self.last_headers = dict(exc.headers.items())
             return exc.code, json.loads(exc.read().decode("utf-8"))
 
+    def test_artifact_staging_root_discovery_requires_directional_scope(self):
+        from unittest.mock import Mock
+
+        service = Mock()
+        service.list_roots.side_effect = lambda direction: {
+            "success": True,
+            "direction": direction,
+            "roots": [{"local_root_id": f"local-{direction}", "max_file_bytes": 4096}],
+            "omitted_unsafe_root_count": 0,
+        }
+        upload_token = self.security.issue_token(
+            "artifact-uploader", ["artifact.upload"]
+        )["token"]
+        download_token = self.security.issue_token(
+            "artifact-downloader", ["artifact.download"]
+        )["token"]
+        rfs_only_token = self.security.issue_token(
+            "rfs-only", ["fs.roots.read"]
+        )["token"]
+
+        with patch("artifact_staging.ArtifactStagingService", return_value=service):
+            upload_status, upload = self._request_json(
+                "GET", "/api/v1/artifact-staging/roots/upload",
+                token=upload_token,
+            )
+            download_status, download = self._request_json(
+                "GET", "/api/v1/artifact-staging/roots/download",
+                token=download_token,
+            )
+            denied_status, denied = self._request_json(
+                "GET", "/api/v1/artifact-staging/roots/upload",
+                token=download_token,
+            )
+            unrelated_status, unrelated = self._request_json(
+                "GET", "/api/v1/artifact-staging/roots/upload",
+                token=rfs_only_token,
+            )
+
+        self.assertEqual(upload_status, 200, upload)
+        self.assertEqual(download_status, 200, download)
+        self.assertEqual(upload["direction"], "upload")
+        self.assertEqual(download["direction"], "download")
+        self.assertEqual(upload["roots"][0]["local_root_id"], "local-upload")
+        self.assertEqual(download["roots"][0]["local_root_id"], "local-download")
+        self.assertNotIn("path", upload["roots"][0])
+        self.assertNotIn("path", download["roots"][0])
+        self.assertEqual(denied_status, 403, denied)
+        self.assertEqual(
+            denied["error"]["required_scope"], "artifact.upload"
+        )
+        self.assertEqual(unrelated_status, 403, unrelated)
+        self.assertEqual(
+            unrelated["error"]["required_scope"], "artifact.upload"
+        )
+        self.assertEqual(
+            service.list_roots.call_args_list,
+            [unittest.mock.call("upload"), unittest.mock.call("download")],
+        )
+
+    def test_artifact_staging_errors_never_disclose_configured_paths(self):
+        from artifact_staging import ArtifactStagingError
+
+        token = self.security.issue_token(
+            "artifact-error-reader", ["artifact.upload"]
+        )["token"]
+        with patch(
+            "artifact_staging.ArtifactStagingService",
+            side_effect=ArtifactStagingError(
+                "STAGING_ROOT_PATH_INVALID",
+                r"C:\Users\owner\AppData\Local\AirBridge\secret",
+            ),
+        ):
+            status, body = self._request_json(
+                "GET",
+                "/api/v1/artifact-staging/roots/upload",
+                token=token,
+            )
+        self.assertEqual(status, 503, body)
+        self.assertEqual(body["error"]["code"], "STAGING_ROOT_PATH_INVALID")
+        self.assertNotIn("C:", str(body))
+        self.assertNotIn("secret", str(body))
+
     def test_rfs_read_and_write_actions_require_separate_scopes(self):
         read_token = self.security.issue_token(
             "rfs-reader",
