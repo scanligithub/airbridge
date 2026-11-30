@@ -7,6 +7,7 @@ from pathlib import Path
 
 from agent_security import (
     AgentAuthenticationError,
+    AgentAuthorizationError,
     AgentPrincipal,
     AgentSecurityError,
     AgentSecurityStore,
