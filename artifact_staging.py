@@ -379,6 +379,10 @@ class ArtifactStagingService:
                     )
                 digest = access._hash_handle(handle)
                 with access._file_object(handle, "rb") as stream:
+                    # _hash_handle and DuplicateHandle share the Windows
+                    # file pointer. Rewind the duplicated stream before the
+                    # caller begins the upload.
+                    stream.seek(0)
                     yield {
                         "local_root_id": root.local_root_id,
                         "relative_path": "/".join(parts),
