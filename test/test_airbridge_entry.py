@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import io
+import subprocess
+import sys
+import textwrap
 import unittest
+from pathlib import Path
 
 from airbridge_entry import main
 
@@ -26,6 +30,61 @@ class AirBridgeEntryPointTests(unittest.TestCase):
 
         self.assertEqual(result, 0)
         self.assertEqual(calls, ["stdio"])
+
+    def test_stdio_default_runner_does_not_import_qt_or_gui_modules(self):
+        # Run in a clean interpreter so the parent unittest process cannot
+        # contaminate sys.modules with GUI imports.
+        child_code = textwrap.dedent(
+            """
+            import sys
+            import types
+
+            calls = []
+
+            stdio_io = types.ModuleType("stdio_io")
+            def restore_windows_stdio():
+                calls.append("restore_stdio")
+                return True
+            stdio_io.restore_windows_stdio = restore_windows_stdio
+            sys.modules["stdio_io"] = stdio_io
+
+            gateway_package = types.ModuleType("airbridge_mcp_gateway")
+            gateway_package.__path__ = []
+            gateway_server = types.ModuleType("airbridge_mcp_gateway.server")
+            def gateway_main():
+                calls.append("gateway_main")
+                return 0
+            gateway_server.main = gateway_main
+            sys.modules["airbridge_mcp_gateway"] = gateway_package
+            sys.modules["airbridge_mcp_gateway.server"] = gateway_server
+
+            from airbridge_entry import main
+            result = main(["mcp", "stdio"])
+
+            assert result == 0, result
+            assert calls == ["restore_stdio", "gateway_main"], calls
+
+            forbidden = ("PySide6", "airbridge_app", "airbridge_ui", "airbridge_gui")
+            loaded = [
+                name for name in sys.modules
+                if any(name == prefix or name.startswith(prefix + ".") for prefix in forbidden)
+            ]
+            assert not loaded, loaded
+            """
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", child_code],
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            msg=f"child stdout:\n{result.stdout}\nchild stderr:\n{result.stderr}",
+        )
 
     def test_default_mode_preserves_existing_gui_startup(self):
         calls: list[str] = []
