@@ -2,7 +2,7 @@
 
 **状态：** 项目阶段主基线  
 **制定日期：** 2026-11-30  
-**代码基线：** `main@95e7efd4f6337154642a2674a221358f57846575`  
+**代码基线：** `main@e4be51c05acb466cdb5c3c07976bc3282e19f161`  
 **适用范围：** AirBridge Core、Transport、Agent / Skill 接入与通用集成验收
 
 ## 1. 战略目标
@@ -125,6 +125,8 @@ Skill 身份不能仅由外部脚本自报 `skill_id` 后就被当作可信身�
 
 ### Phase 1.5：Core 纯结构拆分
 
+**状态：已准出（2026-11-30，PR #35–#38 已合并）。** 最终基线 `main@e4be51c05acb466cdb5c3c07976bc3282e19f161`。拆分完成项：`serial_worker.py`、`http_api.py`、`airbridge_ui.py`、`airbridge_gui.py`；`airbridge_app.py` 保留兼容 facade，`airbridge_entry.py` 未修改。PR HEAD 的 Runtime Session / Agent Security / Windows EXE Build 三套 Workflow 均成功；合并后 main push 的 Runtime Session CI 与 Windows EXE Build 成功。五模块 Frozen EXE 归档检查通过。详见[Phase 1.5 收口归档](AirBridge_Phase1.5_收口归档_v1.0.md)。Worker / RequestBroker 关闭生命周期缺口明确留待独立 PR；本轮未执行 Host A/B 实体机验收。
+
 目标：在 Phase 1 稳定性闭环之后，先拆分 `airbridge_app.py`，再扩展 Transport 和 Runtime。
 
 原则：
@@ -236,15 +238,16 @@ Phase 5 是放开专业 Skill 大规模迁移和扩展的准出门槛。
 
 ## 6. 当前项目基线（2026-11-30）
 
-- 当前 `main` 基线：`95e7efd4f6337154642a2674a221358f57846575`（PR #31 合并提交）。
+- 当前 `main` 基线：`e4be51c05acb466cdb5c3c07976bc3282e19f161`（PR #38 合并提交；Phase 1.5 已准出）。
 - PR #25（`ed7140f`）：Transport Fake Provider MVP 已合并；Transport Contract、MCP Gateway 和 Windows EXE Build 工作流均成功。该 PR 没有完成新 Provider 的 Host A / Host B 物理双机验收。
 - PR #27（`af81be5`）：P1-01 Runtime Session 握手新鲜度、generation 和并发 / 失败收敛诊断已合并；最终 PR HEAD 的 Runtime Session、Agent Security、Windows EXE Build 检查成功。
 - PR #28（`b87c46a`）：P1-02 Build Identity 三态判定已合并；最终 PR HEAD 的 Runtime Session、Agent Security、Windows EXE Build 检查成功。
 - PR #29（`f7cd7f6`）：P1-03 Gateway 本地拒绝审计和 Frozen EXE STDIO 持续进程中的本地策略拦截已合并；Gateway / Credential Provider、Gateway tests、Windows EXE Build 检查成功。Host A HTTP Token 撤销 / Scope 测试是独立覆盖，不等同于同一 STDIO 子进程跨层联动验收。
 - PR #30（`851ad88`）：P1-04 请求所有权与 UNKNOWN 防重放闭环已合并；最终 PR HEAD 的 Agent Security、Runtime Session、Windows EXE Build 的 8 个 Check-Runs 全部成功。
 - PR #31（`95e7efd4f6337154642a2674a221358f57846575`）：P1-05 RequestTracker / RequestBroker / ShellEngine 职责边界与重启恢复矩阵文档已合并；未实现通用 Host B Broker 恢复查询或异步 Shell 持久化。
+- P1.5-04A/B/C/D：PR #35–#38 已全部合并；Phase 1.5 准出归档见 [《AirBridge Phase 1.5 收口归档 v1.0》](AirBridge_Phase1.5_收口归档_v1.0.md)。下一阶段进入 Phase 2（通用 Transport v1.1）；本次未修改 Transport Core，Host A/B 实体机验收未执行。
 - P1-06：Phase 1 文档、测试与 CI 基线归档见 [《AirBridge P1-06：Phase 1 文档、测试与 CI 基线归档 v1.0》](AirBridge_P1-06_Phase1_文档测试与CI基线归档_v1.0.md)，当前随文档 PR 提交，待审阅。
-- main 上各工作流因 paths / branch filters 而运行在不同提交；最新 main push 的 Run ID、head SHA 和 PR-only 补充检查详见 P1-06 报告。不得笼统宣称最新 main 提交运行了所有工作流。
+- main 上各工作流因 paths / branch filters 而运行在不同提交；最新 main push 的 Run ID、head SHA 和 PR-only 补充检查详见 P1-06 报告及 Phase 1.5 收口归档。不得笼统宣称最新 main 提交运行了所有工作流。
 - PR #25、#27–#31 的 CI 成功不等同于 Host A / Host B 最新 EXE 部署或物理串口验收；本轮未进行本机工作区同步、EXE 部署或设备操作。
 - 2026-11-27 的架构现状报告与差距清单仍是当日历史快照，分别以 `ed7140f` 代码基线为依据；不应误读为 `95e7efd` 的最新代码盘点。
 
