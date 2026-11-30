@@ -476,12 +476,20 @@ class _WindowsPathAccess:
             root_handle = handles[-1]
             root_final = self._final_path(root_handle)
             root_volume = int(self._info(root_handle).dwVolumeSerialNumber)
-            registered = ntpath.normcase(ntpath.normpath(self.root_path))
-            if root_final != registered:
+            final_drive, final_tail = ntpath.splitdrive(root_final)
+            if (
+                not ntpath.isabs(root_final)
+                or not re.fullmatch(r"[A-Za-z]:", final_drive)
+                or not final_tail.startswith("\\")
+            ):
                 raise RFSException(
-                    "ROOT_PATH_MISMATCH",
-                    "registered root path does not match its handle-resolved path",
+                    "ROOT_PATH_INVALID",
+                    "registered root did not resolve to an absolute local drive path",
                 )
+            # GetFinalPathNameByHandleW may canonicalize an equivalent path
+            # (for example, a DOS 8.3 alias). The root handle, its final path,
+            # and its volume identity define the boundary; do not compare the
+            # user-administered path string byte-for-byte with that canonical form.
             yield handles, current, root_handle, root_final, root_volume
         finally:
             for handle in reversed(handles):
