@@ -34,6 +34,22 @@ class _FakeGateway:
     def get_request_status(self, request_id):
         return {"request_id": request_id}
 
+    def artifact_upload_roots(self):
+        self.rfs_calls.append(("artifact_upload_roots", {}))
+        return {
+            "success": True,
+            "direction": "upload",
+            "roots": [{"local_root_id": "local-upload"}],
+        }
+
+    def artifact_download_roots(self):
+        self.rfs_calls.append(("artifact_download_roots", {}))
+        return {
+            "success": True,
+            "direction": "download",
+            "roots": [{"local_root_id": "local-download"}],
+        }
+
     def rfs_roots(self, request_id):
         self.rfs_calls.append(("roots", {"request_id": request_id}))
         return {"request_id": request_id, "request_state": "completed", "roots": []}
@@ -77,6 +93,8 @@ class McpServerRegistrationTests(unittest.TestCase):
                 "airbridge_rfs_stat",
                 "airbridge_rfs_list",
                 "airbridge_rfs_read",
+                "airbridge_artifact_upload_roots",
+                "airbridge_artifact_download_roots",
             },
         )
 
@@ -97,10 +115,17 @@ class McpServerRegistrationTests(unittest.TestCase):
                 "airbridge_rfs_stat",
                 "airbridge_rfs_list",
                 "airbridge_rfs_read",
+                "airbridge_artifact_upload_roots",
+                "airbridge_artifact_download_roots",
             },
         )
 
-        for name in ("airbridge_get_capabilities", "airbridge_get_eda_versions"):
+        for name in (
+            "airbridge_get_capabilities",
+            "airbridge_get_eda_versions",
+            "airbridge_artifact_upload_roots",
+            "airbridge_artifact_download_roots",
+        ):
             schema = by_name[name].input_schema
             self.assertEqual(schema["type"], "object")
             self.assertEqual(schema["properties"], {})
@@ -207,6 +232,8 @@ class McpServerRegistrationTests(unittest.TestCase):
             "airbridge_rfs_stat",
             "airbridge_rfs_list",
             "airbridge_rfs_read",
+            "airbridge_artifact_upload_roots",
+            "airbridge_artifact_download_roots",
         ):
             annotations = by_name[name].annotations
             self.assertTrue(annotations.read_only_hint)
@@ -243,9 +270,21 @@ class McpServerRegistrationTests(unittest.TestCase):
                 rfs_roots = await client.call_tool(
                     "airbridge_rfs_roots", {"request_id": rfs_request_id}
                 )
-                return listed, capabilities, shell, execution, rfs_roots, rfs_request_id
+                artifact_upload = await client.call_tool(
+                    "airbridge_artifact_upload_roots", {}
+                )
+                artifact_download = await client.call_tool(
+                    "airbridge_artifact_download_roots", {}
+                )
+                return (
+                    listed, capabilities, shell, execution, rfs_roots, rfs_request_id,
+                    artifact_upload, artifact_download,
+                )
 
-        listed, capabilities, shell, execution, rfs_roots, rfs_request_id = asyncio.run(exercise_client())
+        (
+            listed, capabilities, shell, execution, rfs_roots, rfs_request_id,
+            artifact_upload, artifact_download,
+        ) = asyncio.run(exercise_client())
         self.assertIn(
             "airbridge_get_capabilities",
             {tool.name for tool in listed.tools},
@@ -270,7 +309,19 @@ class McpServerRegistrationTests(unittest.TestCase):
         )
         self.assertEqual(
             gateway.rfs_calls,
-            [("roots", {"request_id": rfs_request_id})],
+            [
+                ("roots", {"request_id": rfs_request_id}),
+                ("artifact_upload_roots", {}),
+                ("artifact_download_roots", {}),
+            ],
+        )
+        self.assertFalse(artifact_upload.is_error)
+        self.assertEqual(
+            artifact_upload.structured_content["direction"], "upload"
+        )
+        self.assertFalse(artifact_download.is_error)
+        self.assertEqual(
+            artifact_download.structured_content["direction"], "download"
         )
 
     def test_mcp_rejects_boolean_and_non_integer_numeric_arguments(self):
