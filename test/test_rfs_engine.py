@@ -151,10 +151,8 @@ class WindowsRFSHandleTests(unittest.TestCase):
             ["whoami", "/user", "/fo", "csv", "/nh"],
             capture_output=True, text=True, check=True,
         ).stdout
-        user_sid = next(
-            token.strip('",') for token in identity.split()
-            if token.startswith("S-1-")
-        )
+        user_sid = identity.rsplit(",", 1)[-1].strip().strip('"')
+        self.assertTrue(user_sid.startswith("S-1-"), identity)
         # Disable inheritance while retaining an explicit full-control ACE
         # for the test identity so the RFS worker can read and replace the file.
         protected = subprocess.run(
