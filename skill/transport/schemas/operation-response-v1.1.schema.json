@@ -7,6 +7,7 @@
   "additionalProperties": false,
   "required": [
     "contract_version",
+    "provider_request_id",
     "request_id",
     "state",
     "task_state",
@@ -25,7 +26,11 @@
     },
     "state": {
       "type": "string",
-      "enum": ["completed", "accepted", "unknown"]
+      "enum": [
+        "completed",
+        "accepted",
+        "unknown"
+      ]
     },
     "task_state": {
       "enum": [
@@ -40,74 +45,143 @@
       ]
     },
     "success": {
-      "type": ["boolean", "null"]
+      "type": [
+        "boolean",
+        "null"
+      ]
     },
     "result": {
-      "type": ["object", "null"]
+      "type": [
+        "object",
+        "null"
+      ]
     },
     "error": {
       "oneOf": [
-        {"type": "null"},
+        {
+          "type": "null"
+        },
         {
           "type": "object",
-          "required": ["code", "message"],
+          "required": [
+            "code",
+            "message"
+          ],
           "properties": {
-            "code": {"type": "string", "minLength": 1},
-            "message": {"type": "string", "minLength": 1},
-            "retryable": {"type": "boolean"},
-            "details": {"type": "object"}
+            "code": {
+              "type": "string",
+              "minLength": 1
+            },
+            "message": {
+              "type": "string",
+              "minLength": 1
+            },
+            "retryable": {
+              "type": "boolean"
+            },
+            "details": {
+              "type": "object"
+            }
           },
           "additionalProperties": true
         }
       ]
     },
     "transfer_id": {
-      "type": ["string", "null"],
+      "type": [
+        "string",
+        "null"
+      ],
       "minLength": 1
+    },
+    "provider_request_id": {
+      "type": [
+        "string",
+        "null"
+      ]
     }
   },
   "allOf": [
     {
-      "if": {"properties": {"task_state": {"const": "SUCCEEDED"}}},
+      "if": {
+        "properties": {
+          "task_state": {
+            "const": "SUCCEEDED"
+          }
+        }
+      },
       "then": {
         "properties": {
-          "state": {"const": "completed"},
-          "success": {"const": true}
+          "state": {
+            "const": "completed"
+          },
+          "success": {
+            "const": true
+          }
         }
       }
     },
     {
       "if": {
         "properties": {
-          "task_state": {"enum": ["FAILED", "CANCELLED"]}
+          "task_state": {
+            "enum": [
+              "FAILED",
+              "CANCELLED"
+            ]
+          }
         }
       },
       "then": {
         "properties": {
-          "state": {"const": "completed"},
-          "success": {"const": false}
+          "state": {
+            "const": "completed"
+          },
+          "success": {
+            "const": false
+          }
         }
       }
     },
     {
       "if": {
         "properties": {
-          "task_state": {"enum": ["ACCEPTED", "RUNNING", "CANCEL_REQUESTED"]}
+          "task_state": {
+            "enum": [
+              "ACCEPTED",
+              "RUNNING",
+              "CANCEL_REQUESTED"
+            ]
+          }
         }
       },
       "then": {
         "properties": {
-          "state": {"const": "accepted"},
-          "success": {"type": "null"}
+          "state": {
+            "const": "accepted"
+          },
+          "success": {
+            "type": "null"
+          }
         }
       }
     },
     {
-      "if": {"properties": {"task_state": {"const": "UNKNOWN"}}},
+      "if": {
+        "properties": {
+          "task_state": {
+            "const": "UNKNOWN"
+          }
+        }
+      },
       "then": {
         "properties": {
-          "state": {"const": "unknown"},
-          "success": {"type": "null"}
+          "state": {
+            "const": "unknown"
+          },
+          "success": {
+            "type": "null"
+          }
         }
       }
     }
