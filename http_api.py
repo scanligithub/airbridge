@@ -1,8 +1,6 @@
 # -*- coding: utf-8 -*-
 """AirBridge HTTP API server."""
 
-from __future__ import annotations
-
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 import json
