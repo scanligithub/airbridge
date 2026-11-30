@@ -93,9 +93,9 @@ Host A RequestTracker 的 UNKNOWN 只能由显式调用以原 UUID 重新置为 
 - 单次 read/write 输入上限 40 KiB。40 KiB 的 Base64 结果约 54.7 KiB，加 JSON 封装后仍留在 RequestBroker 64,000-byte 结果上限内。
 - list 请求最多 200 项；序列化页结果限制为 58 KiB，超限动态缩页并用 next_offset 继续分页。
 - 所有目录组件用 CreateFileW + FILE_FLAG_OPEN_REPARSE_POINT + FILE_FLAG_BACKUP_SEMANTICS 逐级打开；任一 reparse point（含 Junction / mount point）均拒绝。
-- 目录句柄不授予 FILE_SHARE_DELETE，以固定检查过的父目录层级。通过 GetFinalPathNameByHandleW 检查最终路径，通过 GetFileInformationByHandle 检查卷序列号和文件信息。
+- 目录句柄不授予 FILE_SHARE_DELETE，以固定检查过的父目录层级。通过 GetFinalPathNameByHandleW 检查最终路径，通过 GetFileInformationByHandle 检查卷序列号和文件信息。 多硬链接文件拒绝 read/write/stat 并从 list 结果中过滤，避免通过 root 内的硬链接别名访问 root 外文件。
 - 文件读写通过已验证 HANDLE 的副本进行，不在校验后重新按路径打开数据文件。内部自动添加 Win32 长路径前缀；外部仍仅接受 root_id + 相对路径。
-- write 使用同目录随机临时文件、句柄写入、FlushFileBuffers，再通过 SetFileInformationByHandle(FileRenameInfo) 提交；append 从已验证原文件句柄流式复制旧内容后再提交。
+- write 使用同目录随机临时文件、句柄写入、FlushFileBuffers，再通过 SetFileInformationByHandle(FileRenameInfo) 提交。重命名目标路径由已验证且保持打开的目标父目录句柄解析得到，采用 RootDirectory=NULL 的绝对路径形式；父目录句柄在提交完成前持续固定。append 从已验证原文件句柄流式复制旧内容后再提交。
 - move 使用已验证源文件句柄及具备 FILE_ADD_FILE / FILE_ADD_SUBDIRECTORY 权限的目标父目录句柄；不覆盖已存在 move 目标。
 - delete 使用 FileDispositionInfo 非递归删除；Windows/System32、Program Files、ProgramData、系统卷元数据和受保护系统文件拒绝删除。
 - 错误响应使用稳定 code 和去敏消息，不返回主机绝对路径。
