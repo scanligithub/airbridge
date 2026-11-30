@@ -1098,9 +1098,11 @@ class _WindowsPathAccess:
                 ):
                     raise RFSException("PATH_ESCAPE_DENIED", "move source is outside the registered root")
                 source_digest = None if is_dir else self._hash_handle(source_handle)
-                if expected_version is not None and (
+                if not is_dir and expected_version is not None and (
                     source_digest is None
-                    or source_digest.casefold() != expected_version.casefold()
+                    or not hmac.compare_digest(
+                        source_digest.casefold(), expected_version.casefold()
+                    )
                 ):
                     raise RFSException("VERSION_CONFLICT", "source version does not match")
 
@@ -1161,9 +1163,16 @@ class _WindowsPathAccess:
                     return True
             except ValueError:
                 continue
+        protected_directory_names = {
+            "$recycle.bin", "system volume information",
+        }
+        if any(
+            component.casefold() in protected_directory_names
+            for component in normalized.split("\\")
+        ):
+            return True
         if ntpath.basename(normalized).casefold() in {
-            "$recycle.bin", "system volume information", "pagefile.sys",
-            "hiberfil.sys", "swapfile.sys", "dumpstack.log",
+            "pagefile.sys", "hiberfil.sys", "swapfile.sys", "dumpstack.log",
         }:
             return True
         return False
