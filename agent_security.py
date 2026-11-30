@@ -35,6 +35,15 @@ VALID_SCOPES = {
     "shell.manage",
     "filesystem.read",
     "filesystem.write",
+    "fs.roots.read",
+    "fs.read",
+    "fs.write",
+    "fs.move",
+    "fs.delete",
+    "fs.delete_recursive",
+    "artifact.upload",
+    "artifact.download",
+    "artifact.cancel",
     "api.admin",
 }
 
