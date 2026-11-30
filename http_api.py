@@ -204,6 +204,10 @@ class AntigravityIPCServer:
             return "eda.versions.read"
           if path.startswith("/api/v1/requests/"):
             return "request.read"
+          if path == "/api/v1/artifact-staging/roots/upload":
+            return "artifact.upload"
+          if path == "/api/v1/artifact-staging/roots/download":
+            return "artifact.download"
           if path.startswith("/api/v1/fs/"):
             return "filesystem.read"
           if path.startswith("/api/v1/shell/"):
@@ -530,6 +534,35 @@ class AntigravityIPCServer:
               "error": query_result.get("error"),
           })
 
+        elif path in (
+            "/api/v1/artifact-staging/roots/upload",
+            "/api/v1/artifact-staging/roots/download",
+        ):
+          direction = path.rsplit("/", 1)[-1]
+          try:
+            from artifact_staging import (
+                ArtifactStagingError,
+                ArtifactStagingService,
+            )
+            result = ArtifactStagingService().list_roots(direction)
+            self._reply_json(200, result)
+          except ArtifactStagingError as exc:
+            # Never expose configured paths or raw registry content in errors.
+            self._reply_json(503, {
+                "success": False,
+                "error": {
+                    "code": exc.code,
+                    "message": "Artifact staging root discovery is unavailable or unsafe.",
+                },
+            })
+          except Exception:
+            self._reply_json(503, {
+                "success": False,
+                "error": {
+                    "code": "STAGING_REGISTRY_UNAVAILABLE",
+                    "message": "Artifact staging root discovery is unavailable.",
+                },
+            })
         elif path == "/api/v1/eda/versions":
           res = worker_ref.send_fs_request_sync(
               {"action": "eda_versions"}, timeout=10.0
