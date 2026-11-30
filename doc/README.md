@@ -25,7 +25,7 @@ M2.5 首版已明确改为本机 **STDIO-only** MCP 接入：Antigravity / OpenC
 | [AirBridge Phase 1.5 收口归档 v1.0](AirBridge_Phase1.5_收口归档_v1.0.md) | P1.5-04A/B/C/D 的依赖图、PR / Run ID / merge SHA、Frozen EXE 五模块归档检查、旧 EDA 保留清单、Worker / RequestBroker 生命周期遗留项及实体机验收边界 | 2026-11-30 Phase 1.5 准出归档 |
 | [AirBridge P1.5-03：拆包前行为等价测试基线 v1.0](AirBridge_P1.5-03_拆包前行为等价测试基线_v1.0.md) | `airbridge_app.py` 结构拆分前的入口 / GUI / Worker / HTTP / Frozen STDIO 测试矩阵、Facade 兼容、Monkeypatch 迁移、CI / PyInstaller 验收门槛 | PR #34：入口导入隔离测试、Windows EXE 构建及冻结 STDIO smoke 通过（Run `46337240451`，被测代码 SHA `6889a0b`）；Capture Process Inventory Python 3.10 / 3.11 / 3.12 通过（Run `46337240524`）；Host A/B 实机验收未执行 |
 
-主方案与 Phase 1 / Phase 1.5 任务拆分以 `main@e4be51c05acb466cdb5c3c07976bc3282e19f161` 为当前代码基线；Phase 1.5（P1.5-04A/B/C/D）已准出，下一阶段进入 Phase 2（通用 Transport v1.1）；2026-11-27 架构现状报告和差距清单仍以 `ed7140f` 为历史快照，不代表 `95e7efd` 的最新源码盘点或最新 Host A/B 部署验收。串口波特率由实际配置决定，不固定为 115200。Phase 1–5 期间，现有 EDA Skill 和旧 EDA 兼容路径特性冻结，但必要安全、兼容性和 CI 维护仍允许；不提前删除旧路径。
+主方案与 Phase 1 / Phase 1.5 任务拆分以 `main@e4be51c05acb466cdb5c3c07976bc3282e19f161` 为当前代码基线；Phase 1.5（P1.5-04A/B/C/D）已准出，下一阶段进入 Phase 2（通用 Transport v1.1）；2026-11-27 架构现状报告和差距清单仍以 `ed7140f` 为历史快照，不代表 `e4be51c0` 的最新源码盘点或最新 Host A/B 部署验收。串口波特率由实际配置决定，不固定为 115200。Phase 1–5 期间，现有 EDA Skill 和旧 EDA 兼容路径特性冻结，但必要安全、兼容性和 CI 维护仍允许；不提前删除旧路径。
 
 ## 当前设计基线
 
