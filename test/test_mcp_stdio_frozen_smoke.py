@@ -625,6 +625,9 @@ def main() -> int:
             )
         expected_requests = [
             "POST /api/v1/shell/exec",
+            "POST /api/v1/rfs/roots",
+            "GET /api/v1/artifact-staging/roots/upload",
+            "GET /api/v1/artifact-staging/roots/download",
             "GET /api/v1/requests/" + shell_request_id,
             "POST /api/v1/shell/exec",
             "GET /api/v1/requests/" + custom_client_request_id,
