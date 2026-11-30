@@ -928,6 +928,10 @@ class AntigravityIPCServer:
         elif path.startswith("/api/v1/rfs/"):
           # New root-aware RFS is a distinct channel. Never route this to the
           # legacy absolute-path FSEngine or send_fs_request_sync().
+          try:
+            req_data = json.loads(raw_body) if raw_body else {}
+          except (TypeError, ValueError, json.JSONDecodeError):
+            req_data = None
           route_actions = {
               "/api/v1/rfs/roots": ("roots_list", {"request_id"}, {"request_id"}),
               "/api/v1/rfs/stat": (
@@ -1082,19 +1086,25 @@ class AntigravityIPCServer:
             # carrying the same UUID. The Host B RequestBroker checks payload
             # identity and returns the cached result or REQUEST_ID_CONFLICT.
           else:
-            try:
-              security_ref.bind_request_owner(
-                  request_id, self._principal.agent_id
-              )
-            except AgentSecurityError:
-              self._audit_decision = "denied"
-              self._audit_reason = "REQUEST_ID_ALREADY_OWNED"
-              self._reply_json(409, {
-                  "request_id": request_id,
-                  "state": "already_registered",
-                  "error": "request_id already has an owner",
-              })
-              return
+            # Request ownership outlives in-memory RequestTracker entries. If
+            # this same Agent still owns an evicted UUID, allow an explicit
+            # same-ID replay so the Host B Broker can return its durable result.
+            if not security_ref.owns_request(
+                request_id, self._principal.agent_id
+            ):
+              try:
+                security_ref.bind_request_owner(
+                    request_id, self._principal.agent_id
+                )
+              except AgentSecurityError:
+                self._audit_decision = "denied"
+                self._audit_reason = "REQUEST_NOT_FOUND_OR_NOT_OWNED"
+                self._reply_json(404, {
+                    "request_id": request_id,
+                    "state": "not_found",
+                    "error": "request_id is unknown or not owned by this Agent",
+                })
+                return
 
           remote_request = {
               "request_id": request_id,
