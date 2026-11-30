@@ -398,6 +398,23 @@ class FaultInjectionTests(TestCase):
 
 
 class WireContractTests(TestCase):
+    def test_v1_0_python_positional_field_order_remains_compatible(self):
+        request_id = str(uuid.uuid4())
+        response = OperationResponse(
+            OperationStatus.COMPLETED,
+            request_id,
+            True,
+            {"ok": True},
+            None,
+            "provider-legacy-id",
+            None,
+        )
+        self.assertEqual(response.status, OperationStatus.COMPLETED)
+        self.assertEqual(response.request_id, request_id)
+        self.assertTrue(response.success)
+        self.assertEqual(response.provider_request_id, "provider-legacy-id")
+        self.assertEqual(response.contract_version, "1.1")
+
     def test_python_dataclass_and_json_wire_fields_are_mapped_explicitly(self):
         request_id = str(uuid.uuid4())
         response = OperationResponse.completed(
@@ -432,6 +449,22 @@ class WireContractTests(TestCase):
         self.assertEqual(parsed.status, OperationStatus.COMPLETED)
         self.assertEqual(parsed.task_state, TaskState.SUCCEEDED)
         self.assertEqual(parsed.contract_version, "1.0")
+
+    def test_legacy_pending_and_unconfirmed_states_map_to_three_state_contract(self):
+        request_id = str(uuid.uuid4())
+        pending = operation_response_from_wire({
+            "request_id": request_id,
+            "state": "pending",
+        })
+        unconfirmed = operation_response_from_wire({
+            "request_id": request_id,
+            "state": "unconfirmed",
+            "error": {"code": "LINK_LOST", "message": "link unavailable"},
+        })
+        self.assertEqual(pending.status, OperationStatus.ACCEPTED)
+        self.assertEqual(unconfirmed.status, OperationStatus.UNKNOWN)
+        self.assertEqual(unconfirmed.reason, "link unavailable")
+        self.assertIsNone(unconfirmed.error)
 
     def test_accepted_running_and_unknown_wire_states_preserve_three_state_mapping(self):
         request_id = str(uuid.uuid4())
