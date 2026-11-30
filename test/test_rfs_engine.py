@@ -147,8 +147,18 @@ class WindowsRFSHandleTests(unittest.TestCase):
         target = os.path.join(self.root_path, "protected.txt")
         with open(target, "wb") as stream:
             stream.write(b"before")
+        identity = subprocess.run(
+            ["whoami", "/user", "/fo", "csv", "/nh"],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        user_sid = next(
+            token.strip('",') for token in identity.split()
+            if token.startswith("S-1-")
+        )
+        # Disable inheritance while retaining an explicit full-control ACE
+        # for the test identity so the RFS worker can read and replace the file.
         protected = subprocess.run(
-            ["icacls", target, "/inheritance:r"],
+            ["icacls", target, "/inheritance:r", "/grant:r", f"*{user_sid}:(F)"],
             capture_output=True, text=True,
         )
         self.assertEqual(protected.returncode, 0, protected.stdout + protected.stderr)
