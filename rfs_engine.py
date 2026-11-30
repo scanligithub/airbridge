@@ -786,8 +786,13 @@ class _WindowsPathAccess:
         self, relative_path: str, offset: int, length: Optional[int], max_bytes: int
     ) -> Dict[str, Any]:
         parts = validate_relative_path(relative_path, allow_root=False)
-        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
-            raise RFSException("INVALID_ARGUMENT", "offset must be a non-negative integer")
+        if (
+            isinstance(offset, bool)
+            or not isinstance(offset, int)
+            or offset < 0
+            or offset > (2**63 - 1)
+        ):
+            raise RFSException("INVALID_ARGUMENT", "offset must be a non-negative 64-bit integer")
         if length is not None and (
             isinstance(length, bool) or not isinstance(length, int) or length < 0
         ):
@@ -910,9 +915,12 @@ class _WindowsPathAccess:
                         raise RFSException(
                             "ALREADY_EXISTS", "target file already exists"
                         )
+                    existing_access = GENERIC_WRITE | READ_CONTROL | FILE_READ_ATTRIBUTES
+                    if mode == "append" or expected_version is not None:
+                        existing_access |= GENERIC_READ
                     existing_handle = self._open_handle(
                         destination_path,
-                        GENERIC_READ | GENERIC_WRITE | READ_CONTROL | FILE_READ_ATTRIBUTES,
+                        existing_access,
                         FILE_FLAG_BACKUP_SEMANTICS,
                         share_mode=FILE_SHARE_READ,
                     )
@@ -940,7 +948,8 @@ class _WindowsPathAccess:
                         raise RFSException("PATH_ESCAPE_DENIED", "write target is outside the registered root")
                     if mode == "create":
                         raise RFSException("ALREADY_EXISTS", "target file already exists")
-                    existing_digest = self._hash_handle(existing_handle)
+                    if mode == "append" or expected_version is not None:
+                        existing_digest = self._hash_handle(existing_handle)
                 elif mode in ("overwrite", "append"):
                     raise RFSException("NOT_FOUND", "target file does not exist")
 
