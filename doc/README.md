@@ -16,13 +16,14 @@ M2.5 首版已明确改为本机 **STDIO-only** MCP 接入：Antigravity / OpenC
 
 | 文档 | 内容 | 状态 |
 |---|---|---|
-| [AirBridge 通用架构建设方案与实施计划 v1.0](AirBridge_通用架构建设方案与实施计划_v1.0.md) | 六阶段总体路线图、Core / Transport / Agent Host 边界、七态任务模型、可信权限裁剪、Artifact-RFS 控制面与数据面分离、分层验收 | 2026-11-27 项目阶段主基线 |
+| [AirBridge 通用架构建设方案与实施计划 v1.0](AirBridge_通用架构建设方案与实施计划_v1.0.md) | 六阶段总体路线图、Core / Transport / Agent Host 边界、七态任务模型、可信权限裁剪、Artifact-RFS 控制面与数据面分离、分层验收 | 2026-11-30 项目阶段主基线 |
 | [AirBridge 当前架构现状报告 2026-11-27](AirBridge_当前架构现状报告_20261127.md) | 以 main 提交 ed7140f 为基线的 Core、Runtime Session、Transport、RFS、任务、安全和 EDA 兼容路径现状 | 2026-11-27 只读源码盘点 |
 | [AirBridge 通用架构差距与风险清单 2026-11-27](AirBridge_通用架构差距与风险清单_20261127.md) | 通用架构风险编号、优先级、技术边界和风险关闭标准 | 2026-11-27 规划基线 |
-| [AirBridge Phase 1 / Phase 1.5 实施任务拆分 v1.0](AirBridge_Phase1_Phase1_5_实施任务拆分_v1.0.md) | P1-01–P1-05 交付状态、P1-06 文档与测试基线收尾、airbridge_app.py 纯结构拆分 | 2026-11-30 近期实施基线 |
+| [AirBridge Phase 1 / Phase 1.5 实施任务拆分 v1.0](AirBridge_Phase1_Phase1_5_实施任务拆分_v1.0.md) | P1-01–P1-06 交付状态、Phase 1 准出建议、airbridge_app.py 纯结构拆分 | 2026-11-30 近期实施基线 |
 | [AirBridge P1-05：RequestTracker / RequestBroker / ShellEngine 职责边界与恢复矩阵 v1.0](AirBridge_P1-05_RequestTracker_RequestBroker_ShellEngine_职责边界与恢复矩阵_v1.0.md) | Host A / Host B 请求所有权、关联、去重、Shell 任务状态权威、查询路径、重启恢复矩阵及 Phase 2/3 前置设计问题 | 2026-11-30 P1-05 分析交付物 |
+| [AirBridge P1-06：Phase 1 文档、测试与 CI 基线归档 v1.0](AirBridge_P1-06_Phase1_文档测试与CI基线归档_v1.0.md) | P1-01–P1-05 交付证据、按工作流拆分的 main CI 基线、未关闭事项、Phase 1 准出建议及 Phase 1.5 衔接 | 2026-11-30 P1-06 归档报告（待 PR 审阅） |
 
-主方案与 Phase 1 / Phase 1.5 任务拆分以 `main@851ad88de0bd0f9ba2cc925a49d6f0d9487c7a54` 为当前代码基线；2026-11-27 架构现状报告和差距清单仍以 `ed7140f` 为历史快照，不代表 `851ad88` 的最新源码盘点或最新 Host A/B 部署验收。串口波特率由实际配置决定，不固定为 115200。Phase 1–5 期间，现有 EDA Skill 和旧 EDA 兼容路径特性冻结，但必要安全、兼容性和 CI 维护仍允许；不提前删除旧路径。
+主方案与 Phase 1 / Phase 1.5 任务拆分以 `main@${base}` 为当前代码基线；2026-11-27 架构现状报告和差距清单仍以 `ed7140f` 为历史快照，不代表 `${base.slice(0,7)}` 的最新源码盘点或最新 Host A/B 部署验收。串口波特率由实际配置决定，不固定为 115200。Phase 1–5 期间，现有 EDA Skill 和旧 EDA 兼容路径特性冻结，但必要安全、兼容性和 CI 维护仍允许；不提前删除旧路径。
 
 ## 当前设计基线
 
