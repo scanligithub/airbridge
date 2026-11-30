@@ -68,7 +68,7 @@ Root 字段为 root_id、path、enabled、allowed_ops、max_read_bytes、max_wri
 
 ## 3. RFS 原语与 UUID 语义
 
-实现的 Host B 原语为 roots_list、stat、list、read、write、mkdir、move、delete。文件操作只接收 root_id + relative_path。move 的源和目标必须属于同一个 root_id；delete 仅非递归删除文件或空目录，Root 本身永远不可删除。
+实现的 Host B 原语为 roots_list、stat、list、read、write、mkdir、move、delete。文件操作只接收 root_id + relative_path。write 使用 P2-02 约定的 mode=create|overwrite|append 和可选 expected_version；mkdir 支持 parents；move 支持源文件 expected_version；list 使用字符串 cursor/next_cursor；read 支持 offset/length。move 的源和目标必须属于同一个 root_id；delete 仅非递归删除文件或空目录，Root 本身永远不可删除。
 
 请求封装示例：
 
@@ -84,18 +84,18 @@ Root 字段为 root_id、path、enabled、allowed_ops、max_read_bytes、max_wri
 }
 ~~~
 
-request_id 是跨重试保持不变的逻辑 UUID；req_id 是每次 FS 帧独立生成的整数 waiter 编号。Broker digest 仅包含白名单内的逻辑操作参数，排除 action/rfs_action/request_id/req_id/timeout 等关联和传输字段。同 UUID + 同 kind + 同逻辑 payload 返回原记录；payload 或 kind 不同则返回 REQUEST_ID_CONFLICT。
+request_id 是跨重试保持不变的逻辑 UUID；req_id 是每次 FS 帧独立生成的整数 waiter 编号。Broker digest 仅包含白名单内的逻辑操作参数，排除 action/rfs_action/request_id/req_id/timeout 等关联和传输字段。同 UUID + 同 kind + 同逻辑 payload 返回原记录；payload 或 kind 不同则返回 REQUEST_ID_CONFLICT。省略的可选默认参数会在 Broker digest 前补成规范默认值，避免相同逻辑操作因显式/省略默认值而冲突。write 的 create 不覆盖已存在文件，overwrite/append 仅作用于已存在文件；提供 expected_version 时按 SHA-256 比对，不一致返回 VERSION_CONFLICT。
 
 Host A RequestTracker 的 UNKNOWN 只能由显式调用以原 UUID 重新置为 pending，不自动更换 UUID 或自动重试。Host B RequestBroker 负责去重。Broker/持久化异常按 UNKNOWN 处理；低层执行异常可能已发生部分副作用，因此同样按 UNKNOWN 返回。
 
 ## 4. 大小与 Windows 安全实现
 
-- 单次 read/write 输入上限 40 KiB。40 KiB 的 Base64 结果约 54.7 KiB，加 JSON 封装后仍留在 RequestBroker 64,000-byte 结果上限内。
-- list 请求最多 200 项；序列化页结果限制为 58 KiB，超限动态缩页并用 next_offset 继续分页。
+- 单次 read 选取范围和 write 输入上限均为 40 KiB。大文件通过 read(offset, length) 分段读取；length=null 表示读取剩余全部内容，超出单次上限时返回 SIZE_LIMIT。40 KiB 经 Base64 编码约 54.7 KiB，加 JSON 封装后仍低于 RequestBroker 64,000-byte 结果上限。
+- list 每次最多请求 1000 项；序列化页结果限制为 58 KiB，超限动态缩页并用字符串 next_cursor 继续分页。文件列表项包含 sha256；目录项的 sha256 为 null。
 - 所有目录组件用 CreateFileW + FILE_FLAG_OPEN_REPARSE_POINT + FILE_FLAG_BACKUP_SEMANTICS 逐级打开；任一 reparse point（含 Junction / mount point）均拒绝。
 - 目录句柄不授予 FILE_SHARE_DELETE，以固定检查过的父目录层级。通过 GetFinalPathNameByHandleW 检查最终路径，通过 GetFileInformationByHandle 检查卷序列号和文件信息。 多硬链接文件拒绝 read/write/stat 并从 list 结果中过滤，避免通过 root 内的硬链接别名访问 root 外文件。
 - 文件读写通过已验证 HANDLE 的副本进行，不在校验后重新按路径打开数据文件。内部自动添加 Win32 长路径前缀；外部仍仅接受 root_id + 相对路径。
-- write 使用同目录随机临时文件、句柄写入、FlushFileBuffers，再通过 SetFileInformationByHandle(FileRenameInfo) 提交。重命名目标路径由已验证且保持打开的目标父目录句柄解析得到，采用 RootDirectory=NULL 的绝对路径形式；父目录句柄在提交完成前持续固定。append 从已验证原文件句柄流式复制旧内容后再提交。
+- write 使用同目录随机临时文件、句柄写入、FlushFileBuffers，再通过 SetFileInformationByHandle(FileRenameInfo) 提交。重命名目标路径由已验证且保持打开的目标父目录句柄解析得到，采用 RootDirectory=NULL 的绝对路径形式；父目录句柄在提交完成前持续固定。append 从已验证原文件句柄流式复制旧内容后再提交。覆盖现有目标前要求目标文件可写并可读取其 DACL，且将目标 DACL 复制到临时文件，避免原子替换因继承父目录 ACL 而意外扩大访问权限。
 - move 使用已验证源文件句柄及具备 FILE_ADD_FILE / FILE_ADD_SUBDIRECTORY 权限的目标父目录句柄；不覆盖已存在 move 目标。
 - delete 使用 FileDispositionInfo 非递归删除；Windows/System32、Program Files、ProgramData、系统卷元数据和受保护系统文件拒绝删除。
 - 错误响应使用稳定 code 和去敏消息，不返回主机绝对路径。
