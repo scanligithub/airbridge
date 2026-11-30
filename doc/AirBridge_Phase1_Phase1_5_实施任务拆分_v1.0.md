@@ -1,6 +1,6 @@
 # AirBridge Phase 1 / Phase 1.5 实施任务拆分 v1.0
 
-**代码基线：** `main@${base}`  
+**代码基线：** `main@95e7efd4f6337154642a2674a221358f57846575`  
 **日期：** 2026-11-30  
 **实施原则：** 先诊断，再结构重构；不提前进入 Phase 2。
 
@@ -102,7 +102,7 @@
 
 ### P1-05：RequestBroker / RequestTracker 职责边界
 
-**状态：分析文档已形成（本 PR）；不包含代码或协议实现。** 交付物：[《AirBridge P1-05：RequestTracker / RequestBroker / ShellEngine 职责边界与恢复矩阵 v1.0》](AirBridge_P1-05_RequestTracker_RequestBroker_ShellEngine_职责边界与恢复矩阵_v1.0.md)。
+**状态：已完成（PR #31，merge commit `95e7efd4f6337154642a2674a221358f57846575`）；不包含代码或协议实现。** 交付物：[《AirBridge P1-05：RequestTracker / RequestBroker / ShellEngine 职责边界与恢复矩阵 v1.0》](AirBridge_P1-05_RequestTracker_RequestBroker_ShellEngine_职责边界与恢复矩阵_v1.0.md)。
 
 
 梳理：
