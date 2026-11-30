@@ -1,9 +1,20 @@
 # test_serial_worker_rfs_retry.py
 # -*- coding: utf-8 -*-
 import os
+import sys
 import tempfile
+import types
 import unittest
 import uuid
+
+# The integration exercises frame dispatch and broker correlation, not the
+# physical serial driver. Keep pyserial optional in this focused test module.
+try:
+    import serial  # noqa: F401
+except ImportError:
+    serial_stub = types.ModuleType("serial")
+    serial_stub.Serial = object
+    sys.modules["serial"] = serial_stub
 
 from fs_engine import FSEngine
 from protocol import ABFPFrame, FrameType
