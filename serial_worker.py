@@ -24,6 +24,7 @@ from eda_engine import EDAExecutor
 from fs_engine import FSEngine
 from protocol import ABFPFrame, FrameParser, FrameType, MAX_PAYLOAD_LEN
 from request_broker import RequestBroker
+from rfs_engine import RFSException, RFSService, dispatch_brokered_rfs_request
 from request_tracker import (
     RequestTracker,
     RequestTrackerError,
@@ -834,6 +835,149 @@ class SerialWorker(threading.Thread):
       }
     return data["response"]
 
+  def send_rfs_request_sync(
+      self, request: Dict[str, Any], timeout: float = 15.0
+  ) -> Dict[str, Any]:
+    """Send one UUID-correlated RFS operation over the existing FS frame family.
+
+    A timeout is UNKNOWN, never FAILED. A caller may explicitly invoke this
+    method again with the same request_id and identical operation payload;
+    the B-side RequestBroker enforces de-duplication.
+    """
+    outgoing = dict(request)
+    operation = outgoing.get("rfs_action")
+    request_id = outgoing.get("request_id")
+    try:
+      request_id = self.request_tracker.validate_request_id(request_id)
+    except RequestTrackerError as exc:
+      return {
+          "request_id": request_id,
+          "request_state": "failed",
+          "success": False,
+          "error": {"code": "INVALID_REQUEST_ID", "message": str(exc)},
+      }
+    if not isinstance(operation, str) or not operation:
+      return {
+          "request_id": request_id,
+          "request_state": "failed",
+          "success": False,
+          "error": {"code": "INVALID_OPERATION", "message": "rfs_action is required"},
+      }
+
+    kind = f"rfs.{operation}"
+    previous = self.request_tracker.get(request_id)
+    if previous.get("state") == "not_found":
+      try:
+        self.request_tracker.register(request_id, kind)
+      except RequestTrackerError as exc:
+        return {
+            "request_id": request_id,
+            "request_state": "unknown",
+            "success": False,
+            "error": {"code": "REQUEST_TRACKER_ERROR", "message": str(exc)},
+        }
+    elif previous.get("state") == "unknown":
+      if not self.request_tracker.retry_unknown(request_id, kind):
+        return {
+            "request_id": request_id,
+            "request_state": "unknown",
+            "success": False,
+            "error": {"code": "REQUEST_RETRY_REJECTED", "message": "UNKNOWN request could not be re-armed"},
+        }
+    elif previous.get("state") != "pending":
+      cached = previous.get("result")
+      if isinstance(cached, dict):
+        return cached
+      return {
+          "request_id": request_id,
+          "request_state": previous.get("state", "unknown"),
+          "success": previous.get("state") in ("completed", "accepted"),
+          "error": previous.get("error"),
+      }
+    else:
+      # An existing caller already owns the active transport attempt.
+      return {
+          "request_id": request_id,
+          "request_state": "running",
+          "success": True,
+      }
+
+    wait_event = threading.Event()
+    req_id = None
+    with self.fs_pending_lock:
+      req_id = int(time.time() * 1000) & 0x7FFFFFFF
+      while req_id in self.fs_pending_requests:
+        req_id = (req_id + 1) & 0x7FFFFFFF
+      outgoing["action"] = "rfs"
+      outgoing["request_id"] = request_id
+      outgoing["req_id"] = req_id
+      self.fs_pending_requests[req_id] = {
+          "event": wait_event,
+          "response": None,
+          "request_id": request_id,
+      }
+
+    try:
+      compressed_payload = FSEngine.pack_payload(outgoing)
+      self.send_frame(FrameType.FS_REQUEST, compressed_payload)
+    except Exception as exc:
+      with self.fs_pending_lock:
+        self.fs_pending_requests.pop(req_id, None)
+      self.request_tracker.fail(
+          request_id, f"RFS request submission outcome is unknown: {exc}", state="unknown"
+      )
+      return {
+          "request_id": request_id,
+          "request_state": "unknown",
+          "success": False,
+          "error": {"code": "TRANSPORT_SUBMISSION_UNKNOWN", "message": str(exc)},
+      }
+
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    wait_event.wait(timeout=max(0.0, deadline - time.monotonic()))
+    with self.fs_pending_lock:
+      pending = self.fs_pending_requests.pop(req_id, None)
+    response = pending.get("response") if pending else None
+
+    if isinstance(response, dict) and response.get("request_state") == "running":
+      # Another same-UUID attempt may already be executing on B. The broker
+      # will publish its one durable terminal result through that attempt.
+      remaining = max(0.0, deadline - time.monotonic())
+      tracked = self.request_tracker.wait(request_id, remaining)
+      if tracked.get("state") == "pending":
+        self.request_tracker.fail(
+            request_id, "RFS response deadline elapsed; remote outcome is unknown",
+            state="unknown",
+        )
+      final = self.request_tracker.get(request_id)
+      if isinstance(final.get("result"), dict):
+        return final["result"]
+      return {
+          "request_id": request_id,
+          "request_state": final.get("state", "unknown"),
+          "success": False,
+          "error": final.get("error") or {
+              "code": "RFS_OUTCOME_UNKNOWN",
+              "message": "remote RFS result was not confirmed before timeout",
+          },
+      }
+
+    if response is None:
+      self.request_tracker.fail(
+          request_id, "RFS response deadline elapsed; remote outcome is unknown",
+          state="unknown",
+      )
+      return {
+          "request_id": request_id,
+          "request_state": "unknown",
+          "success": False,
+          "error": {
+              "code": "RFS_OUTCOME_UNKNOWN",
+              "message": "remote RFS result was not confirmed before timeout",
+          },
+      }
+    return response
+
   def abort_file_send(self):
     if self.is_sending_file:
       self.file_transfer_abort = True
@@ -1474,6 +1618,17 @@ class SerialWorker(threading.Thread):
     elif frame.frame_type == FrameType.FS_RESPONSE:
       try:
         resp_obj = FSEngine.unpack_payload(frame.payload)
+        logical_request_id = resp_obj.get("request_id")
+        response_state = {
+            "completed": "completed",
+            "failed": "failed",
+            "unknown": "unknown",
+            "running": None,
+        }.get(resp_obj.get("request_state"), None)
+        if logical_request_id and response_state is not None:
+          self.request_tracker.complete(
+              logical_request_id, resp_obj, state=response_state
+          )
         req_id = resp_obj.get("req_id")
         with self.fs_pending_lock:
           if req_id in self.fs_pending_requests:
@@ -1484,8 +1639,39 @@ class SerialWorker(threading.Thread):
         self.sig.sig_rx_log.emit("ERROR", f"FS Response 解码异常: {e}")
 
   def _handle_fs_request_worker(self, req_obj: Dict[str, Any]):
-    # 扩展支持探测远端安装的 Cadence 多版本列表
-    if req_obj.get("action") == "eda_versions":
+    # The root-aware RFS path is isolated from legacy absolute-path FSEngine.
+    if req_obj.get("action") == "rfs":
+      try:
+        service = getattr(self, "rfs_service", None)
+        if service is None:
+          service = RFSService()
+          self.rfs_service = service
+        result = dispatch_brokered_rfs_request(
+            req_obj, service, self.request_broker
+        )
+      except RFSException as exc:
+        result = {
+            "req_id": req_obj.get("req_id", 0),
+            "action": "rfs",
+            "request_id": req_obj.get("request_id"),
+            "request_state": "failed",
+            "success": False,
+            "error": exc.as_error(),
+        }
+      except Exception as exc:
+        result = {
+            "req_id": req_obj.get("req_id", 0),
+            "action": "rfs",
+            "request_id": req_obj.get("request_id"),
+            "request_state": "unknown",
+            "success": False,
+            "error": {
+                "code": "RFS_DISPATCH_UNKNOWN",
+                "message": str(exc),
+            },
+        }
+    # Legacy EDA discovery and GUI filesystem commands remain unchanged.
+    elif req_obj.get("action") == "eda_versions":
       installs = CadenceVersionManager.discover_installations()
       result = {
           "req_id": req_obj.get("req_id", 0),
