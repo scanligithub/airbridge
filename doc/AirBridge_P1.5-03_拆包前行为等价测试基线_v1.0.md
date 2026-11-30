@@ -3,7 +3,7 @@
 **基线代码：** `main@3f36d7007d215b29cc80fd2d0c7d151f93e180ce`  
 **基线分支：** `feature/p1.5-03-behavior-baseline`  
 **范围：** Phase 1.5 / P1.5-03  
-**性质：** 基于 GitHub 远端源码与现有测试定义建立的拆包前基线；本报告不声称已在本地、GitHub Actions 或 Host A/B 执行测试。
+**性质：** 基于 GitHub 远端源码与现有测试定义建立的拆包前基线；CI 结果按具体 workflow run 与被测 commit 分别归档，不将后续纯文档提交归因于此前代码测试。
 
 ## 1. 目标与边界
 
@@ -145,11 +145,18 @@ Python 版本矩阵按现有 workflow 保持：Runtime 双工模拟与 Agent Sec
 
 本报告核对的是 GitHub 远端 `main@3f36d7007d215b29cc80fd2d0c7d151f93e180ce` 的源码、测试文件、`AirBridge.spec` 与三个 workflow 定义。
 
-**本次更新后的执行状态（截至 commit `fec9584e3602bed1f0b3de0e326c9ea902585c6c`）：**
-- 已增加入口 STDIO 默认 runner 的干净子进程导入隔离测试；尚未取得该测试的 CI 执行结果；
-- 尚未在本会话本地运行上述 Python 测试；
-- 本次测试文件变更匹配 `build-airbridge-exe.yml` 的 paths，预期由 PR #34 触发 Windows EXE 构建与冻结 STDIO smoke；触发和结果待 GitHub Actions 确认；
-- 尚未构建新的 AirBridge.exe（由待执行的 CI 负责）；
-- 未执行 Host A/B 设备操作或实机验收。
+**PR #34 CI 执行证据：**
 
-因此本报告当前仍是“测试定义 + 导入隔离测试已补充、CI 结果待确认”的基线，不是“本次基线测试全部 PASS”的执行报告。
+1. **Windows EXE Build**：GitHub Actions Run [`46337240451`](https://github.com/scanligithub/airbridge/actions/runs/46337240451)，状态 `completed / success`。该 Run 的 `head_sha` 为 **`6889a0bd3a6880111a0745d702f9851b39966578`**，不是后续文档记录提交。Job `Build AirBridge.exe (Windows x64)` 的以下步骤全部成功：
+   - Compile AirBridge modules；
+   - Run unified entrypoint and existing MCP Gateway unit tests（包含新增的 `test_stdio_default_runner_does_not_import_qt_or_gui_modules`）；
+   - Build single-file AirBridge.exe；
+   - Verify frozen AirBridge.exe MCP STDIO over real pipes；
+   - Upload AirBridge.exe artifact。
+2. **构建产物**：Artifact `AirBridge-Windows-x64-827f8fba22e803ad5614e54af18c98246f41d49e`，Artifact ID `15340751789`，大小 61,575,834 bytes；GitHub 返回的 Artifact ZIP digest 为 `sha256:5507f61992d7235ebe7a11ab43eb80e7c0ffb215f7c07dc2c99db8fab3f21f60`。此 digest 是 Artifact ZIP 的摘要，不是从 ZIP 中独立计算的 `AirBridge.exe` 文件 SHA256。
+3. **Capture Process Inventory**：GitHub Actions Run [`46337240524`](https://github.com/scanligithub/airbridge/actions/runs/46337240524)，三个 job（Python 3.10 / 3.11 / 3.12）均为 `completed / success`。这是同一 PR 分支触发的独立 workflow，不属于 Windows EXE Build 的测试范围。
+4. **SHA 归因边界**：以上 Windows EXE Build 与冻结 STDIO smoke 的 PASS 只归属于代码/测试提交 `6889a0bd3a6880111a0745d702f9851b39966578`。本次追加的文档记录提交不会因此被描述为重新执行过 EXE 构建；纯 `doc/` 改动没有触发该 Windows EXE workflow。
+5. **未触发的工作流**：本次新增 `test/test_airbridge_entry.py` 的路径没有触发 Runtime Session CI 或 Agent Security workflow。两者继续沿用 P1-06 已归档的既有基线；不得把 Run `46337240451` 或 `46337240524` 解释为这两个 workflow 的重新验收。
+6. **环境边界**：本次没有在当前会话本地执行测试，也没有操作 Host A/B、修改设备配置或运行进程；CI 通过不等同于物理串口或双机实机验收。
+
+因此，PR #34 新增的入口导入隔离测试已由 Windows EXE Build 中的统一入口测试步骤实际执行并通过；冻结 EXE 构建、真实 OS pipes 上的冻结 STDIO smoke 和 Artifact 上传也均通过。Capture Process Inventory 的 Python 3.10 / 3.11 / 3.12 三个 job 均通过。上述结论严格限定于各自 Run 和被测提交，不扩展为 Host A/B 实机验收或 Runtime Session / Agent Security workflow 的新一轮 PASS。
