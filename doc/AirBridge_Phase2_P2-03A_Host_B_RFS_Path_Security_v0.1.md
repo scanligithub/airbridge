@@ -80,9 +80,13 @@ Root 字段为 root_id、path、enabled、allowed_ops、max_read_bytes、max_wri
   "req_id": 123456,
   "root_id": "workspace",
   "relative_path": "designs/board.txt",
-  "content_base64": "..."
+  "content_base64": "...",
+  "mode": "create",
+  "expected_version": null
 }
 ~~~
+
+传输 JSON 用 content_base64 表示 Provider 契约中的 bytes 内容；Provider 层仍按 bytes/str 的 content 语义映射，不把 Base64 作为 Provider 的业务内容类型。
 
 request_id 是跨重试保持不变的逻辑 UUID；req_id 是每次 FS 帧独立生成的整数 waiter 编号。Broker digest 仅包含白名单内的逻辑操作参数，排除 action/rfs_action/request_id/req_id/timeout 等关联和传输字段。同 UUID + 同 kind + 同逻辑 payload 返回原记录；payload 或 kind 不同则返回 REQUEST_ID_CONFLICT。省略的可选默认参数会在 Broker digest 前补成规范默认值，避免相同逻辑操作因显式/省略默认值而冲突。write 的 create 不覆盖已存在文件，overwrite/append 仅作用于已存在文件；提供 expected_version 时按 SHA-256 比对，不一致返回 VERSION_CONFLICT。
 
