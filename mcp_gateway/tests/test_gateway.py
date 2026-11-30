@@ -53,6 +53,18 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(200, {"state": "negotiated", "features": ["request.correlation"]})
         elif path == "/api/v1/eda/versions":
             self._send(200, {"success": True, "capture": ["17.2"]})
+        elif path == "/api/v1/artifact-staging/roots/upload":
+            self._send(200, {
+                "success": True,
+                "direction": "upload",
+                "roots": [{"local_root_id": "upload-root", "max_file_bytes": 1024}],
+            })
+        elif path == "/api/v1/artifact-staging/roots/download":
+            self._send(200, {
+                "success": True,
+                "direction": "download",
+                "roots": [{"local_root_id": "download-root", "max_file_bytes": 2048}],
+            })
         elif path.startswith("/api/v1/requests/"):
             request_id = unquote(path.rsplit("/", 1)[-1])
             self._send(200, {"request_id": request_id, "state": "completed", "result": {"success": True}})
@@ -384,6 +396,25 @@ class GatewayTests(unittest.TestCase):
         result = gateway.execute_eda(script="puts rejected")
         self.assertEqual(result["state"], "rate_limited")
         self.assertNotIn("request_id", result)
+
+    def test_artifact_staging_root_discovery_uses_fixed_read_only_endpoints(self):
+        upload = self.gateway.artifact_upload_roots()
+        download = self.gateway.artifact_download_roots()
+        self.assertEqual(upload["direction"], "upload")
+        self.assertEqual(download["direction"], "download")
+        self.assertEqual(
+            [item[1] for item in _State.requests],
+            [
+                "/api/v1/artifact-staging/roots/upload",
+                "/api/v1/artifact-staging/roots/download",
+            ],
+        )
+        self.assertEqual([item[0] for item in _State.requests], ["GET", "GET"])
+        self.assertEqual(
+            _State.authorization_headers,
+            ["Bearer test-agent-token", "Bearer test-agent-token"],
+        )
+        self.assertTrue(all(item[2] is None for item in _State.requests))
 
     def test_rfs_roots_uses_fixed_endpoint_and_caller_uuid(self):
         request_id = str(uuid.uuid4())
