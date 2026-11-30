@@ -1667,7 +1667,7 @@ class SerialWorker(threading.Thread):
             "success": False,
             "error": {
                 "code": "RFS_DISPATCH_UNKNOWN",
-                "message": str(exc),
+                "message": "remote RFS dispatch failed before a reliable result could be recorded",
             },
         }
     # Legacy EDA discovery and GUI filesystem commands remain unchanged.
