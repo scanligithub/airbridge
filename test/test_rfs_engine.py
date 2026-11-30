@@ -40,7 +40,12 @@ class RFSPathValidationTests(unittest.TestCase):
             "folder\\file.txt",
             "file.txt:stream",
             "CON",
+            "CONOUT$",
             "folder/NUL.txt",
+            "folder/NUL .txt",
+            "file*name.txt",
+            "file|name.txt",
+            ".__airbridge_rfs_reserved.tmp",
             "trailing.",
             "trailing ",
             "double//separator",
@@ -64,6 +69,12 @@ class RFSPathValidationTests(unittest.TestCase):
             RootRegistry([{**valid, "root_id": "../workspace"}])
         with self.assertRaises(RFSException):
             RootRegistry([{**valid, "path": r"C:\\airbridge-data\\..\\Windows"}])
+        with self.assertRaises(RFSException):
+            RootRegistry([{**valid, "path": r"D:/AirBridge/../Windows"}])
+        with self.assertRaises(RFSException):
+            RootRegistry([{**valid, "path": r"C:\\"}])
+        with self.assertRaises(RFSException):
+            RootRegistry([{**valid, "path": r"C:\\airbridge-data:stream"}])
         with self.assertRaises(RFSException):
             RootRegistry([{**valid, "allowed_ops": ["recursive_delete"]}])
         with self.assertRaises(RFSException):
@@ -189,7 +200,7 @@ class WindowsRFSHandleTests(unittest.TestCase):
         from rfs_engine import MAX_RFS_RESULT_BYTES
         # One byte per UTF-16 unit but three UTF-8 bytes after JSON encoding.
         for index in range(100):
-            name = f"{index:03d}-" + ("界" * 200)
+            name = f"{index:03d}-" + ("界" * 190)
             open(os.path.join(self.root_path, name), "wb").close()
 
         result = self.service.execute("list", {
