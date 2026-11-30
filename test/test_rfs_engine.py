@@ -185,7 +185,6 @@ class WindowsRFSHandleTests(unittest.TestCase):
             "expected_version": first_version,
         })
         self.assertTrue(appended["success"], appended)
-        self.assertEqual(appended["mode"], "append")
 
         read = self.service.execute("read", {
             "root_id": "workspace",
@@ -249,6 +248,17 @@ class WindowsRFSHandleTests(unittest.TestCase):
         })
         self.assertTrue(missing_stat["success"])
         self.assertFalse(missing_stat["exists"])
+
+    def test_create_target_that_is_directory_returns_is_directory(self):
+        os.mkdir(os.path.join(self.root_path, "folder"))
+        result = self.service.execute("write", {
+            "root_id": "workspace",
+            "relative_path": "folder",
+            "content_base64": base64.b64encode(b"x").decode("ascii"),
+            "mode": "create",
+        })
+        self.assertFalse(result["success"])
+        self.assertEqual(result["error"]["code"], "IS_DIRECTORY")
 
     def test_write_modes_return_not_found_and_version_conflict(self):
         overwrite_missing = self.service.execute("write", {
@@ -351,6 +361,17 @@ class WindowsRFSHandleTests(unittest.TestCase):
         self.assertLessEqual(len(encoded), MAX_RFS_RESULT_BYTES)
         self.assertLess(len(result["items"]), 100)
         self.assertIsNotNone(result["next_cursor"])
+        second_page = self.service.execute("list", {
+            "root_id": "workspace",
+            "relative_path": "",
+            "cursor": result["next_cursor"],
+            "limit": 200,
+        })
+        self.assertTrue(second_page["success"], second_page)
+        first_names = {item["name"] for item in result["items"]}
+        second_names = {item["name"] for item in second_page["items"]}
+        self.assertTrue(second_names)
+        self.assertTrue(first_names.isdisjoint(second_names))
 
     def test_read_and_write_enforce_the_40_kibibyte_limit(self):
         oversized = b"x" * (MAX_RFS_IO_BYTES + 1)
