@@ -77,6 +77,30 @@ class RequestTrackerTests(unittest.TestCase):
         self.assertEqual(result["state"], "unknown")
         self.assertEqual(result["error"], "serial link disconnected")
 
+    def test_unknown_request_can_be_explicitly_retried_with_same_uuid(self):
+        tracker = RequestTracker()
+        request_id = str(uuid.uuid4())
+        tracker.register(request_id, "rfs.read")
+        self.assertTrue(tracker.fail(request_id, "response timeout", state="unknown"))
+
+        self.assertTrue(tracker.retry_unknown(request_id, "rfs.read"))
+        self.assertEqual(tracker.get(request_id)["state"], "pending")
+        self.assertTrue(
+            tracker.complete(
+                request_id,
+                {"request_state": "completed", "success": True},
+            )
+        )
+        self.assertEqual(tracker.get(request_id)["state"], "completed")
+
+    def test_unknown_retry_rejects_mismatched_kind_and_terminal_failure(self):
+        tracker = RequestTracker()
+        request_id = str(uuid.uuid4())
+        tracker.register(request_id, "rfs.write")
+        self.assertTrue(tracker.fail(request_id, "known failure", state="failed"))
+        self.assertFalse(tracker.retry_unknown(request_id, "rfs.write"))
+        self.assertFalse(tracker.retry_unknown(request_id, "rfs.read"))
+
     def test_duplicate_and_invalid_request_ids_are_rejected(self):
         tracker = RequestTracker()
         request_id = str(uuid.uuid4())
