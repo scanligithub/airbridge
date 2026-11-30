@@ -17,6 +17,7 @@ M2.5 首版已明确改为本机 **STDIO-only** MCP 接入：Antigravity / OpenC
 | 文档 | 内容 | 状态 |
 |---|---|---|
 | [AirBridge 通用架构建设方案与实施计划 v1.0](AirBridge_通用架构建设方案与实施计划_v1.0.md) | 六阶段总体路线图、Core / Transport / Agent Host 边界、七态任务模型、可信权限裁剪、Artifact-RFS 控制面与数据面分离、分层验收 | 2026-11-30 项目阶段主基线 |
+| [AirBridge Phase 2 P2-01：Transport v1.1、RFS 与 Artifact-RFS 架构设计 v0.1](AirBridge_Phase2_P2-01_Transport_v1.1_RFS_Artifact-RFS_架构设计_v0.1.md) | TransportProvider 双层契约、七态/三态兼容、Host A/B 双端受控 Root、旧新 RFS 边界、Artifact-RFS、两级重连恢复、控制面/数据面分离及 P2-02–P2-05 验收边界 | **已审阅定稿（Phase 2 实施基线）**；架构决策 D-01–D-06 已确认；不代表功能已实现 |
 | [AirBridge 当前架构现状报告 2026-11-27](AirBridge_当前架构现状报告_20261127.md) | 以 main 提交 ed7140f 为基线的 Core、Runtime Session、Transport、RFS、任务、安全和 EDA 兼容路径现状 | 2026-11-27 只读源码盘点 |
 | [AirBridge 通用架构差距与风险清单 2026-11-27](AirBridge_通用架构差距与风险清单_20261127.md) | 通用架构风险编号、优先级、技术边界和风险关闭标准 | 2026-11-27 规划基线 |
 | [AirBridge Phase 1 / Phase 1.5 实施任务拆分 v1.0](AirBridge_Phase1_Phase1_5_实施任务拆分_v1.0.md) | P1-01–P1-06 交付状态、Phase 1 准出建议、airbridge_app.py 纯结构拆分 | 2026-11-30 近期实施基线 |
