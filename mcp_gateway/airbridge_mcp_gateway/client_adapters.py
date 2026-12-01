@@ -644,6 +644,41 @@ class _BaseAdapter:
         raise NotImplementedError
 
 
+def _legacy_executable_path(raw_path: Any, current_executable: str) -> str | None:
+    """Validate and normalize an explicit prior AirBridge.exe path.
+
+    A missing old binary is allowed as a *migration candidate* because the
+    user may have removed an earlier SHA-named build directory. This does not
+    establish ownership: callers must retain explicit migration confirmation.
+    """
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None
+    try:
+        supplied_path = Path(raw_path)
+        # Do not turn a relative path or '~' shorthand into an absolute path:
+        # migration candidates must contain an explicit absolute path.
+        if not supplied_path.is_absolute():
+            return None
+        if supplied_path.is_symlink() and not supplied_path.exists():
+            return None
+        if supplied_path.exists() and not supplied_path.is_file():
+            return None
+        old_path = supplied_path.expanduser().resolve(strict=False)
+        current_path = Path(current_executable).expanduser().resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+    if os.path.normcase(str(old_path)) == os.path.normcase(str(current_path)):
+        return None
+    if old_path.name.casefold() != "airbridge.exe":
+        return None
+    # Existing paths must resolve to ordinary files. A genuinely missing
+    # executable remains eligible for explicit user-confirmed migration.
+    if old_path.exists() and not old_path.is_file():
+        return None
+    return str(old_path)
+
+
 def _same_executable_path(command: Any, expected: str) -> bool:
     """Match the exact AirBridge binary, not merely another file named AirBridge.exe."""
     if not isinstance(command, str) or not command.strip():
@@ -734,21 +769,7 @@ class AntigravityAdapter(_BaseAdapter):
         disabled = config.get("disabled", False)
         if not isinstance(disabled, bool):
             return None
-        raw_path = config.get("command")
-        if not isinstance(raw_path, str) or not raw_path.strip():
-            return None
-        try:
-            old_path = Path(raw_path).expanduser().resolve(strict=True)
-            current_path = Path(self.executable).resolve()
-        except (OSError, RuntimeError, ValueError):
-            return None
-        if (
-            old_path == current_path
-            or old_path.name.casefold() != "airbridge.exe"
-            or not old_path.is_file()
-        ):
-            return None
-        return str(old_path)
+        return _legacy_executable_path(config.get("command"), self.executable)
 
     def inspect_migration_candidate(
         self, path: str | os.PathLike[str], agent_id: str
@@ -903,21 +924,7 @@ class OpenCodeAdapter(_BaseAdapter):
         disabled = config.get("disabled", False)
         if not isinstance(disabled, bool):
             return None
-        raw_path = command[0]
-        if not isinstance(raw_path, str) or not raw_path.strip():
-            return None
-        try:
-            old_path = Path(raw_path).expanduser().resolve(strict=True)
-            current_path = Path(self.executable).resolve()
-        except (OSError, RuntimeError, ValueError):
-            return None
-        if (
-            old_path == current_path
-            or old_path.name.casefold() != "airbridge.exe"
-            or not old_path.is_file()
-        ):
-            return None
-        return str(old_path)
+        return _legacy_executable_path(command[0], self.executable)
 
     def inspect_migration_candidate(
         self, path: str | os.PathLike[str], agent_id: str
