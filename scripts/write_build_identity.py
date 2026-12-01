@@ -7,7 +7,6 @@ import ast
 import re
 from datetime import datetime
 from pathlib import Path
-from typing import Iterable
 
 
 ROOT = Path(__file__).resolve().parents[1]
