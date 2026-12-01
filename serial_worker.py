@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from build_identity import evaluate_build_identity, get_build_identity
 from capture_tcl_bridge import CaptureTclAdapter
-from eda_engine import EDAExecutor
+from eda_engine import CadenceVersionManager, EDAExecutor
 from fs_engine import FSEngine
 from protocol import ABFPFrame, FrameParser, FrameType, MAX_PAYLOAD_LEN
 from request_broker import RequestBroker
