@@ -191,7 +191,7 @@ class BuildIdentityGenerationRegressionTests(unittest.TestCase):
             )
             self.assertEqual(
                 result.returncode, 0,
-                msg=f"stdout:\\n{result.stdout}\\nstderr:\\n{result.stderr}",
+                msg=f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}",
             )
 
             verification = subprocess.run(
@@ -232,7 +232,7 @@ assert evaluate_build_identity.__annotations__["return"] == "Dict[str, Any]"
             )
             self.assertEqual(
                 verification.returncode, 0,
-                msg=f"stdout:\\n{verification.stdout}\\nstderr:\\n{verification.stderr}",
+                msg=f"stdout:\n{verification.stdout}\nstderr:\n{verification.stderr}",
             )
 
     def test_writer_fails_closed_when_required_constant_is_missing(self):
@@ -241,7 +241,7 @@ assert evaluate_build_identity.__annotations__["return"] == "Dict[str, Any]"
             temp_root = Path(temp)
             (temp_root / "scripts").mkdir()
             source = (repository_root / "build_identity.py").read_text(encoding="utf-8")
-            source = source.replace('BUILD_PLATFORM = "unknown"\\n', "")
+            source = source.replace('BUILD_PLATFORM = "unknown"\n', "")
             identity_path = temp_root / "build_identity.py"
             identity_path.write_text(source, encoding="utf-8")
             original = identity_path.read_bytes()
