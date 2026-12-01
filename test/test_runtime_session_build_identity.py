@@ -199,6 +199,7 @@ class BuildIdentityGenerationRegressionTests(unittest.TestCase):
                     sys.executable,
                     "-c",
                     """
+from typing import Any, Dict
 from build_identity import (
     BUILD_COMMIT, BUILD_VERSION, BUILD_TIMESTAMP, BUILD_PLATFORM,
     get_build_identity, evaluate_build_identity, _is_verified_commit,
@@ -221,7 +222,7 @@ assert evaluate_build_identity(local, peer)["status"] == "mismatch"
 unknown = dict(local, build_commit="unknown")
 assert evaluate_build_identity(unknown, unknown)["status"] == "unverified"
 assert evaluate_build_identity(local, None)["status"] == "unverified"
-assert evaluate_build_identity.__annotations__["return"] == "Dict[str, Any]"
+assert evaluate_build_identity.__annotations__["return"] == Dict[str, Any]
 """,
                 ],
                 cwd=temp_root,
