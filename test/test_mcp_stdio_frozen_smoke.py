@@ -6,6 +6,7 @@ from contextlib import closing
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import threading
 import uuid
