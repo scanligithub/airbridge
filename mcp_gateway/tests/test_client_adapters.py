@@ -180,11 +180,15 @@ class ClientAdapterTests(unittest.TestCase):
         self.assertTrue(result.changed)
         self.assertEqual(Path(result.backup_path).read_bytes(), original)
 
-    def test_antigravity_migration_rejects_invalid_shape_missing_binary_and_enabled_type(self):
+    def test_antigravity_migration_rejects_invalid_shape_and_non_absolute_paths(self):
         path = self.root / "mcp_config.json"
         old_exe = self.root / "old" / "AirBridge.exe"
         old_exe.parent.mkdir(parents=True)
         old_exe.write_bytes(b"old exe")
+        wrong_name = self.root / "old" / "NotAirBridge.exe"
+        wrong_name.write_bytes(b"not AirBridge")
+        directory_named_exe = self.root / "directory" / "AirBridge.exe"
+        directory_named_exe.mkdir(parents=True)
         invalid_entries = [
             {
                 "command": str(old_exe.resolve()),
@@ -199,7 +203,25 @@ class ClientAdapterTests(unittest.TestCase):
                 "disabled": True,
             },
             {
-                "command": str(self.root / "missing" / "AirBridge.exe"),
+                "command": "AirBridge.exe",
+                "args": ["mcp", "stdio"],
+                "env": {"AIRBRIDGE_AGENT_ID": "antigravity"},
+                "disabled": True,
+            },
+            {
+                "command": str(Path("relative") / "AirBridge.exe"),
+                "args": ["mcp", "stdio"],
+                "env": {"AIRBRIDGE_AGENT_ID": "antigravity"},
+                "disabled": True,
+            },
+            {
+                "command": str(wrong_name.resolve()),
+                "args": ["mcp", "stdio"],
+                "env": {"AIRBRIDGE_AGENT_ID": "antigravity"},
+                "disabled": True,
+            },
+            {
+                "command": str(directory_named_exe.resolve()),
                 "args": ["mcp", "stdio"],
                 "env": {"AIRBRIDGE_AGENT_ID": "antigravity"},
                 "disabled": True,
@@ -216,12 +238,75 @@ class ClientAdapterTests(unittest.TestCase):
                 "mcpServers": {"airbridge-antigravity": entry}
             }), encoding="utf-8")
             original = path.read_bytes()
+            status = self.antigravity.inspect(path, "antigravity")
+            self.assertTrue(status.present)
+            self.assertFalse(status.owned)
             self.assertIsNone(
                 self.antigravity.inspect_migration_candidate(path, "antigravity")
             )
             with self.assertRaises(AdapterConflictError):
+                self.antigravity.install_or_update(path, "antigravity", enabled=False)
+            with self.assertRaises(AdapterConflictError):
+                self.antigravity.remove_owned(path, "antigravity")
+            with self.assertRaises(AdapterConflictError):
                 self.antigravity.migrate_legacy(path, "antigravity", enabled=False)
             self.assertEqual(path.read_bytes(), original)
+
+    def test_antigravity_explicitly_migrates_when_legacy_executable_is_missing(self):
+        path = self.root / "mcp_config.json"
+        old_exe = self.root / "removed-build" / "AirBridge.exe"
+        old_exe.parent.mkdir(parents=True)
+        old_exe.write_bytes(b"old AirBridge build")
+        old_path = str(old_exe.resolve())
+        original = f'''{{
+  // keep unrelated Antigravity configuration
+  "mcpServers": {{
+    "airbridge-antigravity": {{
+      "command": {json.dumps(old_path)},
+      "args": ["mcp", "stdio"],
+      "env": {{ "AIRBRIDGE_AGENT_ID": "antigravity" }},
+      "operatorMetadata": {{ "note": "preserve me" }}
+    }},
+    "other-server": {{ "command": "other.exe" }}
+  }}
+}}
+'''
+        path.write_text(original, encoding="utf-8")
+        original_bytes = path.read_bytes()
+        old_exe.unlink()
+
+        status = self.antigravity.inspect(path, "antigravity")
+        self.assertTrue(status.present)
+        self.assertFalse(status.owned)
+        self.assertIsNone(status.enabled)
+        self.assertEqual(
+            self.antigravity.inspect_migration_candidate(path, "antigravity"),
+            old_path,
+        )
+        with self.assertRaises(AdapterConflictError):
+            self.antigravity.install_or_update(path, "antigravity", enabled=True)
+        with self.assertRaises(AdapterConflictError):
+            self.antigravity.remove_owned(path, "antigravity")
+        self.assertEqual(path.read_bytes(), original_bytes)
+
+        result = self.antigravity.migrate_legacy(path, "antigravity", enabled=True)
+
+        payload = self.read_jsonc(path)
+        entry = payload["mcpServers"]["airbridge-antigravity"]
+        self.assertEqual(entry["command"], str(self.exe.resolve()))
+        self.assertEqual(entry["args"], ["mcp", "stdio"])
+        self.assertEqual(entry["env"], {"AIRBRIDGE_AGENT_ID": "antigravity"})
+        self.assertFalse(entry["disabled"])
+        self.assertEqual(entry["operatorMetadata"], {"note": "preserve me"})
+        self.assertIn("// keep unrelated Antigravity configuration", path.read_text(encoding="utf-8"))
+        self.assertIn("other-server", payload["mcpServers"])
+        self.assertTrue(result.changed)
+        self.assertTrue(result.enabled)
+        self.assertIsNotNone(result.backup_path)
+        self.assertEqual(Path(result.backup_path).read_bytes(), original_bytes)
+        migrated = self.antigravity.inspect(path, "antigravity")
+        self.assertTrue(migrated.owned)
+        self.assertTrue(migrated.enabled)
 
     def test_opencode_other_airbridge_binary_path_is_not_owned(self):
         path = self.root / "opencode.json"
@@ -274,12 +359,19 @@ class ClientAdapterTests(unittest.TestCase):
 }}
 '''
         path.write_text(original, encoding="utf-8")
+        original_bytes = path.read_bytes()
+        old_exe.unlink()
 
         candidate = self.opencode.inspect_migration_candidate(path, "opencode")
         self.assertEqual(candidate, str(old_exe.resolve()))
         before = self.opencode.inspect(path, "opencode")
         self.assertTrue(before.present)
         self.assertFalse(before.owned)
+        with self.assertRaises(AdapterConflictError):
+            self.opencode.install_or_update(path, "opencode", enabled=True)
+        with self.assertRaises(AdapterConflictError):
+            self.opencode.remove_owned(path, "opencode")
+        self.assertEqual(path.read_bytes(), original_bytes)
 
         result = self.opencode.migrate_legacy(path, "opencode", enabled=True)
 
@@ -303,11 +395,15 @@ class ClientAdapterTests(unittest.TestCase):
         self.assertTrue(after.owned)
         self.assertTrue(after.enabled)
 
-    def test_opencode_migration_candidate_rejects_unrecognized_or_missing_binary(self):
+    def test_opencode_migration_candidate_rejects_unrecognized_shapes_and_paths(self):
         path = self.root / "opencode.json"
         old_exe = self.root / "old" / "AirBridge.exe"
         old_exe.parent.mkdir(parents=True)
         old_exe.write_bytes(b"old exe")
+        wrong_name = self.root / "old" / "NotAirBridge.exe"
+        wrong_name.write_bytes(b"not AirBridge")
+        directory_named_exe = self.root / "directory" / "AirBridge.exe"
+        directory_named_exe.mkdir(parents=True)
         invalid_entries = [
             {
                 "type": "local",
@@ -322,10 +418,40 @@ class ClientAdapterTests(unittest.TestCase):
                 "disabled": True,
             },
             {
-                "type": "local",
-                "command": [str(self.root / "missing" / "AirBridge.exe"), "mcp", "stdio"],
+                "type": "remote",
+                "command": [str(old_exe.resolve()), "mcp", "stdio"],
                 "environment": {"AIRBRIDGE_AGENT_ID": "opencode"},
                 "disabled": True,
+            },
+            {
+                "type": "local",
+                "command": ["AirBridge.exe", "mcp", "stdio"],
+                "environment": {"AIRBRIDGE_AGENT_ID": "opencode"},
+                "disabled": True,
+            },
+            {
+                "type": "local",
+                "command": [str(Path("relative") / "AirBridge.exe"), "mcp", "stdio"],
+                "environment": {"AIRBRIDGE_AGENT_ID": "opencode"},
+                "disabled": True,
+            },
+            {
+                "type": "local",
+                "command": [str(wrong_name.resolve()), "mcp", "stdio"],
+                "environment": {"AIRBRIDGE_AGENT_ID": "opencode"},
+                "disabled": True,
+            },
+            {
+                "type": "local",
+                "command": [str(directory_named_exe.resolve()), "mcp", "stdio"],
+                "environment": {"AIRBRIDGE_AGENT_ID": "opencode"},
+                "disabled": True,
+            },
+            {
+                "type": "local",
+                "command": [str(old_exe.resolve()), "mcp", "stdio"],
+                "environment": {"AIRBRIDGE_AGENT_ID": "opencode"},
+                "disabled": "true",
             },
         ]
         for entry in invalid_entries:
@@ -333,9 +459,16 @@ class ClientAdapterTests(unittest.TestCase):
                 "mcp": {"servers": {"airbridge-opencode": entry}}
             }), encoding="utf-8")
             original = path.read_bytes()
+            status = self.opencode.inspect(path, "opencode")
+            self.assertTrue(status.present)
+            self.assertFalse(status.owned)
             self.assertIsNone(
                 self.opencode.inspect_migration_candidate(path, "opencode")
             )
+            with self.assertRaises(AdapterConflictError):
+                self.opencode.install_or_update(path, "opencode", enabled=False)
+            with self.assertRaises(AdapterConflictError):
+                self.opencode.remove_owned(path, "opencode")
             with self.assertRaises(AdapterConflictError):
                 self.opencode.migrate_legacy(path, "opencode", enabled=False)
             self.assertEqual(path.read_bytes(), original)
