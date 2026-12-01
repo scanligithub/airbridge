@@ -350,7 +350,6 @@ class ClientAdapterTests(unittest.TestCase):
         "type": "local",
         "command": [{json.dumps(str(old_exe.resolve()))}, "mcp", "stdio"],
         "environment": {{ "AIRBRIDGE_AGENT_ID": "opencode" }},
-        "disabled": true,
         "operatorMetadata": {{ "note": "keep this field" }}
       }},
       "other-server": {{ "type": "local", "command": ["other.exe"] }}
