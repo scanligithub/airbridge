@@ -953,9 +953,9 @@ class OpenCodeAdapter(_BaseAdapter):
     ) -> AdapterResult:
         """Explicitly migrate one verified-shape legacy entry to this EXE.
 
-        The prior binary must still exist and the dedicated entry must match
-        OpenCode's local STDIO schema and this Agent ID. The caller is
-        responsible for obtaining explicit user confirmation first.
+        The prior binary may have been removed; the dedicated entry must
+        still match OpenCode's local STDIO schema and this Agent ID. The
+        caller is responsible for obtaining explicit user confirmation first.
         """
         normalized_id = _validate_agent_id(agent_id)
         if not isinstance(enabled, bool):
