@@ -5,12 +5,29 @@ import subprocess
 import sys
 import textwrap
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from airbridge_entry import main
 
 
 class AirBridgeEntryPointTests(unittest.TestCase):
+
+    def test_frozen_import_smoke_mode_dispatches_without_opening_gui(self):
+        with patch("airbridge_entry._run_frozen_import_smoke", return_value=0) as smoke:
+            result = main(
+                ["--airbridge-frozen-import-smoke"],
+                gui_runner=lambda: self.fail("GUI runner must not be called"),
+            )
+        self.assertEqual(result, 0)
+        smoke.assert_called_once_with()
+
+    def test_frozen_import_smoke_mode_rejects_extra_arguments(self):
+        with patch("airbridge_entry._run_frozen_import_smoke") as smoke:
+            result = main(["--airbridge-frozen-import-smoke", "unexpected"])
+        self.assertEqual(result, 2)
+        smoke.assert_not_called()
+
     def test_stdio_mode_dispatches_without_starting_gui(self):
         calls: list[str] = []
 
