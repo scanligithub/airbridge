@@ -1592,13 +1592,30 @@ class SerialWorker(threading.Thread):
         pass
 
     elif frame.frame_type == FrameType.FS_REQUEST:
+      self.sig.sig_rx_log.emit(
+          "INFO",
+          f"收到完整 FS_REQUEST 帧: seq={frame.seq} payload_bytes={len(frame.payload)}",
+      )
       try:
         req_obj = FSEngine.unpack_payload(frame.payload)
+        self.sig.sig_rx_log.emit(
+            "INFO",
+            "FS_REQUEST 解包成功: "
+            f"action={req_obj.get('action', 'unknown')} "
+            f"req_id={req_obj.get('req_id', 'unknown')} "
+            f"payload_bytes={len(frame.payload)}",
+        )
         threading.Thread(
             target=self._handle_fs_request_worker, args=(req_obj,), daemon=True
         ).start()
+        self.sig.sig_rx_log.emit(
+            "INFO",
+            "FS_REQUEST 处理线程已启动: "
+            f"action={req_obj.get('action', 'unknown')} "
+            f"req_id={req_obj.get('req_id', 'unknown')}",
+        )
       except Exception as e:
-        self.sig.sig_rx_log.emit("ERROR", f"FS Request 解码异常: {e}")
+        self.sig.sig_rx_log.emit("ERROR", f"FS Request 解码/分发异常: {type(e).__name__}")
 
     elif frame.frame_type == FrameType.FS_RESPONSE:
       try:
@@ -1637,8 +1654,15 @@ class SerialWorker(threading.Thread):
         self.sig.sig_rx_log.emit("ERROR", f"FS Response 解码异常: {e}")
 
   def _handle_fs_request_worker(self, req_obj: Dict[str, Any]):
+    action = req_obj.get("action", "unknown")
+    req_id = req_obj.get("req_id", "unknown")
+    self.sig.sig_rx_log.emit(
+        "INFO",
+        f"FS_REQUEST 后台处理开始: action={action} req_id={req_id}",
+    )
+
     # The root-aware RFS path is isolated from legacy absolute-path FSEngine.
-    if req_obj.get("action") == "rfs":
+    if action == "rfs":
       try:
         service = getattr(self, "rfs_service", None)
         if service is None:
@@ -1669,8 +1693,33 @@ class SerialWorker(threading.Thread):
             },
         }
     # Legacy EDA discovery and GUI filesystem commands remain unchanged.
-    elif req_obj.get("action") == "eda_versions":
-      installs = CadenceVersionManager.discover_installations()
+    elif action == "eda_versions":
+      started_at = time.monotonic()
+      self.sig.sig_rx_log.emit(
+          "INFO",
+          f"开始 Cadence 版本扫描: action={action} req_id={req_id}",
+      )
+      try:
+        installs = CadenceVersionManager.discover_installations()
+      except Exception as exc:
+        elapsed_ms = int((time.monotonic() - started_at) * 1000)
+        self.sig.sig_rx_log.emit(
+            "ERROR",
+            "Cadence 版本扫描异常: "
+            f"req_id={req_id} elapsed_ms={elapsed_ms} "
+            f"exception={type(exc).__name__}",
+        )
+        raise
+      elapsed_ms = int((time.monotonic() - started_at) * 1000)
+      install_count = (
+          len(installs) if isinstance(installs, (list, tuple, dict)) else "unknown"
+      )
+      self.sig.sig_rx_log.emit(
+          "INFO",
+          "Cadence 版本扫描完成: "
+          f"req_id={req_id} elapsed_ms={elapsed_ms} "
+          f"installation_count={install_count}",
+      )
       result = {
           "req_id": req_obj.get("req_id", 0),
           "action": "eda_versions",
@@ -1679,8 +1728,36 @@ class SerialWorker(threading.Thread):
       }
     else:
       result = FSEngine.dispatch(req_obj)
-    compressed_resp = FSEngine.pack_payload(result)
-    self.send_frame(FrameType.FS_RESPONSE, compressed_resp)
+
+    try:
+      compressed_resp = FSEngine.pack_payload(result)
+    except Exception as exc:
+      self.sig.sig_rx_log.emit(
+          "ERROR",
+          "FS_RESPONSE 打包异常: "
+          f"action={action} req_id={req_id} exception={type(exc).__name__}",
+      )
+      raise
+
+    self.sig.sig_rx_log.emit(
+        "INFO",
+        "FS_RESPONSE 打包完成: "
+        f"action={action} req_id={req_id} payload_bytes={len(compressed_resp)}",
+    )
+    try:
+      self.send_frame(FrameType.FS_RESPONSE, compressed_resp)
+    except Exception as exc:
+      self.sig.sig_rx_log.emit(
+          "ERROR",
+          "FS_RESPONSE 入队异常: "
+          f"action={action} req_id={req_id} exception={type(exc).__name__}",
+      )
+      raise
+    self.sig.sig_rx_log.emit(
+        "INFO",
+        "FS_RESPONSE 已进入发送队列: "
+        f"action={action} req_id={req_id} payload_bytes={len(compressed_resp)}",
+    )
 
   def _ensure_runtime_registry(self):
     """Return the local generic registry, including for lightweight test workers."""
