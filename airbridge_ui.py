@@ -1272,9 +1272,15 @@ class AirBridgeMainWindow(QMainWindow):
 
     migration_notice = ""
     if migration_path:
+      old_binary_note = (
+          "旧路径当前不存在于磁盘。"
+          if not Path(migration_path).is_file()
+          else "旧程序文件仍存在于磁盘。"
+      )
       migration_notice = (
           "\n\n检测到旧版 AirBridge Adapter 候选："
           f"\n旧程序：{migration_path}"
+          f"\n旧程序状态：{old_binary_note}"
           f"\n新程序：{adapter.executable}"
           "\n\n仅凭配置结构不能证明旧程序来源。请确认该路径确实是此前安装的 AirBridge.exe。"
           "确认后将先备份配置，再只更新 AirBridge command 路径和 disabled 状态。"
