@@ -6,6 +6,7 @@ from contextlib import closing
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import threading
 import uuid
@@ -587,6 +588,29 @@ def exercise_custom_transport_client(
         client.close()
 
 
+
+def exercise_frozen_gui_import_path(executable: Path) -> None:
+    # The dedicated hidden mode imports the same modules as the GUI startup
+    # path, but exits before creating a window or touching serial hardware.
+    with TemporaryDirectory(prefix="airbridge-frozen-gui-import-") as temp:
+        child_env = os.environ.copy()
+        child_env["LOCALAPPDATA"] = temp
+        result = subprocess.run(
+            [str(executable.resolve()), "--airbridge-frozen-import-smoke"],
+            env=child_env,
+            capture_output=True,
+            text=True,
+            timeout=45,
+            check=False,
+        )
+    if result.returncode != 0:
+        raise AssertionError(
+            "Frozen AirBridge.exe GUI dependency import smoke failed: "
+            f"exit={result.returncode}, stdout={result.stdout!r}, "
+            f"stderr={result.stderr!r}"
+        )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--exe", required=True, type=Path)
@@ -596,7 +620,10 @@ def main() -> int:
     if not executable.is_file():
         raise FileNotFoundError(f"Frozen executable not found: {executable}")
     if os.name != "nt":
-        raise RuntimeError("This frozen STDIO smoke test must run on Windows")
+        raise RuntimeError("This frozen smoke test must run on Windows")
+
+    exercise_frozen_gui_import_path(executable)
+    print("Frozen AirBridge.exe GUI dependency import path: PASS")
 
     agent_id = f"ci-stdio-smoke-{uuid.uuid4().hex[:8]}"
     store = WindowsCredentialStore()

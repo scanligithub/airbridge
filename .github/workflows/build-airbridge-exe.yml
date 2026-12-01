@@ -144,6 +144,9 @@ jobs:
           $buildTimestamp = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss'Z'")
           python scripts/write_build_identity.py --commit "${{ github.sha }}" --timestamp $buildTimestamp --platform windows-x64
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:QT_QPA_PLATFORM = "offscreen"
+          python -c "from build_identity import evaluate_build_identity, get_build_identity; import http_api, serial_worker, airbridge_app; assert callable(evaluate_build_identity) and callable(get_build_identity); print('Post-generation build_identity/http_api/serial_worker/airbridge_app imports: PASS')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m PyInstaller --clean --noconfirm AirBridge.spec
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $exe = "dist/AirBridge.exe"

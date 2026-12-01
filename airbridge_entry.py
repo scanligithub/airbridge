@@ -38,6 +38,24 @@ def _run_stdio() -> int:
     return int(result or 0)
 
 
+
+def _run_frozen_import_smoke() -> int:
+    """Import the complete desktop dependency chain without opening a window."""
+    try:
+        from build_identity import evaluate_build_identity, get_build_identity
+        import http_api
+        import serial_worker
+        import airbridge_app
+
+        if not callable(evaluate_build_identity) or not callable(get_build_identity):
+            return 3
+        if not all((http_api, serial_worker, airbridge_app)):
+            return 3
+    except Exception:
+        return 3
+    return 0
+
+
 def _run_gui() -> int:
     # Keep Qt and the large AirBridge desktop module out of the MCP process.
     from airbridge_app import run_gui
@@ -55,6 +73,11 @@ def main(
     """Dispatch the explicit MCP command or preserve the existing GUI default."""
     args = list(sys.argv[1:] if argv is None else argv)
     error_stream = stderr if stderr is not None else sys.stderr
+
+    if args and args[0] == "--airbridge-frozen-import-smoke":
+        if len(args) != 1:
+            return 2
+        return _run_frozen_import_smoke()
 
     if args[:2] == ["mcp", "stdio"]:
         if len(args) != 2:

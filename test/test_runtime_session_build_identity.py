@@ -1,6 +1,11 @@
 """Tests for backward-compatible Runtime Session build identity."""
 
+import shutil
+import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 from protocol import FrameType
 from build_identity import evaluate_build_identity
@@ -152,6 +157,117 @@ class RuntimeSessionBuildIdentityTests(unittest.TestCase):
         result = evaluate_build_identity(VALID_IDENTITY, peer)
         self.assertEqual(result["status"], "match")
         self.assertEqual(result["differences"], ["build_version", "build_platform"])
+
+
+
+class BuildIdentityGenerationRegressionTests(unittest.TestCase):
+    def test_writer_preserves_api_and_updates_only_build_constants(self):
+        repository_root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory(prefix="airbridge-build-identity-") as temp:
+            temp_root = Path(temp)
+            (temp_root / "scripts").mkdir()
+            shutil.copy2(repository_root / "build_identity.py", temp_root / "build_identity.py")
+            shutil.copy2(
+                repository_root / "scripts" / "write_build_identity.py",
+                temp_root / "scripts" / "write_build_identity.py",
+            )
+
+            commit = "c" * 40
+            timestamp = "2026-12-01T08:30:00Z"
+            platform = "windows-x64"
+            writer = temp_root / "scripts" / "write_build_identity.py"
+            result = subprocess.run(
+                [
+                    sys.executable, str(writer),
+                    "--commit", commit,
+                    "--timestamp", timestamp,
+                    "--platform", platform,
+                ],
+                cwd=temp_root,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(
+                result.returncode, 0,
+                msg=f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+            )
+
+            verification = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    """
+from typing import Any, Dict
+from build_identity import (
+    BUILD_COMMIT, BUILD_VERSION, BUILD_TIMESTAMP, BUILD_PLATFORM,
+    get_build_identity, evaluate_build_identity, _is_verified_commit,
+)
+assert BUILD_COMMIT == "cccccccccccccccccccccccccccccccccccccccc"
+assert BUILD_VERSION == "airbridge-v2.4"
+assert BUILD_TIMESTAMP == "2026-12-01T08:30:00Z"
+assert BUILD_PLATFORM == "windows-x64"
+assert _is_verified_commit(BUILD_COMMIT)
+assert get_build_identity() == {
+    "build_commit": BUILD_COMMIT,
+    "build_version": BUILD_VERSION,
+    "build_timestamp": BUILD_TIMESTAMP,
+    "build_platform": BUILD_PLATFORM,
+}
+local = get_build_identity()
+assert evaluate_build_identity(local, dict(local))["status"] == "match"
+peer = dict(local, build_commit="dddddddddddddddddddddddddddddddddddddddd")
+assert evaluate_build_identity(local, peer)["status"] == "mismatch"
+unknown = dict(local, build_commit="unknown")
+assert evaluate_build_identity(unknown, unknown)["status"] == "unverified"
+assert evaluate_build_identity(local, None)["status"] == "unverified"
+assert evaluate_build_identity.__annotations__["return"] == Dict[str, Any]
+""",
+                ],
+                cwd=temp_root,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(
+                verification.returncode, 0,
+                msg=f"stdout:\n{verification.stdout}\nstderr:\n{verification.stderr}",
+            )
+
+    def test_writer_fails_closed_when_required_constant_is_missing(self):
+        repository_root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory(prefix="airbridge-build-identity-invalid-") as temp:
+            temp_root = Path(temp)
+            (temp_root / "scripts").mkdir()
+            source = (repository_root / "build_identity.py").read_text(encoding="utf-8")
+            source = source.replace('BUILD_PLATFORM = "unknown"\n', "")
+            identity_path = temp_root / "build_identity.py"
+            identity_path.write_text(source, encoding="utf-8")
+            original = identity_path.read_bytes()
+            shutil.copy2(
+                repository_root / "scripts" / "write_build_identity.py",
+                temp_root / "scripts" / "write_build_identity.py",
+            )
+
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(temp_root / "scripts" / "write_build_identity.py"),
+                    "--commit", "c" * 40,
+                    "--timestamp", "2026-12-01T08:30:00Z",
+                    "--platform", "windows-x64",
+                ],
+                cwd=temp_root,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("BUILD_PLATFORM", result.stderr)
+            self.assertEqual(identity_path.read_bytes(), original)
 
 
 if __name__ == "__main__":
