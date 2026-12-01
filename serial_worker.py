@@ -1594,7 +1594,7 @@ class SerialWorker(threading.Thread):
     elif frame.frame_type == FrameType.FS_REQUEST:
       self.sig.sig_rx_log.emit(
           "INFO",
-          f"收到完整 FS_REQUEST 帧: seq={frame.seq} payload_bytes={len(frame.payload)}",
+          f"收到完整 FS_REQUEST 帧: seq={frame.seq_id} payload_bytes={len(frame.payload)}",
       )
       try:
         req_obj = FSEngine.unpack_payload(frame.payload)
