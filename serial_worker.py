@@ -235,6 +235,11 @@ class SerialWorker(threading.Thread):
           self._shutdown_condition.notify_all()
 
     with self._shutdown_condition:
+      # Reap completed task Thread objects opportunistically during normal
+      # operation; Drain performs the definitive join before shutdown.
+      for completed_thread in tuple(self._background_threads):
+        if not completed_thread.is_alive():
+          self._background_threads.discard(completed_thread)
       if self.shutting_down:
         return None
       thread = threading.Thread(
