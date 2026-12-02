@@ -144,6 +144,28 @@ class SerialWorkerShutdownRegressionTests(unittest.TestCase):
             self.assertTrue(worker._shutdown_condition.acquire(timeout=0.1))
             worker._shutdown_condition.release()
 
+    def test_shutdown_aborts_incomplete_rx_without_waiting_for_file_end(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_path = os.path.join(temp_dir, "_temp_incomplete.bin")
+            handle = open(temp_path, "wb")
+            worker = _worker_with_port(_FakePort())
+            worker.rx_file_handle = handle
+            worker.rx_target_dir = temp_dir
+            worker.rx_file_name = "incomplete.bin"
+            worker.session_pending_handshakes = {}
+            worker.session_negotiation_operation = None
+            worker.session_auto_negotiation_generation = None
+            worker.session_peer_status = {"state": "disconnected"}
+            worker._new_session_peer_status = lambda state, **kwargs: {"state": state}
+
+            worker.start()
+            worker.begin_shutdown()
+            self.assertTrue(worker.wait_for_idle(timeout=1.0))
+            self.assertTrue(handle.closed)
+            self.assertFalse(os.path.exists(temp_path))
+            self.assertTrue(worker.stop(timeout=1.0))
+            self.assertFalse(worker.is_alive())
+
 
 if __name__ == "__main__":
     unittest.main()
