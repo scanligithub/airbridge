@@ -177,6 +177,8 @@ class SerialWorker(threading.Thread):
         "_rx_shutdown_abort_requested": False,
         "_tx_dropped_on_shutdown": 0,
         "rx_file_handle": None,
+        "fs_pending_lock": threading.Lock(),
+        "fs_pending_requests": {},
         "tx_high_queue": queue.Queue(),
         "tx_low_queue": queue.Queue(),
         "lock": threading.Lock(),
@@ -280,6 +282,28 @@ class SerialWorker(threading.Thread):
 
     self.abort_file_send(force=True)
 
+    # Wake synchronous outbound FS/RFS callers. Their remote outcome is no
+    # longer guaranteed once shutdown starts, so settle them as UNKNOWN and
+    # let their own finally paths remove the pending correlation entries.
+    pending_lock = getattr(self, "fs_pending_lock", None)
+    if pending_lock is not None:
+      with pending_lock:
+        for pending in getattr(self, "fs_pending_requests", {}).values():
+          if pending.get("response") is None:
+            pending["response"] = {
+                "success": False,
+                "request_state": "unknown",
+                "error": {
+                    "code": "TRANSPORT_OUTCOME_UNKNOWN",
+                    "message": "SerialWorker shutdown began before the remote response was confirmed",
+                },
+            }
+          pending["event"].set()
+    tracker = getattr(self, "request_tracker", None)
+    fail_pending = getattr(tracker, "fail_all_pending", None)
+    if callable(fail_pending):
+      fail_pending("SerialWorker shutdown began before the remote outcome was confirmed")
+
     # Wake a registered auto-negotiation waiter so its task can exit.
     with self.session_protocol_lock:
       now = time.monotonic()
@@ -326,10 +350,17 @@ class SerialWorker(threading.Thread):
       threads_to_join = []
       with self._shutdown_condition:
         producers_idle = self._active_background_tasks == 0
+        pending_lock = getattr(self, "fs_pending_lock", None)
+        if pending_lock is None:
+          outbound_idle = True
+        else:
+          with pending_lock:
+            outbound_idle = not getattr(self, "fs_pending_requests", {})
+        operations_idle = producers_idle and outbound_idle
         if producers_idle and self._background_threads:
           threads_to_join = list(self._background_threads)
 
-        tasks_idle = producers_idle and not self._background_threads
+        tasks_idle = operations_idle and not self._background_threads
         tx_idle = (
             self.tx_high_queue.empty()
             and self.tx_low_queue.empty()
@@ -346,7 +377,7 @@ class SerialWorker(threading.Thread):
         worker_started = bool(started_event and started_event.is_set())
         if (
             self.shutting_down
-            and producers_idle
+            and operations_idle
             and (not self.is_serial_connected() or not worker_started)
         ):
           for pending_queue in (self.tx_high_queue, self.tx_low_queue):
