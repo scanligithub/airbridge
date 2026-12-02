@@ -229,7 +229,8 @@ class SerialWorker(threading.Thread):
       finally:
         with self._shutdown_condition:
           if current in self._background_threads:
-            self._background_threads.remove(current)
+            # Keep the Thread object registered until a Drain waiter joins it;
+            # decrementing here alone would expose a tiny still-alive window.
             self._active_background_tasks = max(0, self._active_background_tasks - 1)
           self._shutdown_condition.notify_all()
 
@@ -307,12 +308,17 @@ class SerialWorker(threading.Thread):
     return changed
 
   def wait_for_idle(self, timeout: Optional[float] = None) -> bool:
-    """Wait for registered tasks, active writes, TX queues, and RX file state."""
+    """Wait for registered tasks to exit, TX to settle, and RX state to close."""
     self._ensure_shutdown_state()
     deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
-    with self._shutdown_condition:
-      while True:
-        tasks_idle = self._active_background_tasks == 0 and not self._background_threads
+    while True:
+      threads_to_join = []
+      with self._shutdown_condition:
+        producers_idle = self._active_background_tasks == 0
+        if producers_idle and self._background_threads:
+          threads_to_join = list(self._background_threads)
+
+        tasks_idle = producers_idle and not self._background_threads
         tx_idle = (
             self.tx_high_queue.empty()
             and self.tx_low_queue.empty()
@@ -329,7 +335,7 @@ class SerialWorker(threading.Thread):
         worker_started = bool(started_event and started_event.is_set())
         if (
             self.shutting_down
-            and tasks_idle
+            and producers_idle
             and (not self.is_serial_connected() or not worker_started)
         ):
           for pending_queue in (self.tx_high_queue, self.tx_low_queue):
@@ -340,15 +346,33 @@ class SerialWorker(threading.Thread):
               except queue.Empty:
                 break
           tx_idle = self._tx_inflight == 0
+
         if tasks_idle and tx_idle and rx_idle:
           return True
-        if deadline is not None:
-          remaining = deadline - time.monotonic()
-          if remaining <= 0:
-            return False
-          self._shutdown_condition.wait(timeout=remaining)
-        else:
-          self._shutdown_condition.wait()
+
+        if not threads_to_join:
+          if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+              return False
+            self._shutdown_condition.wait(timeout=remaining)
+          else:
+            self._shutdown_condition.wait()
+          continue
+
+      # Join outside the Condition: each registered task has already run its
+      # finally block and decremented the active count, and is now returning.
+      for task_thread in threads_to_join:
+        if task_thread is threading.current_thread():
+          return False
+        remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+        task_thread.join(timeout=remaining)
+
+      with self._shutdown_condition:
+        for task_thread in threads_to_join:
+          if not task_thread.is_alive():
+            self._background_threads.discard(task_thread)
+        self._shutdown_condition.notify_all()
 
   def stop(self, timeout: Optional[float] = 5.0) -> bool:
     """Drain first, then stop the loop; a live Worker never has its port force-closed."""
