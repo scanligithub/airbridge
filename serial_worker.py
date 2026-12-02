@@ -292,6 +292,16 @@ class SerialWorker(threading.Thread):
             last_successful_handshake_at=previous.get("last_successful_handshake_at"),
         )
       self.session_auto_negotiation_generation = None
+
+    started_event = getattr(self, "_started", None)
+    if (
+        self._rx_shutdown_abort_requested
+        and not (started_event and started_event.is_set())
+    ):
+      self.send_frame(FrameType.FILE_ABORT, b"WORKER_SHUTTING_DOWN")
+      self._abort_rx_file_receive(
+          "worker shutdown cancelled incomplete receive before thread start"
+      )
     return changed
 
   def wait_for_idle(self, timeout: Optional[float] = None) -> bool:
