@@ -1,0 +1,7 @@
+# AirBridge development and test dependencies
+# Supported development baseline: Python 3.11+
+pyserial
+PySide6
+pyinstaller==6.22.3
+pytest
+-e ./mcp_gateway
