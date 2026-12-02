@@ -103,6 +103,8 @@ class SerialWorker(threading.Thread):
     self._active_background_tasks = 0
     self._tx_inflight = 0
     self._resources_finalized = False
+    self._rx_file_finalizing = False
+    self._tx_dropped_on_shutdown = 0
 
     # 滑动窗口流控（Sliding Window Pipeline）状态管理
     self.file_transfer_abort = False
@@ -162,6 +164,7 @@ class SerialWorker(threading.Thread):
       self._shutdown_condition = threading.Condition(threading.RLock())
     defaults = {
         "shutting_down": False,
+        "ser": None,
         "_shutdown_event": threading.Event(),
         "_background_threads": set(),
         "_active_background_tasks": 0,
@@ -400,8 +403,12 @@ class SerialWorker(threading.Thread):
       self._shutdown_condition.notify_all()
 
   def is_serial_connected(self) -> bool:
+    self._ensure_shutdown_state()
     with self.lock:
-      return self.ser is not None and bool(getattr(self.ser, "is_open", False))
+      serial_instance = getattr(self, "ser", None)
+      return serial_instance is not None and bool(
+          getattr(serial_instance, "is_open", False)
+      )
 
   def connect_serial(self, port: str, baud: int):
     self._ensure_shutdown_state()
