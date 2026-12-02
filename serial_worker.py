@@ -513,13 +513,17 @@ class SerialWorker(threading.Thread):
       if self.shutting_down and threading.current_thread() is not self:
         return self._worker_shutting_down_result("serial.disconnect")
     with self.lock:
-      if self.ser:
+      serial_instance = self.ser
+      if serial_instance is not None:
         try:
-          if self.ser.is_open:
-            self.ser.close()
-        except Exception:
-          pass
-        self.ser = None
+          if getattr(serial_instance, "is_open", False):
+            serial_instance.close()
+        except Exception as exc:
+          logger = getattr(getattr(self, "sig", None), "sig_rx_log", None)
+          if logger is not None:
+            logger.emit("WARN", f"断开串口失败，保留句柄供后续重试: {exc}")
+        else:
+          self.ser = None
       self.sig.sig_connected.emit(False, "串口已断开")
     self._abort_rx_file_receive("serial link disconnected")
     self._reset_session_peer_status("serial link disconnected")
