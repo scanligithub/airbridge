@@ -1,7 +1,7 @@
 # AirBridge M2-1：Graceful Shutdown 设计方案
 
 - **文档版本**：v1.0
-- **状态**：依赖顺序修订版，待最终确认
+- **状态**：已审核定稿（M2-1 实施契约）
 - **基线**：`main@488e814f26741d54fbdb5403fa767e3fe8a4cc15`
 - **建议实施分支**：`feature/m2-1-graceful-shutdown`
 - **范围**：AirBridge 单个进程实例的本地资源优雅停机
