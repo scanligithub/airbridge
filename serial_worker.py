@@ -450,6 +450,7 @@ class SerialWorker(threading.Thread):
       rx_dir = getattr(self, "rx_target_dir", "")
       rx_name = getattr(self, "rx_file_name", "")
       self.rx_file_handle = None
+      self.pending_dup_acks = []
     try:
       if rx_handle is not None:
         try:
@@ -1569,6 +1570,11 @@ class SerialWorker(threading.Thread):
         with self.lock:
           ser_inst = self.ser
           is_open = ser_inst is not None and bool(getattr(ser_inst, "is_open", False))
+
+        if ser_inst is not None and not is_open:
+          # Some drivers flip is_open to False without raising from read().
+          # Normalize that state through the same disconnect/RX cleanup path.
+          self.disconnect_serial()
 
         if is_open:
           try:
