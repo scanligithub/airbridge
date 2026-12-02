@@ -301,6 +301,27 @@ class SerialWorkerShutdownRegressionTests(unittest.TestCase):
             self.assertFalse(worker._rx_file_finalizing)
             self.assertTrue(waiter_notified.is_set())
 
+    def test_stop_timeout_does_not_force_close_live_worker_or_serial(self):
+        port = _FakePort()
+        worker = _worker_with_port(port)
+        entered = threading.Event()
+        release = threading.Event()
+        worker._start_background_task(
+            lambda: (entered.set(), release.wait(timeout=2.0))
+        )
+        self.assertTrue(entered.wait(timeout=0.5))
+        worker.start()
+
+        self.assertFalse(worker.stop(timeout=0.05))
+        self.assertTrue(worker.is_alive())
+        self.assertIs(worker.ser, port)
+        self.assertTrue(port.is_open)
+
+        release.set()
+        self.assertTrue(worker.stop(timeout=1.0))
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(port.closed)
+
     def test_shutdown_aborts_incomplete_rx_without_waiting_for_file_end(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = os.path.join(temp_dir, "_temp_incomplete.bin")
