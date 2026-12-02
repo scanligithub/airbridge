@@ -218,7 +218,7 @@ class SerialWorker(threading.Thread):
       self, target, args: Tuple[Any, ...] = (),
       kwargs: Optional[Dict[str, Any]] = None, name: Optional[str] = None,
   ) -> Optional[threading.Thread]:
-    """Atomically admit and register a task; always unregister it in finally."""
+    """Atomically admit and register a task for later join during Drain."""
     self._ensure_shutdown_state()
     task_kwargs = dict(kwargs or {})
 
@@ -373,11 +373,16 @@ class SerialWorker(threading.Thread):
         remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
         task_thread.join(timeout=remaining)
 
+      alive_threads = []
       with self._shutdown_condition:
         for task_thread in threads_to_join:
           if not task_thread.is_alive():
             self._background_threads.discard(task_thread)
+          else:
+            alive_threads.append(task_thread)
         self._shutdown_condition.notify_all()
+      if alive_threads and deadline is not None and time.monotonic() >= deadline:
+        return False
 
   def stop(self, timeout: Optional[float] = 5.0) -> bool:
     """Drain first, then stop the loop; a live Worker never has its port force-closed."""
