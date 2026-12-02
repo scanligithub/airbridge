@@ -109,6 +109,56 @@ class SerialWorkerShutdownRegressionTests(unittest.TestCase):
         self.assertFalse(worker.is_alive())
         self.assertTrue(replacement.closed)
 
+    def test_background_task_admission_closes_and_drain_waits_for_registered_task(self):
+        worker = SerialWorker.__new__(SerialWorker)
+        worker._ensure_shutdown_state()
+        entered = threading.Event()
+        release = threading.Event()
+
+        def blocked_task():
+            entered.set()
+            release.wait(timeout=1.0)
+
+        task = worker._start_background_task(blocked_task)
+        self.assertIsNotNone(task)
+        self.assertTrue(entered.wait(timeout=0.5))
+        self.assertEqual(worker._active_background_tasks, 1)
+
+        with worker._shutdown_condition:
+            worker.shutting_down = True
+            worker._shutdown_event.set()
+        self.assertIsNone(worker._start_background_task(lambda: None))
+
+        result = []
+        waiter = threading.Thread(
+            target=lambda: result.append(worker.wait_for_idle(timeout=1.0))
+        )
+        waiter.start()
+        time.sleep(0.03)
+        self.assertTrue(waiter.is_alive())
+
+        release.set()
+        waiter.join(timeout=1.0)
+        self.assertEqual(result, [True])
+        self.assertEqual(worker._active_background_tasks, 0)
+        self.assertFalse(worker._background_threads)
+
+    def test_new_inbound_shell_request_is_rejected_after_shutdown_gate(self):
+        worker = SerialWorker.__new__(SerialWorker)
+        worker._ensure_shutdown_state()
+        worker.shutting_down = True
+        sent = []
+        worker.send_frame = lambda kind, payload=b"": sent.append((kind, payload))
+        request = b'{"request_id":"00000000-0000-4000-8000-000000000001"}'
+
+        rejected = worker._incoming_frame_is_rejected_during_shutdown(
+            ABFPFrame(FrameType.SHELL_EXEC, 7, request)
+        )
+
+        self.assertTrue(rejected)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][0], FrameType.SHELL_RESULT)
+
     def test_read_error_disconnects_but_worker_can_reconnect(self):
         self._assert_transient_io_error_keeps_worker_alive(
             fail_read=True, fail_write=False
