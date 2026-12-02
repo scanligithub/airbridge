@@ -145,14 +145,26 @@ class SerialWorkerShutdownRegressionTests(unittest.TestCase):
             worker.rx_target_dir = temp_dir
             worker.rx_file_name = "partial.bin"
 
+            waiter_ready = threading.Event()
+            waiter_notified = threading.Event()
+
+            def wait_for_cleanup_notification():
+                with worker._shutdown_condition:
+                    waiter_ready.set()
+                    if worker._shutdown_condition.wait(timeout=1.0):
+                        waiter_notified.set()
+
+            waiter = threading.Thread(target=wait_for_cleanup_notification)
+            waiter.start()
+            self.assertTrue(waiter_ready.wait(timeout=0.5))
             worker._abort_rx_file_receive("test disconnect")
+            waiter.join(timeout=1.0)
 
             self.assertTrue(handle.closed)
             self.assertIsNone(worker.rx_file_handle)
             self.assertFalse(os.path.exists(temp_path))
             self.assertFalse(worker._rx_file_finalizing)
-            self.assertTrue(worker._shutdown_condition.acquire(timeout=0.1))
-            worker._shutdown_condition.release()
+            self.assertTrue(waiter_notified.is_set())
 
     def test_shutdown_aborts_incomplete_rx_without_waiting_for_file_end(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -175,6 +187,59 @@ class SerialWorkerShutdownRegressionTests(unittest.TestCase):
             self.assertFalse(os.path.exists(temp_path))
             self.assertTrue(worker.stop(timeout=1.0))
             self.assertFalse(worker.is_alive())
+
+    def test_file_end_and_abort_notify_rx_drain_waiters(self):
+        for frame_type, filename in (
+            (FrameType.FILE_END, "complete.bin"),
+            (FrameType.FILE_ABORT, "aborted.bin"),
+        ):
+            with self.subTest(frame_type=frame_type), tempfile.TemporaryDirectory() as temp_dir:
+                temp_path = os.path.join(temp_dir, f"_temp_{filename}")
+                with open(temp_path, "wb") as stream:
+                    stream.write(b"payload")
+                handle = open(temp_path, "r+b")
+
+                worker = SerialWorker.__new__(SerialWorker)
+                worker._ensure_shutdown_state()
+                worker.session_protocol_lock = threading.RLock()
+                worker.session_last_peer_message_at = None
+                worker.session_last_peer_message_monotonic = None
+                worker.rx_file_handle = handle
+                worker.rx_file_name = filename
+                worker.rx_target_dir = temp_dir
+                worker.rx_filesize = 7
+                worker.sig = SimpleNamespace(
+                    sig_rx_log=_Signal(),
+                    sig_file_done=_Signal(),
+                    sig_file_aborted=_Signal(),
+                )
+                sent_frames = []
+                worker.send_frame = lambda kind, payload=b"": sent_frames.append((kind, payload))
+
+                waiter_ready = threading.Event()
+                waiter_notified = threading.Event()
+
+                def wait_for_rx_notification():
+                    with worker._shutdown_condition:
+                        waiter_ready.set()
+                        if worker._shutdown_condition.wait(timeout=1.0):
+                            waiter_notified.set()
+
+                waiter = threading.Thread(target=wait_for_rx_notification)
+                waiter.start()
+                self.assertTrue(waiter_ready.wait(timeout=0.5))
+                worker._handle_incoming_frame(ABFPFrame(frame_type, 1, b""))
+                waiter.join(timeout=1.0)
+
+                self.assertTrue(waiter_notified.is_set())
+                self.assertIsNone(worker.rx_file_handle)
+                self.assertFalse(worker._rx_file_finalizing)
+                if frame_type == FrameType.FILE_END:
+                    self.assertTrue(os.path.exists(os.path.join(temp_dir, filename)))
+                    self.assertEqual(sent_frames[0][0], FrameType.ACK)
+                else:
+                    self.assertFalse(os.path.exists(temp_path))
+                self.assertTrue(handle.closed)
 
     def test_finalizer_retains_serial_handle_when_close_fails(self):
         port = _FailClosePort()
