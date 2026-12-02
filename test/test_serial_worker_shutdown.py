@@ -321,6 +321,7 @@ class SerialWorkerShutdownRegressionTests(unittest.TestCase):
         worker._ensure_shutdown_state()
         worker.ser = port
         worker.sig = SimpleNamespace(sig_connected=_Signal(), sig_rx_log=_Signal())
+        worker._reset_session_peer_status = lambda *_: None
 
         self.assertFalse(worker.stop(timeout=0.1))
 
