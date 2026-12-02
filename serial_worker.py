@@ -452,9 +452,9 @@ class SerialWorker(threading.Thread):
       self._reset_session_peer_status("serial connection is being reinitialized")
       connected = False
       with self.lock:
+        existing_port = self.ser
         try:
           # Do not overwrite a port handle whose previous close failed.
-          existing_port = self.ser
           if existing_port is not None:
             if getattr(existing_port, "is_open", False):
               existing_port.close()
@@ -470,7 +470,8 @@ class SerialWorker(threading.Thread):
           self.sig.sig_connected.emit(True, f"已连接 {port} @ {baud}")
           connected = True
         except Exception as e:
-          self.ser = None
+          if self.ser is not existing_port:
+            self.ser = None
           err_str = str(e)
           if "87" in err_str and baud > 115200:
             err_str += " (主板原生 COM 端口最高仅支持 115200，请调低波特率！)"
