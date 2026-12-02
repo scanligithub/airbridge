@@ -341,6 +341,7 @@ class SerialWorkerShutdownRegressionTests(unittest.TestCase):
 
             self.assertTrue(handle.closed)
             self.assertFalse(os.path.exists(temp_path))
+            self.assertTrue(port.closed)
             self.assertTrue(worker.is_alive())
             self.assertTrue(worker.stop(timeout=1.0))
 
