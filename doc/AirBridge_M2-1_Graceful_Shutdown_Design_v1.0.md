@@ -1,7 +1,7 @@
 # AirBridge M2-1：Graceful Shutdown 设计方案
 
 - **文档版本**：v1.0
-- **状态**：待审核（设计稿）
+- **状态**：依赖顺序修订版，待最终确认
 - **基线**：`main@488e814f26741d54fbdb5403fa767e3fe8a4cc15`
 - **建议实施分支**：`feature/m2-1-graceful-shutdown`
 - **范围**：AirBridge 单个进程实例的本地资源优雅停机
@@ -97,20 +97,29 @@ RUNNING -> QUIESCING -> DRAINING -> STOPPING -> STOPPED
 GUI close request
   1. GUI enters closing mode; reject re-entry
   2. HTTP Server: close admission gate; drain handlers and release-waiter threads
-  3. SerialWorker.begin_shutdown(): close task admission; signal transfer abort
-  4. SerialWorker: keep RX/TX alive while accepted work drains
-  5. RequestBroker: reject new execute; drain active execute and heartbeat
-  6. SerialWorker.stop(): stop main loop; run() finally closes serial and settles pending requests
-  7. Confirm all owned resources are released
-  8. Coordinator reports STOPPED; GUI thread sets completion flag and calls close()
+  3. SerialWorker.begin_shutdown(): close inbound/outbound business admission;
+     register no new incoming business tasks; signal transfer abort
+  4. SerialWorker.wait_for_idle(): keep RX/TX alive while all previously accepted
+     Worker tasks finish their RequestBroker.execute() calls and send/receive
+     required responses
+  5. RequestBroker.begin_shutdown(): close execute admission after Worker has
+     confirmed that no Worker task can make another execute() call
+  6. RequestBroker.wait_for_idle() & close(): drain active execute/heartbeat,
+     then close SQLite only after idle is confirmed
+  7. SerialWorker.stop(): stop main loop; run() finally closes serial and settles
+     pending requests; Join confirms the Worker thread has exited
+  8. Confirm all owned resources are released
+  9. Coordinator reports STOPPED; GUI thread sets completion flag and calls close()
 ```
 
 说明：
 
 - HTTP 先停止接入，避免停机期间新 HTTP 工作进入 Worker。
 - SerialWorker 在 Drain 阶段仍须维持必要的串口收发能力；不得过早停止 TX/RX。
-- Broker 必须在可能调用 Broker 的 Worker 后台任务已结束后完成关闭。若实现发现实际调用依赖关系与上述顺序不符，应在 PR 中调整子阶段顺序并补充依赖图，不能仅靠延长超时掩盖竞态。
-- `RequestBroker` 的关闭可以作为 SerialWorker Drain 的子阶段：Worker 先拒绝新业务并完成/中止调用 Broker 的任务，再由 Broker Drain 和 close；随后 Worker 停止收发循环并释放串口。最终代码顺序必须保证没有 Worker 后台任务会在 Broker close 后再次调用 Broker。
+- 当前代码的调用方向是 Worker 后台任务调用 `RequestBroker.execute()`；Broker 不依赖 Worker 或串口。因此 SQLite close 必须晚于所有可能调用 Broker 的 Worker 任务退出。
+- **关键顺序约束**：Worker 先关闭入向/出向业务任务接纳，并 Drain 所有停机前已接纳的 Worker 任务；此期间 Broker 仍允许这些已接纳任务进入并完成 `execute()`。只有 Worker 明确确认没有任何任务仍可能调用 Broker 后，才调用 `RequestBroker.begin_shutdown()`，随后 Drain heartbeat/active execute 并 close SQLite。最后才停止 Worker 主循环并释放串口。
+- 不得在 Worker 尚有“已接纳但尚未进入 execute()”的任务时提前关闭 Broker admission；否则这些任务会被错误拒绝，或需要引入显式 Broker admission lease/reservation 机制。当前设计优先采用上述顺序，不额外引入 lease。
+- 若实现发现实际调用依赖关系与上述顺序不符，应在 PR 中调整子阶段顺序并补充依赖图，不能仅靠延长超时掩盖竞态。
 
 ## 6. HTTP Server 与 AgentExecutionRelease 线程
 
@@ -144,7 +153,9 @@ GUI close request
 
 ### 7.1 begin_shutdown 阶段
 
-- 拒绝新的 Shell、RFS、EDA、文件传输及其他业务任务；对调用方返回明确的 shutting-down 结果。
+- 原子地关闭 Worker 的入向业务接纳闸门。进入 QUIESCING 后，`_handle_incoming_frame()` 收到新的对端业务请求帧（至少包括 `SHELL_EXEC`、`FS_REQUEST`/RFS、`EDA_EXEC` 及其他会创建业务处理任务的帧）时，不得再拉起新的业务处理线程；应按协议返回明确的 shutting-down 拒绝响应，或在协议不支持拒绝响应时记录并丢弃，且不得认领/执行该请求。
+- 同时拒绝新的本地出向 Shell、RFS、EDA、文件传输及其他业务任务；对调用方返回明确的 shutting-down 结果。
+- Worker 在关闭接纳闸门前已接受、并已登记到后台任务注册表的任务属于 Drain 集合，必须允许其继续调用 `RequestBroker.execute()` 并完成或明确中止。任务登记与闸门关闭必须使用同一把锁或等价原子协议，避免“检查接纳状态”与“注册任务”之间的竞态。
 - 通知正在进行的文件传输发出协议定义的 ABORT/取消控制帧，并唤醒等待传输 ACK/响应的线程。
 - 继续运行 RX 循环和 `tx_high_queue` / `tx_low_queue` 的必要发送路径，让已接受任务的结果、ABORT 控制帧及必要的协议响应能够发出并接收。
 - 不得在此阶段设置 `self.running = False`，也不得从 GUI/Coordinator 线程直接关闭 `self.ser`。
@@ -169,9 +180,11 @@ GUI close request
 
 建议提供幂等接口：
 
-- `begin_shutdown()`：关闭新 execute admission gate。
+- `begin_shutdown()`：在 Worker 已确认不会再产生新的 Broker 调用后，关闭新 execute admission gate。
 - `wait_for_idle(timeout)`：等待活动 execute 和 heartbeat 线程结束。
 - `close(timeout)`：仅在 idle 被确认后关闭 SQLite；超时返回失败且连接保持打开。
+
+**调用顺序约束**：不能仅因为 GUI 已进入 QUIESCING 就立即调用 Broker 的 `begin_shutdown()`。Worker 在 QUIESCING 前已接收并登记、但尚未调度到 `execute()` 的任务，仍须能够进入 Broker。推荐由 Coordinator 先完成 Worker admission shutdown 与 Worker task Drain，再关闭 Broker admission。若未来改用 Broker admission lease，则必须证明 lease 覆盖任务从 Worker 接收到 Broker execute 登记的整个窗口，并增加确定性竞态测试。
 
 实现要求：
 
@@ -232,12 +245,12 @@ Coordinator 必须在后台执行可能阻塞的 Drain/Join，不能阻塞 Qt GU
 | HTTP Handler Drain | 活动 Handler 完成后资源关闭；超时保留关闭状态，可重试 |
 | AgentExecutionRelease | shutdown_event 可打断长等待；线程退出后才关闭 SecurityStore |
 | 未确认执行预留 | waiter 因 shutdown 退出时，不错误释放 Agent 执行预留 |
-| SerialWorker admission | quiesce 后拒绝新任务 |
+| SerialWorker admission | quiesce 后拒绝新的本地任务及对端入向业务帧；停机前已登记任务仍可完成 |
 | SerialWorker TX/RX | Drain 阶段仍可收发完成响应及 ABORT 控制帧 |
 | 串口所有权 | 只在 Worker 线程清理路径关闭 Fake Serial |
 | Worker pending | 停机时等待者被唤醒；结果确定性不足时标记 UNKNOWN |
 | RequestBroker admission | begin_shutdown 与 execute 并发时无新任务穿透 |
-| Broker execute | active execute 结束后才允许关闭 SQLite |
+| Broker execute | Worker 已 Drain 且不会再产生新 execute 调用后关闭 Broker admission；active execute 结束后才允许关闭 SQLite |
 | Broker heartbeat | heartbeat 全部退出后才关闭数据库 |
 | 超时保护 | 超时不强杀线程、不关闭仍被使用的资源 |
 | 幂等性 | 重复 begin_shutdown / stop / close 不重复释放、不崩溃 |
@@ -304,7 +317,7 @@ PR 之间允许根据实际依赖调整接口，但不得破坏上述资源所�
 2. AgentExecutionRelease 使用 shutdown_event 中断等待且不释放未确认执行预留；
 3. Qt closeEvent 的唯一 Coordinator、重入保护与 `_shutdown_completed` 放行；
 4. SerialWorker 在 Drain 期间继续 TX/RX，且只在自身线程清理路径关闭串口；
-5. RequestBroker 的关闭顺序与 Worker 后台任务依赖关系；
+5. RequestBroker 的关闭顺序与 Worker 后台任务依赖关系，包括已接纳但尚未进入 execute() 的任务；
 6. 四个独立 PR 的拆分是否符合预期。
 
 **本文件只定义设计和验收约束，不代表任何 M2-1 代码已经实施。**
