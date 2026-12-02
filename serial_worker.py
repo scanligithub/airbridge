@@ -186,6 +186,12 @@ class SerialWorker(threading.Thread):
         "is_sending_file": False,
         "ack_event": threading.Event(),
         "window_cv": threading.Condition(threading.Lock()),
+        "session_protocol_lock": threading.RLock(),
+        "session_pending_handshakes": {},
+        "session_link_generation": 0,
+        "session_negotiation_operation": None,
+        "session_auto_negotiation_generation": None,
+        "session_peer_status": {"state": "disconnected"},
     }
     for name, value in defaults.items():
       if not hasattr(self, name):
