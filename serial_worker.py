@@ -167,6 +167,9 @@ class SerialWorker(threading.Thread):
         "_active_background_tasks": 0,
         "_tx_inflight": 0,
         "_resources_finalized": False,
+        "_rx_file_finalizing": False,
+        "_tx_dropped_on_shutdown": 0,
+        "rx_file_handle": None,
         "tx_high_queue": queue.Queue(),
         "tx_low_queue": queue.Queue(),
         "lock": threading.Lock(),
@@ -294,7 +297,22 @@ class SerialWorker(threading.Thread):
             and self.tx_low_queue.empty()
             and self._tx_inflight == 0
         )
-        rx_idle = getattr(self, "rx_file_handle", None) is None
+        rx_idle = (
+            getattr(self, "rx_file_handle", None) is None
+            and not getattr(self, "_rx_file_finalizing", False)
+        )
+        # Once shutdown has closed admission, a disconnected serial link can
+        # never drain queued frames. After all producers have exited, settle
+        # those undeliverable frames as unknown instead of waiting forever.
+        if self.shutting_down and tasks_idle and not self.is_serial_connected():
+          for pending_queue in (self.tx_high_queue, self.tx_low_queue):
+            while True:
+              try:
+                pending_queue.get_nowait()
+                self._tx_dropped_on_shutdown += 1
+              except queue.Empty:
+                break
+          tx_idle = self._tx_inflight == 0
         if tasks_idle and tx_idle and rx_idle:
           return True
         if deadline is not None:
@@ -358,13 +376,7 @@ class SerialWorker(threading.Thread):
             }
           pending["event"].set()
 
-    rx_handle = getattr(self, "rx_file_handle", None)
-    if rx_handle is not None:
-      try:
-        rx_handle.close()
-      except Exception:
-        pass
-      self.rx_file_handle = None
+    self._abort_rx_file_receive("SerialWorker stopped during file receive")
 
     if hasattr(self, "session_protocol_lock"):
       self._reset_session_peer_status(reason)
@@ -422,6 +434,37 @@ class SerialWorker(threading.Thread):
       return {"success": True, "state": "connected"}
     return {"success": False, "state": "disconnected", "error": "serial connection failed"}
 
+  def _abort_rx_file_receive(self, reason: str = "serial link disconnected") -> None:
+    """Close and remove an incomplete RX file, then wake graceful-shutdown waiters."""
+    self._ensure_shutdown_state()
+    with self._shutdown_condition:
+      self._rx_file_finalizing = True
+      rx_handle = getattr(self, "rx_file_handle", None)
+      rx_dir = getattr(self, "rx_target_dir", "")
+      rx_name = getattr(self, "rx_file_name", "")
+      self.rx_file_handle = None
+    try:
+      if rx_handle is not None:
+        try:
+          rx_handle.close()
+        except Exception:
+          pass
+        if rx_dir and rx_name:
+          temp_path = os.path.join(rx_dir, f"_temp_{rx_name}")
+          try:
+            if os.path.exists(temp_path):
+              os.remove(temp_path)
+          except Exception:
+            pass
+      if rx_handle is not None and reason:
+        logger = getattr(getattr(self, "sig", None), "sig_rx_log", None)
+        if logger is not None:
+          logger.emit("WARN", f"接收文件因链路/停机中断，已清理临时文件: {reason}")
+    finally:
+      with self._shutdown_condition:
+        self._rx_file_finalizing = False
+        self._shutdown_condition.notify_all()
+
   def disconnect_serial(self):
     self._ensure_shutdown_state()
     with self._shutdown_condition:
@@ -436,6 +479,7 @@ class SerialWorker(threading.Thread):
           pass
         self.ser = None
       self.sig.sig_connected.emit(False, "串口已断开")
+    self._abort_rx_file_receive("serial link disconnected")
     self._reset_session_peer_status("serial link disconnected")
     self.request_tracker.fail_all_pending("serial link disconnected")
 
@@ -1529,8 +1573,13 @@ class SerialWorker(threading.Thread):
               had_activity = True
           except (OSError, serial.SerialException) as exc:
             self.sig.sig_rx_log.emit("WARN", f"物理链路断开: {exc}")
-            self.running = False
-            break
+            self.disconnect_serial()
+            if self._is_shutting_down():
+              self.running = False
+              break
+            # A transient unplug/error must not kill the Worker thread; the GUI
+            # can reconnect the port and the same run loop will resume RX/TX.
+            continue
 
         if is_open and self.pending_dup_acks:
           now_t = time.time()
@@ -1574,8 +1623,13 @@ class SerialWorker(threading.Thread):
                       self.unacked_chunks[chunk_idx]["tx_time"] = time.time()
             except (OSError, serial.SerialException) as exc:
               self.sig.sig_rx_log.emit("WARN", f"写入异常: {exc}")
-              self.running = False
-              break
+              self.disconnect_serial()
+              if self._is_shutting_down():
+                self.running = False
+                break
+              # The dequeued frame has an unknown delivery outcome. Keep the
+              # Worker alive so a later reconnect can resume queued traffic.
+              continue
             finally:
               with self._shutdown_condition:
                 self._tx_inflight = max(0, self._tx_inflight - 1)
