@@ -307,7 +307,13 @@ class SerialWorker(threading.Thread):
         # Once shutdown has closed admission, a disconnected serial link can
         # never drain queued frames. After all producers have exited, settle
         # those undeliverable frames as unknown instead of waiting forever.
-        if self.shutting_down and tasks_idle and not self.is_serial_connected():
+        started_event = getattr(self, "_started", None)
+        worker_started = bool(started_event and started_event.is_set())
+        if (
+            self.shutting_down
+            and tasks_idle
+            and (not self.is_serial_connected() or not worker_started)
+        ):
           for pending_queue in (self.tx_high_queue, self.tx_low_queue):
             while True:
               try:
