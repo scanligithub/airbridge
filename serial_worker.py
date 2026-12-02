@@ -104,6 +104,7 @@ class SerialWorker(threading.Thread):
     self._tx_inflight = 0
     self._resources_finalized = False
     self._rx_file_finalizing = False
+    self._rx_shutdown_abort_requested = False
     self._tx_dropped_on_shutdown = 0
 
     # 滑动窗口流控（Sliding Window Pipeline）状态管理
@@ -171,6 +172,7 @@ class SerialWorker(threading.Thread):
         "_tx_inflight": 0,
         "_resources_finalized": False,
         "_rx_file_finalizing": False,
+        "_rx_shutdown_abort_requested": False,
         "_tx_dropped_on_shutdown": 0,
         "rx_file_handle": None,
         "tx_high_queue": queue.Queue(),
@@ -256,6 +258,10 @@ class SerialWorker(threading.Thread):
       changed = not self.shutting_down
       self.shutting_down = True
       self._shutdown_event.set()
+      if getattr(self, "rx_file_handle", None) is not None:
+        # A peer may disappear without sending FILE_END/FILE_ABORT. Request
+        # a protocol-level abort; the Worker thread performs the actual close.
+        self._rx_shutdown_abort_requested = True
       self._shutdown_condition.notify_all()
 
     self.abort_file_send(force=True)
@@ -457,6 +463,7 @@ class SerialWorker(threading.Thread):
       rx_name = getattr(self, "rx_file_name", "")
       self.rx_file_handle = None
       self.pending_dup_acks = []
+      self._rx_shutdown_abort_requested = False
     try:
       if rx_handle is not None:
         try:
@@ -1599,6 +1606,18 @@ class SerialWorker(threading.Thread):
             # A transient unplug/error must not kill the Worker thread; the GUI
             # can reconnect the port and the same run loop will resume RX/TX.
             continue
+
+        with self._shutdown_condition:
+          abort_incomplete_rx = (
+              self.shutting_down
+              and self._rx_shutdown_abort_requested
+              and getattr(self, "rx_file_handle", None) is not None
+          )
+          if abort_incomplete_rx:
+            self._rx_shutdown_abort_requested = False
+        if abort_incomplete_rx:
+          self.send_frame(FrameType.FILE_ABORT, b"WORKER_SHUTTING_DOWN")
+          self._abort_rx_file_receive("worker shutdown cancelled incomplete receive")
 
         if is_open and self.pending_dup_acks:
           now_t = time.time()
