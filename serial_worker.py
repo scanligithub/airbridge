@@ -626,8 +626,21 @@ class SerialWorker(threading.Thread):
       timeout: Optional[float] = None,
       waiter_expected: bool = True,
   ) -> Dict[str, Any]:
-    if self._is_shutting_down():
-      return self._worker_shutting_down_result("session.negotiate")
+    self._ensure_shutdown_state()
+    with self._shutdown_condition:
+      if self.shutting_down:
+        return self._worker_shutting_down_result("session.negotiate")
+      return self._begin_session_negotiation_attempt_admitted(
+          generation, operation_id, timeout, waiter_expected
+      )
+
+  def _begin_session_negotiation_attempt_admitted(
+      self,
+      generation: int,
+      operation_id: str,
+      timeout: Optional[float] = None,
+      waiter_expected: bool = True,
+  ) -> Dict[str, Any]:
     envelope = make_session_hello(CLIENT_VERSION)
     message_id = envelope["message_id"]
     try:
@@ -1097,9 +1110,8 @@ class SerialWorker(threading.Thread):
             "event": wait_event,
             "response": None,
         }
-
-    compressed_payload = FSEngine.pack_payload(req_dict)
-    self.send_frame(FrameType.FS_REQUEST, compressed_payload)
+      compressed_payload = FSEngine.pack_payload(req_dict)
+      self.send_frame(FrameType.FS_REQUEST, compressed_payload)
 
     ok = wait_event.wait(timeout=timeout)
     with self.fs_pending_lock:
@@ -1203,7 +1215,17 @@ class SerialWorker(threading.Thread):
 
     try:
       compressed_payload = FSEngine.pack_payload(outgoing)
-      self.send_frame(FrameType.FS_REQUEST, compressed_payload)
+      with self._shutdown_condition:
+        if self.shutting_down:
+          with self.fs_pending_lock:
+            self.fs_pending_requests.pop(req_id, None)
+          self.request_tracker.fail(
+              request_id,
+              "SerialWorker began shutdown before the RFS frame was queued",
+              state="unknown",
+          )
+          return self._worker_shutting_down_result(operation, request_id)
+        self.send_frame(FrameType.FS_REQUEST, compressed_payload)
     except Exception as exc:
       with self.fs_pending_lock:
         self.fs_pending_requests.pop(req_id, None)
@@ -1507,8 +1529,8 @@ class SerialWorker(threading.Thread):
               had_activity = True
           except (OSError, serial.SerialException) as exc:
             self.sig.sig_rx_log.emit("WARN", f"物理链路断开: {exc}")
-            self.disconnect_serial()
-            continue
+            self.running = False
+            break
 
         if is_open and self.pending_dup_acks:
           now_t = time.time()
@@ -1552,8 +1574,8 @@ class SerialWorker(threading.Thread):
                       self.unacked_chunks[chunk_idx]["tx_time"] = time.time()
             except (OSError, serial.SerialException) as exc:
               self.sig.sig_rx_log.emit("WARN", f"写入异常: {exc}")
-              self.disconnect_serial()
-              continue
+              self.running = False
+              break
             finally:
               with self._shutdown_condition:
                 self._tx_inflight = max(0, self._tx_inflight - 1)
