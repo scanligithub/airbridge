@@ -453,6 +453,12 @@ class SerialWorker(threading.Thread):
       connected = False
       with self.lock:
         try:
+          # Do not overwrite a port handle whose previous close failed.
+          existing_port = self.ser
+          if existing_port is not None:
+            if getattr(existing_port, "is_open", False):
+              existing_port.close()
+            self.ser = None
           self.parser = FrameParser()
           self.ser = serial.Serial(port, baudrate=baud, timeout=0.1)
           # Windows 驱动层缓冲区扩容至 64KB，防止 CH592/BLE 蓝牙或高速串口硬件 FIFO 溢出丢包
