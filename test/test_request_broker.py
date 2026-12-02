@@ -424,5 +424,133 @@ class RequestBrokerTests(unittest.TestCase):
         broker.close()
 
 
+
+    def test_begin_shutdown_rejects_new_execute_and_close_is_idempotent(self):
+        request_id = str(uuid.uuid4())
+        self.assertTrue(self.broker.begin_shutdown())
+        self.assertTrue(self.broker.begin_shutdown())
+        with self.assertRaisesRegex(Exception, "shutting down"):
+            self.broker.execute(
+                request_id,
+                "shell.exec",
+                {"command": "must-not-run"},
+                lambda: {"success": True},
+            )
+        self.assertTrue(self.broker.wait_for_idle(timeout=0.1))
+        self.assertTrue(self.broker.close(timeout=0.1))
+        self.assertTrue(self.broker.close(timeout=0.1))
+
+    def test_close_timeout_keeps_database_open_until_active_execute_finishes(self):
+        request_id = str(uuid.uuid4())
+        started = threading.Event()
+        release = threading.Event()
+        result_holder = {}
+
+        def execute():
+            started.set()
+            self.assertTrue(release.wait(timeout=3.0))
+            return {"success": True, "output": "drained"}
+
+        thread = threading.Thread(
+            target=lambda: result_holder.update(
+                self.broker.execute(
+                    request_id, "shell.exec", {"command": "long"}, execute
+                )
+            )
+        )
+        thread.start()
+        self.assertTrue(started.wait(timeout=2.0))
+
+        self.assertFalse(self.broker.wait_for_idle(timeout=0.01))
+        self.assertFalse(self.broker.close(timeout=0.01))
+        # A timed-out close must leave the connection usable for the active call.
+        self.assertEqual(self.broker.get(request_id)["state"], "running")
+
+        release.set()
+        thread.join(timeout=2.0)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(result_holder["state"], "completed")
+        self.assertTrue(self.broker.wait_for_idle(timeout=1.0))
+        self.assertTrue(self.broker.close(timeout=1.0))
+        with self.assertRaisesRegex(Exception, "closed"):
+            self.broker.get(request_id)
+
+    def test_admitted_execute_can_enter_after_shutdown_gate_closes(self):
+        request_id = str(uuid.uuid4())
+        admitted = threading.Event()
+        release_admission = threading.Event()
+        result_holder = {}
+        original_execute = self.broker._execute_admitted
+
+        def delayed_execute(*args, **kwargs):
+            admitted.set()
+            self.assertTrue(release_admission.wait(timeout=3.0))
+            return original_execute(*args, **kwargs)
+
+        self.broker._execute_admitted = delayed_execute
+        thread = threading.Thread(
+            target=lambda: result_holder.update(
+                self.broker.execute(
+                    request_id,
+                    "eda.execute",
+                    {"script": "already-admitted"},
+                    lambda: {"returncode": 0},
+                )
+            )
+        )
+        thread.start()
+        self.assertTrue(admitted.wait(timeout=2.0))
+
+        # The call was registered before shutdown, so it remains entitled to run.
+        self.assertTrue(self.broker.begin_shutdown())
+        release_admission.set()
+        thread.join(timeout=2.0)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(result_holder["disposition"], "executed")
+        self.assertEqual(result_holder["state"], "completed")
+        self.assertTrue(self.broker.wait_for_idle(timeout=1.0))
+        self.assertTrue(self.broker.close(timeout=1.0))
+
+    def test_wait_for_idle_includes_heartbeat_exit(self):
+        broker = RequestBroker(
+            self.db_path,
+            ttl_seconds=30,
+            max_records=20,
+            heartbeat_interval_seconds=0.02,
+        )
+        started = threading.Event()
+        release = threading.Event()
+        result_holder = {}
+        request_id = str(uuid.uuid4())
+
+        thread = threading.Thread(
+            target=lambda: result_holder.update(
+                broker.execute(
+                    request_id,
+                    "eda.execute",
+                    {"script": "heartbeat"},
+                    lambda: (
+                        started.set(),
+                        release.wait(timeout=3.0),
+                        {"returncode": 0},
+                    )[-1],
+                )
+            )
+        )
+        thread.start()
+        self.assertTrue(started.wait(timeout=2.0))
+        with broker._condition:
+            self.assertTrue(broker._heartbeat_threads)
+
+        self.assertFalse(broker.wait_for_idle(timeout=0.01))
+        release.set()
+        thread.join(timeout=2.0)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(broker.wait_for_idle(timeout=1.0))
+        with broker._condition:
+            self.assertEqual(broker._active_execute, 0)
+            self.assertFalse(broker._heartbeat_threads)
+        self.assertTrue(broker.close(timeout=1.0))
+
 if __name__ == "__main__":
     unittest.main()
