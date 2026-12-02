@@ -26,15 +26,6 @@ class _FakePort:
         self.fail_write = fail_write
         self.closed = False
 
-class _FailClosePort:
-    def __init__(self):
-        self.is_open = True
-        self.close_calls = 0
-
-    def close(self):
-        self.close_calls += 1
-        raise OSError("simulated driver close failure")
-
     @property
     def in_waiting(self):
         if self.fail_read:
@@ -54,6 +45,16 @@ class _FailClosePort:
     def close(self):
         self.closed = True
         self.is_open = False
+
+
+class _FailClosePort:
+    def __init__(self):
+        self.is_open = True
+        self.close_calls = 0
+
+    def close(self):
+        self.close_calls += 1
+        raise OSError("simulated driver close failure")
 
 
 def _worker_with_port(port):
