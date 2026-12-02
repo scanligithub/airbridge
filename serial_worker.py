@@ -1665,12 +1665,6 @@ class SerialWorker(threading.Thread):
     with self._shutdown_condition:
       if not self.shutting_down:
         return False
-      if (
-          frame_type == FrameType.FILE_START
-          and getattr(self, "rx_file_handle", None) is not None
-      ):
-        # Finish a file receive that began before shutdown; reject a new one.
-        return False
       rejected_types = {
           FrameType.FILE_PULL_REQ,
           FrameType.FILE_START,
