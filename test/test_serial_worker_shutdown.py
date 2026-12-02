@@ -1,0 +1,149 @@
+"""Deterministic graceful-shutdown and serial reconnect regression tests."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import threading
+import time
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from protocol import ABFPFrame, FrameParser, FrameType
+from serial_worker import SerialWorker
+
+
+class _Signal:
+    def emit(self, *args, **kwargs):
+        pass
+
+
+class _FakePort:
+    def __init__(self, *, fail_read=False, fail_write=False):
+        self.is_open = True
+        self.fail_read = fail_read
+        self.fail_write = fail_write
+        self.closed = False
+
+    @property
+    def in_waiting(self):
+        if self.fail_read:
+            self.fail_read = False
+            raise OSError("simulated serial unplug during read")
+        return 0
+
+    def read(self, size):
+        return b""
+
+    def write(self, payload):
+        if self.fail_write:
+            self.fail_write = False
+            raise OSError("simulated serial unplug during write")
+        return len(payload)
+
+    def close(self):
+        self.closed = True
+        self.is_open = False
+
+
+def _worker_with_port(port):
+    worker = SerialWorker.__new__(SerialWorker)
+    worker._ensure_shutdown_state()
+    worker.running = True
+    worker.ser = port
+    worker.lock = threading.Lock()
+    worker.parser = FrameParser()
+    worker.pending_dup_acks = []
+    worker.sig = SimpleNamespace(
+        sig_rx_log=_Signal(),
+        sig_connected=_Signal(),
+        sig_tx_activity=_Signal(),
+        sig_rx_activity=_Signal(),
+    )
+    worker.request_tracker = SimpleNamespace(fail_all_pending=lambda *_: None)
+    worker.session_protocol_lock = threading.RLock()
+    worker._reset_session_peer_status = lambda *_: None
+    worker._start_auto_session_negotiation = lambda: None
+    return worker
+
+
+class SerialWorkerShutdownRegressionTests(unittest.TestCase):
+    def _assert_transient_io_error_keeps_worker_alive(self, *, fail_read, fail_write):
+        first_port = _FakePort(fail_read=fail_read, fail_write=fail_write)
+        worker = _worker_with_port(first_port)
+        if fail_write:
+            worker.tx_low_queue.put(ABFPFrame(FrameType.TEXT_MSG, 1, b"queued"))
+
+        worker.start()
+        deadline = time.monotonic() + 1.0
+        while worker.ser is not None and time.monotonic() < deadline:
+            time.sleep(0.005)
+
+        self.assertIsNone(worker.ser, "failed serial port should be disconnected")
+        self.assertTrue(first_port.closed)
+        self.assertTrue(worker.is_alive(), "transient I/O failure must not terminate Worker")
+
+        replacement = _FakePort()
+        with patch("serial_worker.serial.Serial", return_value=replacement):
+            result = worker.connect_serial("COM_TEST", 115200)
+        self.assertTrue(result["success"], result)
+        self.assertIs(worker.ser, replacement)
+
+        # Stop the test thread directly; the production shutdown coordinator
+        # exercises stop()/Drain separately.
+        with worker._shutdown_condition:
+            worker.running = False
+            worker._shutdown_condition.notify_all()
+        worker.join(timeout=1.0)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(replacement.closed)
+
+    def test_read_error_disconnects_but_worker_can_reconnect(self):
+        self._assert_transient_io_error_keeps_worker_alive(
+            fail_read=True, fail_write=False
+        )
+
+    def test_write_error_disconnects_but_worker_can_reconnect(self):
+        self._assert_transient_io_error_keeps_worker_alive(
+            fail_read=False, fail_write=True
+        )
+
+    def test_shutdown_discards_undeliverable_tx_only_after_producers_idle(self):
+        worker = SerialWorker.__new__(SerialWorker)
+        worker._ensure_shutdown_state()
+        worker.ser = None
+        worker.shutting_down = True
+        worker.tx_high_queue.put(object())
+        worker.tx_low_queue.put(object())
+
+        self.assertTrue(worker.wait_for_idle(timeout=0.1))
+        self.assertTrue(worker.tx_high_queue.empty())
+        self.assertTrue(worker.tx_low_queue.empty())
+        self.assertEqual(worker._tx_dropped_on_shutdown, 2)
+
+    def test_disconnect_closes_and_removes_partial_rx_file_and_notifies(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_path = os.path.join(temp_dir, "_temp_partial.bin")
+            with open(temp_path, "wb") as stream:
+                stream.write(b"partial")
+            handle = open(temp_path, "ab")
+
+            worker = SerialWorker.__new__(SerialWorker)
+            worker._ensure_shutdown_state()
+            worker.rx_file_handle = handle
+            worker.rx_target_dir = temp_dir
+            worker.rx_file_name = "partial.bin"
+
+            worker._abort_rx_file_receive("test disconnect")
+
+            self.assertTrue(handle.closed)
+            self.assertIsNone(worker.rx_file_handle)
+            self.assertFalse(os.path.exists(temp_path))
+            self.assertFalse(worker._rx_file_finalizing)
+            self.assertTrue(worker._shutdown_condition.acquire(timeout=0.1))
+            worker._shutdown_condition.release()
+
+
+if __name__ == "__main__":
+    unittest.main()
