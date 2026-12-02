@@ -1690,6 +1690,7 @@ class SerialWorker(threading.Thread):
       self._finalize_worker_resources()
 
   def _incoming_frame_is_rejected_during_shutdown(self, frame: ABFPFrame) -> bool:
+    self._ensure_shutdown_state()
     frame_type = frame.frame_type
     with self._shutdown_condition:
       if not self.shutting_down:
