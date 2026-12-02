@@ -102,6 +102,7 @@ class SerialWorker(threading.Thread):
     self._background_threads = set()
     self._active_background_tasks = 0
     self._tx_inflight = 0
+    self._active_outbound_waiters = 0
     self._resources_finalized = False
     self._resource_finalize_error = None
     self._rx_file_finalizing = False
@@ -171,6 +172,7 @@ class SerialWorker(threading.Thread):
         "_background_threads": set(),
         "_active_background_tasks": 0,
         "_tx_inflight": 0,
+        "_active_outbound_waiters": 0,
         "_resources_finalized": False,
         "_resource_finalize_error": None,
         "_rx_file_finalizing": False,
@@ -356,7 +358,11 @@ class SerialWorker(threading.Thread):
         else:
           with pending_lock:
             outbound_idle = not getattr(self, "fs_pending_requests", {})
-        operations_idle = producers_idle and outbound_idle
+        operations_idle = (
+            producers_idle
+            and outbound_idle
+            and self._active_outbound_waiters == 0
+        )
         if producers_idle and self._background_threads:
           threads_to_join = list(self._background_threads)
 
@@ -1297,12 +1303,30 @@ class SerialWorker(threading.Thread):
   def send_rfs_request_sync(
       self, request: Dict[str, Any], timeout: float = 15.0
   ) -> Dict[str, Any]:
-    """Send one UUID-correlated RFS operation over the existing FS frame family.
+    """Send one UUID-correlated RFS operation and track its lifetime for Drain.
 
     A timeout is UNKNOWN, never FAILED. A caller may explicitly invoke this
     method again with the same request_id and identical operation payload;
     the B-side RequestBroker enforces de-duplication.
     """
+    self._ensure_shutdown_state()
+    with self._shutdown_condition:
+      if self.shutting_down:
+        return self._worker_shutting_down_result(
+            request.get("rfs_action"), request.get("request_id")
+        )
+      self._active_outbound_waiters += 1
+      self._shutdown_condition.notify_all()
+    try:
+      return self._send_rfs_request_sync_admitted(request, timeout)
+    finally:
+      with self._shutdown_condition:
+        self._active_outbound_waiters = max(0, self._active_outbound_waiters - 1)
+        self._shutdown_condition.notify_all()
+
+  def _send_rfs_request_sync_admitted(
+      self, request: Dict[str, Any], timeout: float = 15.0
+  ) -> Dict[str, Any]:
     self._ensure_shutdown_state()
     with self._shutdown_condition:
       if self.shutting_down:
