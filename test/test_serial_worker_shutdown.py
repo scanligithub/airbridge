@@ -7,10 +7,12 @@ import tempfile
 import threading
 import time
 import unittest
+import uuid
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from protocol import ABFPFrame, FrameParser, FrameType
+from request_tracker import RequestTracker
 from serial_worker import SerialWorker
 
 
@@ -169,6 +171,65 @@ class SerialWorkerShutdownRegressionTests(unittest.TestCase):
         self._assert_transient_io_error_keeps_worker_alive(
             fail_read=False, fail_write=True
         )
+
+    def _wait_for_pending_fs_request(self, worker):
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            with worker.fs_pending_lock:
+                if worker.fs_pending_requests:
+                    return
+            time.sleep(0.005)
+        self.fail("outbound FS/RFS request was not admitted")
+
+    def test_shutdown_wakes_and_drains_pending_fs_sync_caller(self):
+        worker = SerialWorker.__new__(SerialWorker)
+        worker._ensure_shutdown_state()
+        worker.send_frame = lambda *_args, **_kwargs: None
+        result = []
+        caller = threading.Thread(
+            target=lambda: result.append(
+                worker.send_fs_request_sync({"action": "eda_versions"}, timeout=5.0)
+            )
+        )
+        caller.start()
+        self._wait_for_pending_fs_request(worker)
+
+        worker.begin_shutdown()
+        caller.join(timeout=1.0)
+
+        self.assertFalse(caller.is_alive())
+        self.assertEqual(result[0]["request_state"], "unknown")
+        self.assertTrue(worker.wait_for_idle(timeout=1.0))
+        self.assertFalse(worker.fs_pending_requests)
+
+    def test_shutdown_wakes_and_drains_pending_rfs_sync_caller(self):
+        worker = SerialWorker.__new__(SerialWorker)
+        worker._ensure_shutdown_state()
+        worker.request_tracker = RequestTracker()
+        worker.send_frame = lambda *_args, **_kwargs: None
+        request = {
+            "request_id": str(uuid.uuid4()),
+            "rfs_action": "stat",
+            "root_id": "workspace",
+            "relative_path": "pending.txt",
+        }
+        result = []
+        caller = threading.Thread(
+            target=lambda: result.append(
+                worker.send_rfs_request_sync(request, timeout=5.0)
+            )
+        )
+        caller.start()
+        self._wait_for_pending_fs_request(worker)
+
+        worker.begin_shutdown()
+        caller.join(timeout=1.0)
+
+        self.assertFalse(caller.is_alive())
+        self.assertEqual(result[0]["request_state"], "unknown")
+        self.assertTrue(worker.wait_for_idle(timeout=1.0))
+        self.assertFalse(worker.fs_pending_requests)
+        self.assertEqual(worker._active_outbound_waiters, 0)
 
     def test_shutdown_discards_undeliverable_tx_only_after_producers_idle(self):
         worker = SerialWorker.__new__(SerialWorker)
