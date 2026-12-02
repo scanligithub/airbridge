@@ -105,6 +105,7 @@ class SerialWorker(threading.Thread):
     self._active_outbound_waiters = 0
     self._resources_finalized = False
     self._resource_finalize_error = None
+    self._disconnect_requested = False
     self._rx_file_finalizing = False
     self._rx_shutdown_abort_requested = False
     self._rx_abort_notify_peer = False
@@ -176,6 +177,7 @@ class SerialWorker(threading.Thread):
         "_active_outbound_waiters": 0,
         "_resources_finalized": False,
         "_resource_finalize_error": None,
+        "_disconnect_requested": False,
         "_rx_file_finalizing": False,
         "_rx_shutdown_abort_requested": False,
         "_rx_abort_notify_peer": False,
@@ -602,21 +604,21 @@ class SerialWorker(threading.Thread):
   def disconnect_serial(self):
     self._ensure_shutdown_state()
     current_thread_is_worker = threading.current_thread() is self
-    abort_rx_now = False
     with self._shutdown_condition:
       if self.shutting_down and not current_thread_is_worker:
         return self._worker_shutting_down_result("serial.disconnect")
-      if getattr(self, "rx_file_handle", None) is not None:
-        started_event = getattr(self, "_started", None)
-        worker_started = bool(started_event and started_event.is_set())
-        if current_thread_is_worker or not worker_started or not self.is_alive():
-          abort_rx_now = True
-        else:
-          # The RX handle is Worker-owned. Ask run() to close it after the
-          # current frame handler finishes instead of racing a GUI caller.
-          self._rx_shutdown_abort_requested = True
-          self._rx_abort_notify_peer = False
-          self._shutdown_condition.notify_all()
+      started_event = getattr(self, "_started", None)
+      worker_alive = bool(
+          started_event and started_event.is_set()
+          and self.running and self.is_alive()
+      )
+      if not current_thread_is_worker and worker_alive:
+        # The Worker owns its serial port and RX file handle. Ask run() to
+        # perform the disconnect after the current frame handler completes.
+        self._disconnect_requested = True
+        self._shutdown_condition.notify_all()
+        return {"success": True, "state": "disconnect_requested"}
+
     with self.lock:
       serial_instance = self.ser
       if serial_instance is not None:
@@ -630,10 +632,10 @@ class SerialWorker(threading.Thread):
         else:
           self.ser = None
       self.sig.sig_connected.emit(False, "串口已断开")
-    if abort_rx_now:
-      self._abort_rx_file_receive("serial link disconnected")
+    self._abort_rx_file_receive("serial link disconnected")
     self._reset_session_peer_status("serial link disconnected")
     self.request_tracker.fail_all_pending("serial link disconnected")
+    return {"success": True, "state": "disconnected"}
 
   def _new_session_peer_status(
       self,
@@ -1730,6 +1732,12 @@ class SerialWorker(threading.Thread):
   def run(self):
     try:
       while self.running:
+        with self._shutdown_condition:
+          disconnect_requested = self._disconnect_requested
+          self._disconnect_requested = False
+        if disconnect_requested:
+          self.disconnect_serial()
+
         had_activity = False
         with self.lock:
           ser_inst = self.ser
