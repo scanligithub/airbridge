@@ -320,6 +320,30 @@ class SerialWorkerShutdownRegressionTests(unittest.TestCase):
             self.assertFalse(worker._rx_file_finalizing)
             self.assertTrue(waiter_notified.is_set())
 
+    def test_external_disconnect_defers_rx_handle_cleanup_to_worker_thread(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_path = os.path.join(temp_dir, "_temp_disconnect.bin")
+            with open(temp_path, "wb") as stream:
+                stream.write(b"partial")
+            handle = open(temp_path, "ab")
+            port = _FakePort()
+            worker = _worker_with_port(port)
+            worker.rx_file_handle = handle
+            worker.rx_target_dir = temp_dir
+            worker.rx_file_name = "disconnect.bin"
+            worker.start()
+
+            worker.disconnect_serial()
+
+            deadline = time.monotonic() + 1.0
+            while not handle.closed and time.monotonic() < deadline:
+                time.sleep(0.005)
+
+            self.assertTrue(handle.closed)
+            self.assertFalse(os.path.exists(temp_path))
+            self.assertTrue(worker.is_alive())
+            self.assertTrue(worker.stop(timeout=1.0))
+
     def test_stop_timeout_does_not_force_close_live_worker_or_serial(self):
         port = _FakePort()
         worker = _worker_with_port(port)
