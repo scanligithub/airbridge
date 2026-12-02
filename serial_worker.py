@@ -1293,6 +1293,8 @@ class SerialWorker(threading.Thread):
     ok = wait_event.wait(timeout=timeout)
     with self.fs_pending_lock:
       data = self.fs_pending_requests.pop(req_id, None)
+    with self._shutdown_condition:
+      self._shutdown_condition.notify_all()
 
     if not ok or not data or not data["response"]:
       return {
