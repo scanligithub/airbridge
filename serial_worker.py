@@ -1845,43 +1845,58 @@ class SerialWorker(threading.Thread):
 
     elif frame.frame_type == FrameType.FILE_END:
       if self.rx_file_handle:
-        if self.rx_filesize > 0:
-          self.rx_file_handle.truncate(self.rx_filesize)
-        self.rx_file_handle.flush()
-        self.rx_file_handle.close()
-        self.rx_file_handle = None
-        temp_path = os.path.join(
-            self.rx_target_dir, f"_temp_{self.rx_file_name}"
-        )
-        final_path = os.path.join(self.rx_target_dir, self.rx_file_name)
-        if os.path.exists(final_path):
-          os.remove(final_path)
-        os.rename(temp_path, final_path)
-        self.sig.sig_rx_log.emit(
-            "SUCCESS",
-            f"文件 [{self.rx_file_name}] 已成功落盘于 {final_path}！",
-        )
-        self.sig.sig_file_done.emit(self.rx_file_name)
-        self.send_frame(FrameType.ACK, b"END_ACK")
+        with self._shutdown_condition:
+          self._rx_file_finalizing = True
+        try:
+          rx_handle = self.rx_file_handle
+          if self.rx_filesize > 0:
+            rx_handle.truncate(self.rx_filesize)
+          rx_handle.flush()
+          rx_handle.close()
+          self.rx_file_handle = None
+          temp_path = os.path.join(
+              self.rx_target_dir, f"_temp_{self.rx_file_name}"
+          )
+          final_path = os.path.join(self.rx_target_dir, self.rx_file_name)
+          if os.path.exists(final_path):
+            os.remove(final_path)
+          os.rename(temp_path, final_path)
+          self.sig.sig_rx_log.emit(
+              "SUCCESS",
+              f"文件 [{self.rx_file_name}] 已成功落盘于 {final_path}！",
+          )
+          self.sig.sig_file_done.emit(self.rx_file_name)
+          # Queue the final ACK before marking RX receive state idle.
+          self.send_frame(FrameType.ACK, b"END_ACK")
+        finally:
+          with self._shutdown_condition:
+            self._rx_file_finalizing = False
+            self._shutdown_condition.notify_all()
 
     elif frame.frame_type == FrameType.FILE_ABORT:
-      if self.rx_file_handle:
-        self.rx_file_handle.close()
-        self.rx_file_handle = None
-        temp_path = os.path.join(
-            self.rx_target_dir, f"_temp_{self.rx_file_name}"
-        )
-        if os.path.exists(temp_path):
-          try:
-            os.remove(temp_path)
-          except Exception:
-            pass
-      self.sig.sig_rx_log.emit(
-          "WARN", "对端中止了文件传输，已清理临时碎片。"
-      )
-      self.sig.sig_file_aborted.emit("对端已取消发送")
       with self._shutdown_condition:
-        self._shutdown_condition.notify_all()
+        self._rx_file_finalizing = True
+      try:
+        rx_handle = self.rx_file_handle
+        if rx_handle:
+          rx_handle.close()
+          self.rx_file_handle = None
+          temp_path = os.path.join(
+              self.rx_target_dir, f"_temp_{self.rx_file_name}"
+          )
+          if os.path.exists(temp_path):
+            try:
+              os.remove(temp_path)
+            except Exception:
+              pass
+        self.sig.sig_rx_log.emit(
+            "WARN", "对端中止了文件传输，已清理临时碎片。"
+        )
+        self.sig.sig_file_aborted.emit("对端已取消发送")
+      finally:
+        with self._shutdown_condition:
+          self._rx_file_finalizing = False
+          self._shutdown_condition.notify_all()
 
     elif frame.frame_type == FrameType.EDA_LOG_STREAM:
       self.sig.sig_eda_log.emit(frame.payload.decode("utf-8", errors="ignore"))
