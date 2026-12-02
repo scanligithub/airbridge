@@ -9,7 +9,7 @@ import time
 import unittest
 import uuid
 
-from request_broker import RequestBroker
+from request_broker import RequestBroker, RequestBrokerError
 
 
 class RequestBrokerTests(unittest.TestCase):
@@ -429,7 +429,7 @@ class RequestBrokerTests(unittest.TestCase):
         request_id = str(uuid.uuid4())
         self.assertTrue(self.broker.begin_shutdown())
         self.assertTrue(self.broker.begin_shutdown())
-        with self.assertRaisesRegex(Exception, "shutting down"):
+        with self.assertRaisesRegex(RequestBrokerError, "shutting down"):
             self.broker.execute(
                 request_id,
                 "shell.exec",
@@ -472,7 +472,7 @@ class RequestBrokerTests(unittest.TestCase):
         self.assertEqual(result_holder["state"], "completed")
         self.assertTrue(self.broker.wait_for_idle(timeout=1.0))
         self.assertTrue(self.broker.close(timeout=1.0))
-        with self.assertRaisesRegex(Exception, "closed"):
+        with self.assertRaisesRegex(RequestBrokerError, "closed"):
             self.broker.get(request_id)
 
     def test_admitted_execute_can_enter_after_shutdown_gate_closes(self):
