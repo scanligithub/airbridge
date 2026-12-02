@@ -102,12 +102,12 @@ GUI close request
   4. SerialWorker.wait_for_idle(): keep RX/TX alive while all previously accepted
      Worker tasks finish their RequestBroker.execute() calls and send/receive
      required responses
-  5. RequestBroker.begin_shutdown(): close execute admission after Worker has
-     confirmed that no Worker task can make another execute() call
-  6. RequestBroker.wait_for_idle() & close(): drain active execute/heartbeat,
-     then close SQLite only after idle is confirmed
-  7. SerialWorker.stop(): stop main loop; run() finally closes serial and settles
-     pending requests; Join confirms the Worker thread has exited
+  5. SerialWorker.stop(): stop main loop; run() finally closes serial and settles
+     pending requests; Join confirms the Worker thread and all owned tasks exited
+  6. RequestBroker.begin_shutdown(): close execute admission; no Worker caller
+     remains that could issue another execute()
+  7. RequestBroker.wait_for_idle() & close(): confirm active execute/heartbeat
+     are finished, then close SQLite
   8. Confirm all owned resources are released
   9. Coordinator reports STOPPED; GUI thread sets completion flag and calls close()
 ```
@@ -117,8 +117,8 @@ GUI close request
 - HTTP 先停止接入，避免停机期间新 HTTP 工作进入 Worker。
 - SerialWorker 在 Drain 阶段仍须维持必要的串口收发能力；不得过早停止 TX/RX。
 - 当前代码的调用方向是 Worker 后台任务调用 `RequestBroker.execute()`；Broker 不依赖 Worker 或串口。因此 SQLite close 必须晚于所有可能调用 Broker 的 Worker 任务退出。
-- **关键顺序约束**：Worker 先关闭入向/出向业务任务接纳，并 Drain 所有停机前已接纳的 Worker 任务；此期间 Broker 仍允许这些已接纳任务进入并完成 `execute()`。只有 Worker 明确确认没有任何任务仍可能调用 Broker 后，才调用 `RequestBroker.begin_shutdown()`，随后 Drain heartbeat/active execute 并 close SQLite。最后才停止 Worker 主循环并释放串口。
-- 不得在 Worker 尚有“已接纳但尚未进入 execute()”的任务时提前关闭 Broker admission；否则这些任务会被错误拒绝，或需要引入显式 Broker admission lease/reservation 机制。当前设计优先采用上述顺序，不额外引入 lease。
+- **关键顺序约束**：Worker 先关闭入向/出向业务任务接纳，并 Drain 所有停机前已接纳的 Worker 任务；此期间 Broker 仍允许这些已接纳任务进入并完成 `execute()`。随后停止 Worker 主循环、在 Worker 自身 finally 中关闭串口，并 Join 确认 Worker 及其受管子任务全部退出。只有此后才调用 `RequestBroker.begin_shutdown()`，再 Drain heartbeat/active execute 并 close SQLite。这样从生命周期上保证没有 Worker 线程会在 SQLite close 后再次调用 Broker。
+- 不得在 Worker 尚有“已接纳但尚未进入 execute()”的任务时提前关闭 Broker admission；否则这些任务会被错误拒绝，或需要引入显式 Broker admission lease/reservation 机制。当前设计优先采用“Worker 完整退出后再关闭 Broker admission”的顺序，不额外引入 lease。
 - 若实现发现实际调用依赖关系与上述顺序不符，应在 PR 中调整子阶段顺序并补充依赖图，不能仅靠延长超时掩盖竞态。
 
 ## 6. HTTP Server 与 AgentExecutionRelease 线程
@@ -184,7 +184,7 @@ GUI close request
 - `wait_for_idle(timeout)`：等待活动 execute 和 heartbeat 线程结束。
 - `close(timeout)`：仅在 idle 被确认后关闭 SQLite；超时返回失败且连接保持打开。
 
-**调用顺序约束**：不能仅因为 GUI 已进入 QUIESCING 就立即调用 Broker 的 `begin_shutdown()`。Worker 在 QUIESCING 前已接收并登记、但尚未调度到 `execute()` 的任务，仍须能够进入 Broker。推荐由 Coordinator 先完成 Worker admission shutdown 与 Worker task Drain，再关闭 Broker admission。若未来改用 Broker admission lease，则必须证明 lease 覆盖任务从 Worker 接收到 Broker execute 登记的整个窗口，并增加确定性竞态测试。
+**调用顺序约束**：不能仅因为 GUI 已进入 QUIESCING 就立即调用 Broker 的 `begin_shutdown()`。Worker 在 QUIESCING 前已接收并登记、但尚未调度到 `execute()` 的任务，仍须能够进入 Broker。推荐由 Coordinator 先完成 Worker admission shutdown、Worker task Drain、Worker 主线程停止及 Join，再关闭 Broker admission。若未来改用 Broker admission lease，则必须证明 lease 覆盖任务从 Worker 接收到 Broker execute 登记的整个窗口，并增加确定性竞态测试。
 
 实现要求：
 
