@@ -452,8 +452,9 @@ class SerialWorker(threading.Thread):
 
     self._abort_rx_file_receive("SerialWorker stopped during file receive")
 
-    if hasattr(self, "session_protocol_lock"):
-      self._reset_session_peer_status(reason)
+    reset_session_status = getattr(self, "_reset_session_peer_status", None)
+    if callable(reset_session_status):
+      reset_session_status(reason)
 
     with self.lock:
       serial_instance = self.ser
