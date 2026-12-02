@@ -560,8 +560,11 @@ lock.__enter__()
 print("LOCKED", flush=True)
 time.sleep(60)
 '''
+        # Launch the base interpreter directly so Windows venv launcher shims
+        # do not stay alive or leave the lock-holder process orphaned on terminate().
+        holder_python = getattr(sys, "_base_executable", sys.executable)
         process = subprocess.Popen(
-            [sys.executable, "-c", holder, str(SCRIPTS_DIR), str(lock_context_path)],
+            [holder_python, "-c", holder, str(SCRIPTS_DIR), str(lock_context_path)],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
