@@ -235,7 +235,6 @@ class SerialWorkerShutdownRegressionTests(unittest.TestCase):
         worker = SerialWorker.__new__(SerialWorker)
         worker._ensure_shutdown_state()
         worker.ser = None
-        worker.shutting_down = True
         worker.tx_high_queue.put(object())
         worker.tx_low_queue.put(object())
         entered = threading.Event()
@@ -244,6 +243,9 @@ class SerialWorkerShutdownRegressionTests(unittest.TestCase):
             lambda: (entered.set(), release.wait(timeout=1.0))
         )
         self.assertTrue(entered.wait(timeout=0.5))
+        with worker._shutdown_condition:
+            worker.shutting_down = True
+            worker._shutdown_event.set()
 
         waiter_done = threading.Event()
         result = []
