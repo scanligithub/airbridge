@@ -26,6 +26,15 @@ class _FakePort:
         self.fail_write = fail_write
         self.closed = False
 
+class _FailClosePort:
+    def __init__(self):
+        self.is_open = True
+        self.close_calls = 0
+
+    def close(self):
+        self.close_calls += 1
+        raise OSError("simulated driver close failure")
+
     @property
     def in_waiting(self):
         if self.fail_read:
@@ -165,6 +174,19 @@ class SerialWorkerShutdownRegressionTests(unittest.TestCase):
             self.assertFalse(os.path.exists(temp_path))
             self.assertTrue(worker.stop(timeout=1.0))
             self.assertFalse(worker.is_alive())
+
+    def test_finalizer_retains_serial_handle_when_close_fails(self):
+        port = _FailClosePort()
+        worker = SerialWorker.__new__(SerialWorker)
+        worker._ensure_shutdown_state()
+        worker.ser = port
+        worker.sig = SimpleNamespace(sig_connected=_Signal(), sig_rx_log=_Signal())
+
+        worker._finalize_worker_resources()
+
+        self.assertIs(worker.ser, port)
+        self.assertEqual(port.close_calls, 1)
+        self.assertIn("simulated driver close failure", worker._resource_finalize_error)
 
 
 if __name__ == "__main__":
