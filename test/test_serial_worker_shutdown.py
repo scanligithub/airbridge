@@ -126,8 +126,32 @@ class SerialWorkerShutdownRegressionTests(unittest.TestCase):
         worker.shutting_down = True
         worker.tx_high_queue.put(object())
         worker.tx_low_queue.put(object())
+        registered_task = object()
+        worker._background_threads.add(registered_task)
+        worker._active_background_tasks = 1
 
-        self.assertTrue(worker.wait_for_idle(timeout=0.1))
+        waiter_done = threading.Event()
+        result = []
+
+        def wait_for_idle():
+            result.append(worker.wait_for_idle(timeout=1.0))
+            waiter_done.set()
+
+        waiter = threading.Thread(target=wait_for_idle)
+        waiter.start()
+        time.sleep(0.03)
+        self.assertFalse(waiter_done.is_set())
+        self.assertEqual(worker.tx_high_queue.qsize(), 1)
+        self.assertEqual(worker.tx_low_queue.qsize(), 1)
+
+        with worker._shutdown_condition:
+            worker._background_threads.remove(registered_task)
+            worker._active_background_tasks = 0
+            worker._shutdown_condition.notify_all()
+
+        waiter.join(timeout=1.0)
+        self.assertTrue(waiter_done.is_set())
+        self.assertEqual(result, [True])
         self.assertTrue(worker.tx_high_queue.empty())
         self.assertTrue(worker.tx_low_queue.empty())
         self.assertEqual(worker._tx_dropped_on_shutdown, 2)
