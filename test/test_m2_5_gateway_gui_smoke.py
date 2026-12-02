@@ -22,6 +22,18 @@ import airbridge_ui
 import serial_worker
 
 
+def _isolated_user_environment(root: str) -> dict[str, str]:
+    """Keep GUI adapter discovery away from the real user's client configs."""
+    base = Path(root)
+    home = base / "user-home"
+    return {
+        "USERPROFILE": str(home),
+        "HOME": str(home),
+        "APPDATA": str(base / "appdata"),
+        "LOCALAPPDATA": str(base / "local-app-data"),
+        "XDG_CONFIG_HOME": str(base / "xdg-config"),
+    }
+
 class _CredentialStoreProbe:
     def __init__(self):
         self.present_agents: set[str] = set()
@@ -97,7 +109,7 @@ class GatewayGuiSmokeTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Credential Manager GUI controls require Windows")
     def test_agent_credential_buttons_require_registry_and_vault(self):
         with tempfile.TemporaryDirectory(prefix="airbridge-gateway-agent-controls-") as temp:
-            env = {"LOCALAPPDATA": temp}
+            env = _isolated_user_environment(temp)
             with (
                 patch.dict(os.environ, env, clear=False),
                 patch(
@@ -139,7 +151,7 @@ class GatewayGuiSmokeTests(unittest.TestCase):
 
     def test_main_window_loads_policy_and_both_client_adapter_panels(self):
         with tempfile.TemporaryDirectory(prefix="airbridge-gateway-gui-") as temp:
-            env = {"LOCALAPPDATA": temp}
+            env = _isolated_user_environment(temp)
             with (
                 patch.dict(os.environ, env, clear=False),
                 patch(
@@ -232,10 +244,8 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                 }),
                 encoding="utf-8",
             )
-            env = {
-                "LOCALAPPDATA": str(root / "local-app-data"),
-                "OPENCODE_CONFIG_DIR": str(config_dir),
-            }
+            env = _isolated_user_environment(str(root))
+            env["OPENCODE_CONFIG_DIR"] = str(config_dir)
             with (
                 patch.dict(os.environ, env, clear=False),
                 patch(
