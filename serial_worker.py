@@ -535,7 +535,9 @@ class SerialWorker(threading.Thread):
           # Do not overwrite a port handle whose previous close failed.
           if existing_port is not None:
             if getattr(existing_port, "is_open", False):
-              existing_port.close()
+              raise RuntimeError(
+                  "existing serial port is still open; disconnect it before reconnecting"
+              )
             self.ser = None
           self.parser = FrameParser()
           self.ser = serial.Serial(port, baudrate=baud, timeout=0.1)
