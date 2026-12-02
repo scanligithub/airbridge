@@ -142,6 +142,7 @@ class SerialWorkerShutdownRegressionTests(unittest.TestCase):
         self.assertEqual(result, [True])
         self.assertEqual(worker._active_background_tasks, 0)
         self.assertFalse(worker._background_threads)
+        self.assertFalse(task.is_alive())
 
     def test_new_inbound_shell_request_is_rejected_after_shutdown_gate(self):
         worker = SerialWorker.__new__(SerialWorker)
@@ -176,9 +177,12 @@ class SerialWorkerShutdownRegressionTests(unittest.TestCase):
         worker.shutting_down = True
         worker.tx_high_queue.put(object())
         worker.tx_low_queue.put(object())
-        registered_task = object()
-        worker._background_threads.add(registered_task)
-        worker._active_background_tasks = 1
+        entered = threading.Event()
+        release = threading.Event()
+        worker._start_background_task(
+            lambda: (entered.set(), release.wait(timeout=1.0))
+        )
+        self.assertTrue(entered.wait(timeout=0.5))
 
         waiter_done = threading.Event()
         result = []
@@ -194,11 +198,7 @@ class SerialWorkerShutdownRegressionTests(unittest.TestCase):
         self.assertEqual(worker.tx_high_queue.qsize(), 1)
         self.assertEqual(worker.tx_low_queue.qsize(), 1)
 
-        with worker._shutdown_condition:
-            worker._background_threads.remove(registered_task)
-            worker._active_background_tasks = 0
-            worker._shutdown_condition.notify_all()
-
+        release.set()
         waiter.join(timeout=1.0)
         self.assertTrue(waiter_done.is_set())
         self.assertEqual(result, [True])
