@@ -103,6 +103,7 @@ class SerialWorker(threading.Thread):
     self._active_background_tasks = 0
     self._tx_inflight = 0
     self._resources_finalized = False
+    self._resource_finalize_error = None
     self._rx_file_finalizing = False
     self._rx_shutdown_abort_requested = False
     self._tx_dropped_on_shutdown = 0
@@ -171,6 +172,7 @@ class SerialWorker(threading.Thread):
         "_active_background_tasks": 0,
         "_tx_inflight": 0,
         "_resources_finalized": False,
+        "_resource_finalize_error": None,
         "_rx_file_finalizing": False,
         "_rx_shutdown_abort_requested": False,
         "_tx_dropped_on_shutdown": 0,
@@ -365,12 +367,19 @@ class SerialWorker(threading.Thread):
     if not (started_event and started_event.is_set()):
       # Safe fallback for tests/callers that constructed but never started Thread.
       self._finalize_worker_resources()
-      return True
+      return (
+          getattr(self, "ser", None) is None
+          and getattr(self, "_resource_finalize_error", None) is None
+      )
     if threading.current_thread() is self:
       return False
     remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
     self.join(timeout=remaining)
-    return not self.is_alive()
+    return (
+        not self.is_alive()
+        and getattr(self, "ser", None) is None
+        and getattr(self, "_resource_finalize_error", None) is None
+    )
 
   def _finalize_worker_resources(self) -> None:
     """Release resources from run() finally, or locally if the Thread never started."""
@@ -408,15 +417,17 @@ class SerialWorker(threading.Thread):
 
     with self.lock:
       serial_instance = self.ser
-      self.ser = None
       if serial_instance is not None:
         try:
           if getattr(serial_instance, "is_open", False):
             serial_instance.close()
         except Exception as exc:
+          self._resource_finalize_error = str(exc)
           logger = getattr(getattr(self, "sig", None), "sig_rx_log", None)
           if logger is not None:
-            logger.emit("WARN", f"关闭串口时发生异常: {exc}")
+            logger.emit("WARN", f"关闭串口时发生异常，保留句柄供诊断: {exc}")
+        else:
+          self.ser = None
 
     connected_signal = getattr(getattr(self, "sig", None), "sig_connected", None)
     if connected_signal is not None:
