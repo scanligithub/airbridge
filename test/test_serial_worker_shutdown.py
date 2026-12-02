@@ -193,13 +193,21 @@ class SerialWorkerShutdownRegressionTests(unittest.TestCase):
         )
         caller.start()
         self._wait_for_pending_fs_request(worker)
+        drain_result = []
+        drain = threading.Thread(
+            target=lambda: drain_result.append(worker.wait_for_idle(timeout=1.0))
+        )
+        drain.start()
+        time.sleep(0.03)
+        self.assertTrue(drain.is_alive())
 
         worker.begin_shutdown()
         caller.join(timeout=1.0)
+        drain.join(timeout=1.0)
 
         self.assertFalse(caller.is_alive())
         self.assertEqual(result[0]["request_state"], "unknown")
-        self.assertTrue(worker.wait_for_idle(timeout=1.0))
+        self.assertEqual(drain_result, [True])
         self.assertFalse(worker.fs_pending_requests)
 
     def test_shutdown_wakes_and_drains_pending_rfs_sync_caller(self):
@@ -221,14 +229,23 @@ class SerialWorkerShutdownRegressionTests(unittest.TestCase):
         )
         caller.start()
         self._wait_for_pending_fs_request(worker)
+        drain_result = []
+        drain = threading.Thread(
+            target=lambda: drain_result.append(worker.wait_for_idle(timeout=1.0))
+        )
+        drain.start()
+        time.sleep(0.03)
+        self.assertTrue(drain.is_alive())
 
         worker.begin_shutdown()
         caller.join(timeout=1.0)
+        drain.join(timeout=1.0)
 
         self.assertFalse(caller.is_alive())
         self.assertEqual(result[0]["request_state"], "unknown")
-        self.assertTrue(worker.wait_for_idle(timeout=1.0))
+        self.assertEqual(drain_result, [True])
         self.assertFalse(worker.fs_pending_requests)
+        self.assertEqual(worker._active_outbound_waiters, 0)
         self.assertEqual(worker._active_outbound_waiters, 0)
 
     def test_shutdown_discards_undeliverable_tx_only_after_producers_idle(self):
