@@ -322,7 +322,7 @@ class SerialWorkerShutdownRegressionTests(unittest.TestCase):
         worker.ser = port
         worker.sig = SimpleNamespace(sig_connected=_Signal(), sig_rx_log=_Signal())
 
-        worker._finalize_worker_resources()
+        self.assertFalse(worker.stop(timeout=0.1))
 
         self.assertIs(worker.ser, port)
         self.assertEqual(port.close_calls, 1)
