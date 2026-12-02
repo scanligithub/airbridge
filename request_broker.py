@@ -43,7 +43,11 @@ class RequestBroker:
         self.running_stale_seconds = max(0.1, float(running_stale_seconds))
         self.heartbeat_interval_seconds = max(0.05, float(heartbeat_interval_seconds))
         self._lock = threading.RLock()
+        self._condition = threading.Condition(self._lock)
         self._closed = False
+        self._shutdown_started = False
+        self._active_execute = 0
+        self._heartbeat_threads = set()
 
         parent = Path(self.db_path).expanduser().resolve().parent
         parent.mkdir(parents=True, exist_ok=True)
@@ -175,18 +179,23 @@ class RequestBroker:
     def _heartbeat_request(
         self, request_id: str, stop_event: threading.Event
     ) -> None:
-        while not stop_event.wait(self.heartbeat_interval_seconds):
-            with self._lock:
-                if self._closed:
-                    return
-                self._conn.execute(
-                    """
-                    UPDATE broker_requests
-                    SET updated_at = ?
-                    WHERE request_id = ? AND state = 'running'
-                    """,
-                    (time.time(), request_id),
-                )
+        try:
+            while not stop_event.wait(self.heartbeat_interval_seconds):
+                with self._lock:
+                    if self._closed:
+                        return
+                    self._conn.execute(
+                        """
+                        UPDATE broker_requests
+                        SET updated_at = ?
+                        WHERE request_id = ? AND state = 'running'
+                        """,
+                        (time.time(), request_id),
+                    )
+        finally:
+            with self._condition:
+                self._heartbeat_threads.discard(threading.current_thread())
+                self._condition.notify_all()
 
     def _prune_locked(self, now: float, reserve_slot: bool = False) -> None:
         self._mark_stale_running_locked(now)
@@ -220,6 +229,30 @@ class RequestBroker:
             )
 
     def execute(
+        self,
+        request_id: str,
+        request_kind: str,
+        payload: Dict[str, Any],
+        executor: Callable[[], Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        # Admission and active-call registration are atomic with begin_shutdown().
+        with self._condition:
+            if self._closed:
+                raise RequestBrokerError("request broker is closed")
+            if self._shutdown_started:
+                raise RequestBrokerError("request broker is shutting down")
+            self._active_execute += 1
+            self._condition.notify_all()
+        try:
+            return self._execute_admitted(
+                request_id, request_kind, payload, executor
+            )
+        finally:
+            with self._condition:
+                self._active_execute -= 1
+                self._condition.notify_all()
+
+    def _execute_admitted(
         self,
         request_id: str,
         request_kind: str,
@@ -327,7 +360,14 @@ class RequestBroker:
             name=f"AirBridgeRequestHeartbeat-{normalized_id[:8]}",
             daemon=True,
         )
-        heartbeat_thread.start()
+        with self._condition:
+            self._heartbeat_threads.add(heartbeat_thread)
+            try:
+                heartbeat_thread.start()
+            except Exception:
+                self._heartbeat_threads.discard(heartbeat_thread)
+                self._condition.notify_all()
+                raise
         try:
             raw_result = executor()
             bounded_result = self._bounded_result(raw_result)
@@ -355,7 +395,8 @@ class RequestBroker:
 
         finally:
             heartbeat_stop.set()
-            heartbeat_thread.join(timeout=max(1.0, self.heartbeat_interval_seconds + 0.5))
+            # Do not persist the result or release execute admission before heartbeat exits.
+            heartbeat_thread.join()
 
         result_json = json.dumps(
             bounded_result,
@@ -433,8 +474,49 @@ class RequestBroker:
                 "error": row["error"],
             }
 
-    def close(self) -> None:
-        with self._lock:
-            if not self._closed:
-                self._conn.close()
-                self._closed = True
+    def begin_shutdown(self) -> bool:
+        """Permanently reject new execute calls; safe to call repeatedly."""
+        with self._condition:
+            self._shutdown_started = True
+            self._condition.notify_all()
+            return True
+
+    def wait_for_idle(self, timeout: Optional[float] = None) -> bool:
+        """Wait for all admitted execute calls and heartbeat threads to exit.
+
+        Returns False on timeout and leaves the SQLite connection open.
+        """
+        deadline = None
+        if timeout is not None:
+            deadline = time.monotonic() + max(0.0, float(timeout))
+
+        with self._condition:
+            while self._active_execute or self._heartbeat_threads:
+                if deadline is None:
+                    self._condition.wait()
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._condition.wait(remaining)
+            return True
+
+    def close(self, timeout: Optional[float] = None) -> bool:
+        """Close SQLite only after admitted work and heartbeat threads are idle.
+
+        A timeout is non-destructive: the broker stays quiesced and the
+        connection remains open so a later close() call can retry safely.
+        """
+        self.begin_shutdown()
+        if not self.wait_for_idle(timeout):
+            return False
+
+        with self._condition:
+            if self._closed:
+                return True
+            if self._active_execute or self._heartbeat_threads:
+                return False
+            self._conn.close()
+            self._closed = True
+            self._condition.notify_all()
+            return True
