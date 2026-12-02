@@ -156,7 +156,33 @@ class SerialWorker(threading.Thread):
     self.session_last_peer_message_monotonic: Optional[float] = None
     self.session_peer_status: Dict[str, Any] = self._new_session_peer_status("disconnected")
 
+  def _ensure_shutdown_state(self) -> None:
+    """Initialize lifecycle primitives for legacy __new__-based test workers."""
+    if not hasattr(self, "_shutdown_condition"):
+      self._shutdown_condition = threading.Condition(threading.RLock())
+    defaults = {
+        "shutting_down": False,
+        "_shutdown_event": threading.Event(),
+        "_background_threads": set(),
+        "_active_background_tasks": 0,
+        "_tx_inflight": 0,
+        "_resources_finalized": False,
+        "tx_high_queue": queue.Queue(),
+        "tx_low_queue": queue.Queue(),
+        "lock": threading.Lock(),
+        "seq_counter": 0,
+        "running": True,
+        "file_transfer_abort": False,
+        "is_sending_file": False,
+        "ack_event": threading.Event(),
+        "window_cv": threading.Condition(threading.Lock()),
+    }
+    for name, value in defaults.items():
+      if not hasattr(self, name):
+        setattr(self, name, value)
+
   def _is_shutting_down(self) -> bool:
+    self._ensure_shutdown_state()
     with self._shutdown_condition:
       return self.shutting_down
 
@@ -183,6 +209,7 @@ class SerialWorker(threading.Thread):
       kwargs: Optional[Dict[str, Any]] = None, name: Optional[str] = None,
   ) -> Optional[threading.Thread]:
     """Atomically admit and register a task; always unregister it in finally."""
+    self._ensure_shutdown_state()
     task_kwargs = dict(kwargs or {})
 
     def run_registered_task():
@@ -218,6 +245,7 @@ class SerialWorker(threading.Thread):
 
   def begin_shutdown(self) -> bool:
     """Close all new-work admission while preserving RX/TX for accepted work."""
+    self._ensure_shutdown_state()
     with self._shutdown_condition:
       changed = not self.shutting_down
       self.shutting_down = True
@@ -256,6 +284,7 @@ class SerialWorker(threading.Thread):
 
   def wait_for_idle(self, timeout: Optional[float] = None) -> bool:
     """Wait for registered tasks, active writes, TX queues, and RX file state."""
+    self._ensure_shutdown_state()
     deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
     with self._shutdown_condition:
       while True:
@@ -278,6 +307,7 @@ class SerialWorker(threading.Thread):
 
   def stop(self, timeout: Optional[float] = 5.0) -> bool:
     """Drain first, then stop the loop; a live Worker never has its port force-closed."""
+    self._ensure_shutdown_state()
     deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
     self.begin_shutdown()
     remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
@@ -362,6 +392,7 @@ class SerialWorker(threading.Thread):
       return self.ser is not None and bool(getattr(self.ser, "is_open", False))
 
   def connect_serial(self, port: str, baud: int):
+    self._ensure_shutdown_state()
     with self._shutdown_condition:
       if self.shutting_down:
         return self._worker_shutting_down_result("serial.connect")
@@ -392,6 +423,7 @@ class SerialWorker(threading.Thread):
     return {"success": False, "state": "disconnected", "error": "serial connection failed"}
 
   def disconnect_serial(self):
+    self._ensure_shutdown_state()
     with self._shutdown_condition:
       if self.shutting_down and threading.current_thread() is not self:
         return self._worker_shutting_down_result("serial.disconnect")
@@ -777,6 +809,7 @@ class SerialWorker(threading.Thread):
     return self.get_session_peer_status()
 
   def _start_auto_session_negotiation(self):
+    self._ensure_shutdown_state()
     with self.session_protocol_lock:
       generation = self.session_link_generation
       self._expire_session_handshakes_locked()
@@ -1029,6 +1062,7 @@ class SerialWorker(threading.Thread):
       pending["event"].set()
 
   def send_frame(self, frame_type: int, payload: bytes = b""):
+    self._ensure_shutdown_state()
     with self._shutdown_condition:
       self.seq_counter = (self.seq_counter + 1) & 0xFFFF
       frame = ABFPFrame(frame_type, self.seq_counter, payload)
@@ -1049,6 +1083,7 @@ class SerialWorker(threading.Thread):
   def send_fs_request_sync(
       self, req_dict: Dict[str, Any], timeout: float = 15.0
   ) -> Dict[str, Any]:
+    self._ensure_shutdown_state()
     with self._shutdown_condition:
       if self.shutting_down:
         return self._worker_shutting_down_result(req_dict.get("action"))
@@ -1087,6 +1122,7 @@ class SerialWorker(threading.Thread):
     method again with the same request_id and identical operation payload;
     the B-side RequestBroker enforces de-duplication.
     """
+    self._ensure_shutdown_state()
     with self._shutdown_condition:
       if self.shutting_down:
         return self._worker_shutting_down_result(
@@ -1263,6 +1299,7 @@ class SerialWorker(threading.Thread):
 
   def pull_file_async(self, remote_file_path: str):
     """向对端发起反向拉取文件请求."""
+    self._ensure_shutdown_state()
     with self._shutdown_condition:
       if self.shutting_down:
         return self._worker_shutting_down_result("file.pull")
@@ -1312,6 +1349,7 @@ class SerialWorker(threading.Thread):
     return False
 
   def _send_file_worker(self, file_path: str, remote_dest_dir: str = ""):
+    self._ensure_shutdown_state()
     with self._shutdown_condition:
       if self.shutting_down:
         return
