@@ -95,6 +95,22 @@ class SerialWorker(threading.Thread):
     self.shell_engine.set_output_callback(_shell_output_cb)
     self.lock = threading.Lock()
 
+    # Graceful shutdown admission and task/TX accounting.
+    self._shutdown_condition = threading.Condition(threading.RLock())
+    self.shutting_down = False
+    self._shutdown_event = threading.Event()
+    self._background_threads = set()
+    self._active_background_tasks = 0
+    self._tx_inflight = 0
+    self._active_outbound_waiters = 0
+    self._resources_finalized = False
+    self._resource_finalize_error = None
+    self._disconnect_requested = False
+    self._rx_file_finalizing = False
+    self._rx_shutdown_abort_requested = False
+    self._rx_abort_notify_peer = False
+    self._tx_dropped_on_shutdown = 0
+
     # 滑动窗口流控（Sliding Window Pipeline）状态管理
     self.file_transfer_abort = False
     self.is_sending_file = False
@@ -147,47 +163,524 @@ class SerialWorker(threading.Thread):
     self.session_last_peer_message_monotonic: Optional[float] = None
     self.session_peer_status: Dict[str, Any] = self._new_session_peer_status("disconnected")
 
-  def is_serial_connected(self) -> bool:
+  def _ensure_shutdown_state(self) -> None:
+    """Initialize lifecycle primitives for legacy __new__-based test workers."""
+    if not hasattr(self, "_shutdown_condition"):
+      self._shutdown_condition = threading.Condition(threading.RLock())
+    defaults = {
+        "shutting_down": False,
+        "ser": None,
+        "_shutdown_event": threading.Event(),
+        "_background_threads": set(),
+        "_active_background_tasks": 0,
+        "_active_inbound_frames": 0,
+        "_active_connection_attempts": 0,
+        "_connect_serial_lock": threading.Lock(),
+        "_tx_inflight": 0,
+        "_active_outbound_waiters": 0,
+        "_resources_finalized": False,
+        "_resource_finalize_error": None,
+        "_disconnect_requested": False,
+        "_rx_file_finalizing": False,
+        "_rx_shutdown_abort_requested": False,
+        "_rx_abort_notify_peer": False,
+        "_tx_dropped_on_shutdown": 0,
+        "rx_file_handle": None,
+        "fs_pending_lock": threading.Lock(),
+        "fs_pending_requests": {},
+        "tx_high_queue": queue.Queue(),
+        "tx_low_queue": queue.Queue(),
+        "lock": threading.Lock(),
+        "seq_counter": 0,
+        "running": True,
+        "file_transfer_abort": False,
+        "is_sending_file": False,
+        "ack_event": threading.Event(),
+        "window_cv": threading.Condition(threading.Lock()),
+        "session_protocol_lock": threading.RLock(),
+        "session_pending_handshakes": {},
+        "session_link_generation": 0,
+        "session_negotiation_operation": None,
+        "session_auto_negotiation_generation": None,
+        "session_peer_status": {"state": "disconnected"},
+    }
+    for name, value in defaults.items():
+      if not hasattr(self, name):
+        setattr(self, name, value)
+
+  def _is_shutting_down(self) -> bool:
+    self._ensure_shutdown_state()
+    with self._shutdown_condition:
+      return self.shutting_down
+
+  def _worker_shutting_down_result(
+      self, action: Optional[str] = None, request_id: Optional[str] = None
+  ) -> Dict[str, Any]:
+    result = {
+        "success": False,
+        "state": "shutting_down",
+        "request_state": "rejected",
+        "error": {
+            "code": "WORKER_SHUTTING_DOWN",
+            "message": "SerialWorker is shutting down and no longer accepts new work",
+        },
+    }
+    if action is not None:
+      result["action"] = action
+    if request_id is not None:
+      result["request_id"] = request_id
+    return result
+
+  def _start_background_task(
+      self, target, args: Tuple[Any, ...] = (),
+      kwargs: Optional[Dict[str, Any]] = None, name: Optional[str] = None,
+  ) -> Optional[threading.Thread]:
+    """Atomically admit and register a task for later join during Drain."""
+    self._ensure_shutdown_state()
+    task_kwargs = dict(kwargs or {})
+
+    def run_registered_task():
+      current = threading.current_thread()
+      try:
+        target(*args, **task_kwargs)
+      finally:
+        with self._shutdown_condition:
+          if current in self._background_threads:
+            # Keep the Thread object registered until a Drain waiter joins it;
+            # decrementing here alone would expose a tiny still-alive window.
+            self._active_background_tasks = max(0, self._active_background_tasks - 1)
+          self._shutdown_condition.notify_all()
+
+    with self._shutdown_condition:
+      # Reap completed task Thread objects opportunistically during normal
+      # operation; Drain performs the definitive join before shutdown.
+      for completed_thread in tuple(self._background_threads):
+        if not completed_thread.is_alive():
+          self._background_threads.discard(completed_thread)
+      if self.shutting_down:
+        return None
+      thread = threading.Thread(
+          target=run_registered_task,
+          name=name or f"AirBridgeTask-{getattr(target, '__name__', 'worker')}",
+          daemon=True,
+      )
+      self._background_threads.add(thread)
+      self._active_background_tasks += 1
+      try:
+        thread.start()
+      except Exception:
+        self._background_threads.discard(thread)
+        self._active_background_tasks = max(0, self._active_background_tasks - 1)
+        self._shutdown_condition.notify_all()
+        raise
+      self._shutdown_condition.notify_all()
+      return thread
+
+  def begin_shutdown(self) -> bool:
+    """Close all new-work admission while preserving RX/TX for accepted work."""
+    self._ensure_shutdown_state()
+    with self._shutdown_condition:
+      changed = not self.shutting_down
+      self.shutting_down = True
+      self._shutdown_event.set()
+      if getattr(self, "rx_file_handle", None) is not None:
+        # A peer may disappear without sending FILE_END/FILE_ABORT. Request
+        # a protocol-level abort; the Worker thread performs the actual close.
+        self._rx_shutdown_abort_requested = True
+        self._rx_abort_notify_peer = True
+      self._shutdown_condition.notify_all()
+
+    self.abort_file_send(force=True)
+
+    # Wake synchronous outbound FS/RFS callers. Their remote outcome is no
+    # longer guaranteed once shutdown starts, so settle them as UNKNOWN and
+    # let their own finally paths remove the pending correlation entries.
+    pending_lock = getattr(self, "fs_pending_lock", None)
+    if pending_lock is not None:
+      with pending_lock:
+        for pending in getattr(self, "fs_pending_requests", {}).values():
+          if pending.get("response") is None:
+            pending["response"] = {
+                "success": False,
+                "request_state": "unknown",
+                "error": {
+                    "code": "TRANSPORT_OUTCOME_UNKNOWN",
+                    "message": "SerialWorker shutdown began before the remote response was confirmed",
+                },
+            }
+          pending["event"].set()
+    tracker = getattr(self, "request_tracker", None)
+    fail_pending = getattr(tracker, "fail_all_pending", None)
+    if callable(fail_pending):
+      fail_pending("SerialWorker shutdown began before the remote outcome was confirmed")
+
+    # Wake a registered auto-negotiation waiter so its task can exit.
+    with self.session_protocol_lock:
+      now = time.monotonic()
+      for pending in self.session_pending_handshakes.values():
+        if pending.get("response") is None:
+          pending["response"] = {
+              "state": "shutting_down",
+              "error": "SerialWorker is shutting down",
+          }
+          pending["completed_at"] = now
+          pending["event"].set()
+      operation = self.session_negotiation_operation
+      if operation and operation.get("phase") in ("retry_wait", "negotiating"):
+        operation["phase"] = "completed"
+        operation["completed_at"] = now
+      if self.session_peer_status.get("state") == "negotiating":
+        previous = self.session_peer_status
+        self.session_peer_status = self._new_session_peer_status(
+            "unconfirmed",
+            generation=previous.get("link_generation"),
+            error="SerialWorker is shutting down",
+            last_handshake_id=previous.get("last_handshake_id"),
+            last_handshake_started_at=previous.get("last_handshake_started_at"),
+            last_successful_handshake_at=previous.get("last_successful_handshake_at"),
+        )
+      self.session_auto_negotiation_generation = None
+
+    started_event = getattr(self, "_started", None)
+    if (
+        self._rx_shutdown_abort_requested
+        and not (started_event and started_event.is_set())
+    ):
+      if self._rx_abort_notify_peer:
+        self.send_frame(FrameType.FILE_ABORT, b"WORKER_SHUTTING_DOWN")
+      self._abort_rx_file_receive(
+          "worker shutdown cancelled incomplete receive before thread start"
+      )
+    return changed
+
+  def wait_for_idle(self, timeout: Optional[float] = None) -> bool:
+    """Wait for registered tasks to exit, TX to settle, and RX state to close."""
+    self._ensure_shutdown_state()
+    deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
+    while True:
+      threads_to_join = []
+      with self._shutdown_condition:
+        producers_idle = self._active_background_tasks == 0
+        pending_lock = getattr(self, "fs_pending_lock", None)
+        if pending_lock is None:
+          outbound_idle = True
+        else:
+          with pending_lock:
+            outbound_idle = not getattr(self, "fs_pending_requests", {})
+        operations_idle = (
+            producers_idle
+            and outbound_idle
+            and self._active_outbound_waiters == 0
+            and self._active_inbound_frames == 0
+            and self._active_connection_attempts == 0
+        )
+        if producers_idle and self._background_threads:
+          threads_to_join = list(self._background_threads)
+
+        tasks_idle = operations_idle and not self._background_threads
+        tx_idle = (
+            self.tx_high_queue.empty()
+            and self.tx_low_queue.empty()
+            and self._tx_inflight == 0
+        )
+        rx_idle = (
+            getattr(self, "rx_file_handle", None) is None
+            and not getattr(self, "_rx_file_finalizing", False)
+        )
+        # Once shutdown has closed admission, a disconnected serial link can
+        # never drain queued frames. After all producers have exited, settle
+        # those undeliverable frames as unknown instead of waiting forever.
+        started_event = getattr(self, "_started", None)
+        worker_started = bool(started_event and started_event.is_set())
+        if (
+            self.shutting_down
+            and operations_idle
+            and (not self.is_serial_connected() or not worker_started)
+        ):
+          for pending_queue in (self.tx_high_queue, self.tx_low_queue):
+            while True:
+              try:
+                pending_queue.get_nowait()
+                self._tx_dropped_on_shutdown += 1
+              except queue.Empty:
+                break
+          tx_idle = self._tx_inflight == 0
+
+        if tasks_idle and tx_idle and rx_idle:
+          return True
+
+        if not threads_to_join:
+          if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+              return False
+            self._shutdown_condition.wait(timeout=remaining)
+          else:
+            self._shutdown_condition.wait()
+          continue
+
+      # Join outside the Condition: each registered task has already run its
+      # finally block and decremented the active count, and is now returning.
+      for task_thread in threads_to_join:
+        if task_thread is threading.current_thread():
+          return False
+        remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+        task_thread.join(timeout=remaining)
+
+      alive_threads = []
+      with self._shutdown_condition:
+        for task_thread in threads_to_join:
+          if not task_thread.is_alive():
+            self._background_threads.discard(task_thread)
+          else:
+            alive_threads.append(task_thread)
+        self._shutdown_condition.notify_all()
+      if alive_threads and deadline is not None and time.monotonic() >= deadline:
+        return False
+
+  def stop(self, timeout: Optional[float] = 5.0) -> bool:
+    """Drain first, then stop the loop; a live Worker never has its port force-closed."""
+    self._ensure_shutdown_state()
+    deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
+    self.begin_shutdown()
+    remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+    if not self.wait_for_idle(remaining):
+      return False
+
+    with self._shutdown_condition:
+      self.running = False
+      self._shutdown_condition.notify_all()
+
+    started_event = getattr(self, "_started", None)
+    if not (started_event and started_event.is_set()):
+      # Safe fallback for tests/callers that constructed but never started Thread.
+      self._finalize_worker_resources()
+      return (
+          getattr(self, "ser", None) is None
+          and getattr(self, "_resource_finalize_error", None) is None
+      )
+    if threading.current_thread() is self:
+      return False
+    remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+    self.join(timeout=remaining)
+    return (
+        not self.is_alive()
+        and getattr(self, "ser", None) is None
+        and getattr(self, "_resource_finalize_error", None) is None
+    )
+
+  def _finalize_worker_resources(self) -> None:
+    """Release resources from run() finally, or locally if the Thread never started."""
+    with self._shutdown_condition:
+      if self._resources_finalized:
+        return
+      self._resources_finalized = True
+      self.running = False
+      self._shutdown_condition.notify_all()
+
+    reason = "SerialWorker stopped before the remote outcome was confirmed"
+    tracker = getattr(self, "request_tracker", None)
+    if tracker is not None:
+      tracker.fail_all_pending(reason)
+
+    pending_lock = getattr(self, "fs_pending_lock", None)
+    if pending_lock is not None:
+      with pending_lock:
+        for pending in getattr(self, "fs_pending_requests", {}).values():
+          if pending.get("response") is None:
+            pending["response"] = {
+                "success": False,
+                "request_state": "unknown",
+                "error": {
+                    "code": "TRANSPORT_OUTCOME_UNKNOWN",
+                    "message": reason,
+                },
+            }
+          pending["event"].set()
+
+    self._abort_rx_file_receive("SerialWorker stopped during file receive")
+
+    reset_session_status = getattr(self, "_reset_session_peer_status", None)
+    if callable(reset_session_status):
+      reset_session_status(reason)
+
     with self.lock:
-      return self.ser is not None and bool(getattr(self.ser, "is_open", False))
+      serial_instance = self.ser
+      if serial_instance is not None:
+        try:
+          if getattr(serial_instance, "is_open", False):
+            serial_instance.close()
+        except Exception as exc:
+          self._resource_finalize_error = str(exc)
+          logger = getattr(getattr(self, "sig", None), "sig_rx_log", None)
+          if logger is not None:
+            logger.emit("WARN", f"关闭串口时发生异常，保留句柄供诊断: {exc}")
+        else:
+          self.ser = None
+
+    connected_signal = getattr(getattr(self, "sig", None), "sig_connected", None)
+    if connected_signal is not None:
+      connected_signal.emit(False, "串口已关闭（AirBridge 停机）")
+    with self._shutdown_condition:
+      self._shutdown_condition.notify_all()
+
+  def is_serial_connected(self) -> bool:
+    self._ensure_shutdown_state()
+    with self.lock:
+      serial_instance = getattr(self, "ser", None)
+      return serial_instance is not None and bool(
+          getattr(serial_instance, "is_open", False)
+      )
 
   def connect_serial(self, port: str, baud: int):
-    self.request_tracker.fail_all_pending("serial connection is being reinitialized")
-    self._reset_session_peer_status("serial connection is being reinitialized")
+    self._ensure_shutdown_state()
+    with self._shutdown_condition:
+      if self.shutting_down:
+        return self._worker_shutting_down_result("serial.connect")
+      self._active_connection_attempts += 1
+      self._shutdown_condition.notify_all()
+
     connected = False
-    with self.lock:
-      try:
-        self.parser = FrameParser()
-        self.ser = serial.Serial(port, baudrate=baud, timeout=0.1)
-        # Windows 驱动层缓冲区扩容至 64KB，防止 CH592/BLE 蓝牙或高速串口硬件 FIFO 溢出丢包
+    error_message = None
+    candidate = None
+    try:
+      fail_pending = getattr(getattr(self, "request_tracker", None), "fail_all_pending", None)
+      if callable(fail_pending):
+        fail_pending("serial connection is being reinitialized")
+      self._reset_session_peer_status("serial connection is being reinitialized")
+
+      # Serialize concurrent connects, but never hold _shutdown_condition while
+      # opening a driver handle or configuring its buffers.
+      with self._connect_serial_lock:
+        with self.lock:
+          existing_port = self.ser
+          if existing_port is not None:
+            if getattr(existing_port, "is_open", False):
+              raise RuntimeError(
+                  "existing serial port is still open; disconnect it before reconnecting"
+              )
+            self.ser = None
+
+        candidate = serial.Serial(port, baudrate=baud, timeout=0.1)
         if sys.platform == "win32":
           try:
-            self.ser.set_buffer_size(rx_size=65536, tx_size=65536)
+            candidate.set_buffer_size(rx_size=65536, tx_size=65536)
           except Exception:
             pass
-        self.sig.sig_connected.emit(True, f"已连接 {port} @ {baud}")
-        connected = True
-      except Exception as e:
-        self.ser = None
-        err_str = str(e)
-        if "87" in err_str and baud > 115200:
-          err_str += " (主板原生 COM 端口最高仅支持 115200，请调低波特率！)"
-        self.sig.sig_connected.emit(False, f"连接失败: {err_str}")
-    if connected:
-      self._start_auto_session_negotiation()
 
-  def disconnect_serial(self):
-    with self.lock:
-      if self.ser:
+        with self.lock:
+          self.parser = FrameParser()
+          self.ser = candidate
+
+        with self._shutdown_condition:
+          shutdown_started = self.shutting_down
+
+        if shutdown_started:
+          with self.lock:
+            if self.ser is candidate:
+              self.ser = None
+          try:
+            candidate.close()
+          except Exception:
+            # Preserve an unclosed handle so the Worker finalizer can retry.
+            with self.lock:
+              if self.ser is None:
+                self.ser = candidate
+          return self._worker_shutting_down_result("serial.connect")
+
+        connected = True
+    except Exception as exc:
+      error_message = str(exc)
+      if "87" in error_message and baud > 115200:
+        error_message += " (主板原生 COM 端口最高仅支持 115200，请调低波特率！)"
+    finally:
+      with self._shutdown_condition:
+        self._active_connection_attempts = max(
+            0, self._active_connection_attempts - 1
+        )
+        self._shutdown_condition.notify_all()
+
+    if connected:
+      self.sig.sig_connected.emit(True, f"已连接 {port} @ {baud}")
+      self._start_auto_session_negotiation()
+      return {"success": True, "state": "connected"}
+
+    self.sig.sig_connected.emit(False, f"连接失败: {error_message or 'unknown error'}")
+    return {
+        "success": False,
+        "state": "disconnected",
+        "error": error_message or "serial connection failed",
+    }
+
+  def _abort_rx_file_receive(self, reason: str = "serial link disconnected") -> None:
+    """Close and remove an incomplete RX file, then wake graceful-shutdown waiters."""
+    self._ensure_shutdown_state()
+    with self._shutdown_condition:
+      self._rx_file_finalizing = True
+      rx_handle = getattr(self, "rx_file_handle", None)
+      rx_dir = getattr(self, "rx_target_dir", "")
+      rx_name = getattr(self, "rx_file_name", "")
+      self.rx_file_handle = None
+      self.pending_dup_acks = []
+      self._rx_shutdown_abort_requested = False
+      self._rx_abort_notify_peer = False
+    try:
+      if rx_handle is not None:
         try:
-          if self.ser.is_open:
-            self.ser.close()
+          rx_handle.close()
         except Exception:
           pass
-        self.ser = None
+        if rx_dir and rx_name:
+          temp_path = os.path.join(rx_dir, f"_temp_{rx_name}")
+          try:
+            if os.path.exists(temp_path):
+              os.remove(temp_path)
+          except Exception:
+            pass
+      if rx_handle is not None and reason:
+        logger = getattr(getattr(self, "sig", None), "sig_rx_log", None)
+        if logger is not None:
+          logger.emit("WARN", f"接收文件因链路/停机中断，已清理临时文件: {reason}")
+    finally:
+      with self._shutdown_condition:
+        self._rx_file_finalizing = False
+        self._shutdown_condition.notify_all()
+
+  def disconnect_serial(self):
+    self._ensure_shutdown_state()
+    current_thread_is_worker = threading.current_thread() is self
+    with self._shutdown_condition:
+      if self.shutting_down and not current_thread_is_worker:
+        return self._worker_shutting_down_result("serial.disconnect")
+      started_event = getattr(self, "_started", None)
+      worker_alive = bool(
+          started_event and started_event.is_set()
+          and self.running and self.is_alive()
+      )
+      if not current_thread_is_worker and worker_alive:
+        # The Worker owns its serial port and RX file handle. Ask run() to
+        # perform the disconnect after the current frame handler completes.
+        self._disconnect_requested = True
+        self._shutdown_condition.notify_all()
+        return {"success": True, "state": "disconnect_requested"}
+
+    with self.lock:
+      serial_instance = self.ser
+      if serial_instance is not None:
+        try:
+          if getattr(serial_instance, "is_open", False):
+            serial_instance.close()
+        except Exception as exc:
+          logger = getattr(getattr(self, "sig", None), "sig_rx_log", None)
+          if logger is not None:
+            logger.emit("WARN", f"断开串口失败，保留句柄供后续重试: {exc}")
+        else:
+          self.ser = None
       self.sig.sig_connected.emit(False, "串口已断开")
+    self._abort_rx_file_receive("serial link disconnected")
     self._reset_session_peer_status("serial link disconnected")
     self.request_tracker.fail_all_pending("serial link disconnected")
+    return {"success": True, "state": "disconnected"}
 
   def _new_session_peer_status(
       self,
@@ -376,6 +869,21 @@ class SerialWorker(threading.Thread):
       timeout: Optional[float] = None,
       waiter_expected: bool = True,
   ) -> Dict[str, Any]:
+    self._ensure_shutdown_state()
+    with self._shutdown_condition:
+      if self.shutting_down:
+        return self._worker_shutting_down_result("session.negotiate")
+      return self._begin_session_negotiation_attempt_admitted(
+          generation, operation_id, timeout, waiter_expected
+      )
+
+  def _begin_session_negotiation_attempt_admitted(
+      self,
+      generation: int,
+      operation_id: str,
+      timeout: Optional[float] = None,
+      waiter_expected: bool = True,
+  ) -> Dict[str, Any]:
     envelope = make_session_hello(CLIENT_VERSION)
     message_id = envelope["message_id"]
     try:
@@ -437,26 +945,26 @@ class SerialWorker(threading.Thread):
             last_handshake_started_at=started_at,
             last_successful_handshake_at=previous_success,
         )
-      try:
-        self.send_frame(FrameType.SESSION_HELLO, payload)
-      except Exception:
-        with self.session_protocol_lock:
-          pending = self.session_pending_handshakes.get(message_id)
-          if pending and pending.get("response") is None:
-            pending["response"] = {
-                "state": "unconfirmed",
-                "error": "failed to submit SESSION_HELLO",
-            }
-            pending["completed_at"] = time.monotonic()
-            pending["event"].set()
-          self._settle_session_negotiation_failure_locked(
-              operation_id,
-              generation,
-              "unconfirmed",
-              "failed to submit SESSION_HELLO",
-              message_id,
-          )
-        raise
+    try:
+      self.send_frame(FrameType.SESSION_HELLO, payload)
+    except Exception:
+      with self.session_protocol_lock:
+        pending = self.session_pending_handshakes.get(message_id)
+        if pending and pending.get("response") is None:
+          pending["response"] = {
+              "state": "unconfirmed",
+              "error": "failed to submit SESSION_HELLO",
+          }
+          pending["completed_at"] = time.monotonic()
+          pending["event"].set()
+        self._settle_session_negotiation_failure_locked(
+            operation_id,
+            generation,
+            "unconfirmed",
+            "failed to submit SESSION_HELLO",
+            message_id,
+        )
+      raise
     return {
         "success": True,
         "state": "negotiating",
@@ -471,6 +979,8 @@ class SerialWorker(threading.Thread):
       timeout: Optional[float] = None,
       waiter_expected: bool = True,
   ) -> Dict[str, Any]:
+    if self._is_shutting_down():
+      return self._worker_shutting_down_result("session.negotiate")
     if not self.is_serial_connected():
       return {"success": False, "state": "disconnected", "error": "serial link is not connected"}
     with self.session_protocol_lock:
@@ -555,6 +1065,7 @@ class SerialWorker(threading.Thread):
     return self.get_session_peer_status()
 
   def _start_auto_session_negotiation(self):
+    self._ensure_shutdown_state()
     with self.session_protocol_lock:
       generation = self.session_link_generation
       self._expire_session_handshakes_locked()
@@ -581,12 +1092,24 @@ class SerialWorker(threading.Thread):
           last_handshake_started_at=time.time(),
       )
       self.session_auto_negotiation_generation = generation
-    threading.Thread(
-        target=self._auto_negotiate_session_peer,
+    thread = self._start_background_task(
+        self._auto_negotiate_session_peer,
         args=(generation, operation_id),
         name="AirBridgeSessionNegotiation",
-        daemon=True,
-    ).start()
+    )
+    if thread is None:
+      with self.session_protocol_lock:
+        operation = self.session_negotiation_operation
+        if operation and operation.get("operation_id") == operation_id:
+          operation["phase"] = "completed"
+          operation["completed_at"] = time.monotonic()
+        if self.session_auto_negotiation_generation == generation:
+          self.session_auto_negotiation_generation = None
+        self.session_peer_status = self._new_session_peer_status(
+            "unconfirmed", generation=generation,
+            error="SerialWorker is shutting down",
+        )
+      return False
     return True
 
   def _auto_negotiate_session_peer(
@@ -600,6 +1123,8 @@ class SerialWorker(threading.Thread):
         operation_id = operation.get("operation_id")
     try:
       for attempt in range(1, 4):
+        if self._is_shutting_down():
+          return
         with self.session_protocol_lock:
           if generation != self.session_link_generation:
             return
@@ -628,6 +1153,8 @@ class SerialWorker(threading.Thread):
         status = self._wait_session_negotiation(
             submitted.get("message_id"), timeout=self.session_handshake_timeout
         )
+        if self._is_shutting_down():
+          return
         with self.session_protocol_lock:
           if generation != self.session_link_generation:
             return
@@ -654,7 +1181,7 @@ class SerialWorker(threading.Thread):
             if operation and operation.get("operation_id") == operation_id:
               operation["phase"] = "retry_wait"
               operation["current_message_id"] = None
-          time.sleep(0.25)
+          self._shutdown_event.wait(0.25)
       self.sig.sig_rx_log.emit(
           "WARN",
           "Runtime Session 能力协商未得到确认；对端可能是旧版本，也可能是链路暂时无响应。",
@@ -791,41 +1318,63 @@ class SerialWorker(threading.Thread):
       pending["event"].set()
 
   def send_frame(self, frame_type: int, payload: bytes = b""):
-    self.seq_counter = (self.seq_counter + 1) & 0xFFFF
-    frame = ABFPFrame(frame_type, self.seq_counter, payload)
-    # 高优先级控制帧（ACK/NACK/ABORT/HEARTBEAT/Session 握手）入高优队列，防止被大文件数据包队头阻塞
-    if frame_type in (
-        FrameType.ACK,
-        FrameType.NACK,
-        FrameType.FILE_ABORT,
-        FrameType.HEARTBEAT,
-        FrameType.SESSION_HELLO,
-        FrameType.SESSION_CAPABILITIES,
-    ):
-      self.tx_high_queue.put(frame)
-    else:
-      self.tx_low_queue.put(frame)
+    self._ensure_shutdown_state()
+    with self._shutdown_condition:
+      self.seq_counter = (self.seq_counter + 1) & 0xFFFF
+      frame = ABFPFrame(frame_type, self.seq_counter, payload)
+      # Internal responses and control frames remain admissible during Drain.
+      if frame_type in (
+          FrameType.ACK,
+          FrameType.NACK,
+          FrameType.FILE_ABORT,
+          FrameType.HEARTBEAT,
+          FrameType.SESSION_HELLO,
+          FrameType.SESSION_CAPABILITIES,
+      ):
+        self.tx_high_queue.put(frame)
+      else:
+        self.tx_low_queue.put(frame)
+      self._shutdown_condition.notify_all()
 
   def send_fs_request_sync(
       self, req_dict: Dict[str, Any], timeout: float = 15.0
   ) -> Dict[str, Any]:
-    wait_event = threading.Event()
-    with self.fs_pending_lock:
-      req_id = int(time.time() * 1000) & 0x7FFFFFFF
-      while req_id in self.fs_pending_requests:
-        req_id = (req_id + 1) & 0x7FFFFFFF
-      req_dict["req_id"] = req_id
-      self.fs_pending_requests[req_id] = {
-          "event": wait_event,
-          "response": None,
-      }
-
-    compressed_payload = FSEngine.pack_payload(req_dict)
-    self.send_frame(FrameType.FS_REQUEST, compressed_payload)
+    self._ensure_shutdown_state()
+    with self._shutdown_condition:
+      if self.shutting_down:
+        return self._worker_shutting_down_result(req_dict.get("action"))
+      wait_event = threading.Event()
+      with self.fs_pending_lock:
+        req_id = int(time.time() * 1000) & 0x7FFFFFFF
+        while req_id in self.fs_pending_requests:
+          req_id = (req_id + 1) & 0x7FFFFFFF
+        req_dict["req_id"] = req_id
+        self.fs_pending_requests[req_id] = {
+            "event": wait_event,
+            "response": None,
+        }
+      try:
+        compressed_payload = FSEngine.pack_payload(req_dict)
+        self.send_frame(FrameType.FS_REQUEST, compressed_payload)
+      except Exception as exc:
+        with self.fs_pending_lock:
+          self.fs_pending_requests.pop(req_id, None)
+        self._shutdown_condition.notify_all()
+        return {
+            "success": False,
+            "request_state": "unknown",
+            "action": req_dict.get("action"),
+            "error": {
+                "code": "TRANSPORT_SUBMISSION_UNKNOWN",
+                "message": str(exc),
+            },
+        }
 
     ok = wait_event.wait(timeout=timeout)
     with self.fs_pending_lock:
       data = self.fs_pending_requests.pop(req_id, None)
+    with self._shutdown_condition:
+      self._shutdown_condition.notify_all()
 
     if not ok or not data or not data["response"]:
       return {
@@ -838,12 +1387,36 @@ class SerialWorker(threading.Thread):
   def send_rfs_request_sync(
       self, request: Dict[str, Any], timeout: float = 15.0
   ) -> Dict[str, Any]:
-    """Send one UUID-correlated RFS operation over the existing FS frame family.
+    """Send one UUID-correlated RFS operation and track its lifetime for Drain.
 
     A timeout is UNKNOWN, never FAILED. A caller may explicitly invoke this
     method again with the same request_id and identical operation payload;
     the B-side RequestBroker enforces de-duplication.
     """
+    self._ensure_shutdown_state()
+    with self._shutdown_condition:
+      if self.shutting_down:
+        return self._worker_shutting_down_result(
+            request.get("rfs_action"), request.get("request_id")
+        )
+      self._active_outbound_waiters += 1
+      self._shutdown_condition.notify_all()
+    try:
+      return self._send_rfs_request_sync_admitted(request, timeout)
+    finally:
+      with self._shutdown_condition:
+        self._active_outbound_waiters = max(0, self._active_outbound_waiters - 1)
+        self._shutdown_condition.notify_all()
+
+  def _send_rfs_request_sync_admitted(
+      self, request: Dict[str, Any], timeout: float = 15.0
+  ) -> Dict[str, Any]:
+    self._ensure_shutdown_state()
+    with self._shutdown_condition:
+      if self.shutting_down:
+        return self._worker_shutting_down_result(
+            request.get("rfs_action"), request.get("request_id")
+        )
     outgoing = dict(request)
     operation = outgoing.get("rfs_action")
     request_id = outgoing.get("request_id")
@@ -919,7 +1492,17 @@ class SerialWorker(threading.Thread):
 
     try:
       compressed_payload = FSEngine.pack_payload(outgoing)
-      self.send_frame(FrameType.FS_REQUEST, compressed_payload)
+      with self._shutdown_condition:
+        if self.shutting_down:
+          with self.fs_pending_lock:
+            self.fs_pending_requests.pop(req_id, None)
+          self.request_tracker.fail(
+              request_id,
+              "SerialWorker began shutdown before the RFS frame was queued",
+              state="unknown",
+          )
+          return self._worker_shutting_down_result(operation, request_id)
+        self.send_frame(FrameType.FS_REQUEST, compressed_payload)
     except Exception as exc:
       with self.fs_pending_lock:
         self.fs_pending_requests.pop(req_id, None)
@@ -963,8 +1546,8 @@ class SerialWorker(threading.Thread):
         },
     }
 
-  def abort_file_send(self):
-    if self.is_sending_file:
+  def abort_file_send(self, force: bool = False):
+    if force or self.is_sending_file:
       self.file_transfer_abort = True
       with self.window_cv:
         self.window_cv.notify_all()
@@ -1014,19 +1597,39 @@ class SerialWorker(threading.Thread):
             self.sliding_window_size = 4
 
   def pull_file_async(self, remote_file_path: str):
-    """向对端发起反向拉取文件请求"""
-    self.sig.sig_rx_log.emit(
-        "INFO", f"正在请求对端回传文件: {remote_file_path}"
-    )
-    payload = json.dumps({"remote_path": remote_file_path}).encode("utf-8")
-    self.send_frame(FrameType.FILE_PULL_REQ, payload)
+    """向对端发起反向拉取文件请求."""
+    self._ensure_shutdown_state()
+    with self._shutdown_condition:
+      if self.shutting_down:
+        return self._worker_shutting_down_result("file.pull")
+      self.sig.sig_rx_log.emit(
+          "INFO", f"正在请求对端回传文件: {remote_file_path}"
+      )
+      payload = json.dumps({"remote_path": remote_file_path}).encode("utf-8")
+      self.send_frame(FrameType.FILE_PULL_REQ, payload)
+    return {"success": True, "state": "accepted"}
 
   def send_file_async(self, file_path: str, remote_dest_dir: str = ""):
-    threading.Thread(
-        target=self._send_file_worker,
+    thread = self._start_background_task(
+        self._send_file_worker_managed,
         args=(file_path, remote_dest_dir),
-        daemon=True,
-    ).start()
+        name="AirBridgeSendFile",
+    )
+    if thread is None:
+      return self._worker_shutting_down_result("file.send")
+    return {"success": True, "state": "started"}
+
+  def _send_file_worker_managed(self, file_path: str, remote_dest_dir: str = ""):
+    try:
+      self._send_file_worker(file_path, remote_dest_dir)
+    finally:
+      self.is_sending_file = False
+      if self._is_shutting_down():
+        self.file_transfer_abort = True
+      with self.window_cv:
+        self.window_cv.notify_all()
+      with self._shutdown_condition:
+        self._shutdown_condition.notify_all()
 
   def _wait_for_ack(
       self, expected_tag: bytes, timeout: float = 1.2, max_retries: int = 3
@@ -1037,7 +1640,7 @@ class SerialWorker(threading.Thread):
         return False
       self.ack_event.clear()
       if self.ack_event.wait(timeout=timeout):
-        return True
+        return not self.file_transfer_abort
       if retry < max_retries - 1:
         self.sig.sig_rx_log.emit(
             "WARN", f"分片确认重试 ({retry + 1}/{max_retries})..."
@@ -1045,12 +1648,16 @@ class SerialWorker(threading.Thread):
     return False
 
   def _send_file_worker(self, file_path: str, remote_dest_dir: str = ""):
+    self._ensure_shutdown_state()
+    with self._shutdown_condition:
+      if self.shutting_down:
+        return
+      self.is_sending_file = True
+      self.file_transfer_abort = False
+
     if not os.path.exists(file_path):
       self.sig.sig_rx_log.emit("ERROR", f"文件不存在: {file_path}")
       return
-
-    self.is_sending_file = True
-    self.file_transfer_abort = False
 
     filename = os.path.basename(file_path)
     filesize = os.path.getsize(file_path)
@@ -1182,71 +1789,236 @@ class SerialWorker(threading.Thread):
     self.is_sending_file = False
 
   def run(self):
-    while self.running:
-      had_activity = False
-      with self.lock:
-        ser_inst = self.ser
-        is_open = ser_inst is not None and ser_inst.is_open
-
-      if is_open:
-        try:
-          if ser_inst.in_waiting > 0:
-            raw = ser_inst.read(ser_inst.in_waiting)
-            self.sig.sig_rx_activity.emit()
-            frames = self.parser.feed(raw)
-            for f in frames:
-              self._handle_incoming_frame(f)
-            had_activity = True
-        except (OSError, serial.SerialException) as e:
-          self.sig.sig_rx_log.emit("WARN", f"物理链路断开: {e}")
+    try:
+      while self.running:
+        with self._shutdown_condition:
+          disconnect_requested = self._disconnect_requested
+          self._disconnect_requested = False
+        if disconnect_requested:
           self.disconnect_serial()
-          continue
 
-      # BLE 增强：处理延时冗余 ACK（抵御蓝牙透传信道逆向丢包）
-      if is_open and self.pending_dup_acks:
-        now_t = time.time()
-        ready_acks = [ack for ack, due in self.pending_dup_acks if now_t >= due]
-        self.pending_dup_acks = [(ack, due) for ack, due in self.pending_dup_acks if now_t < due]
-        for ack_tag in ready_acks:
-          self.send_frame(FrameType.ACK, ack_tag)
-          had_activity = True
+        had_activity = False
+        with self.lock:
+          ser_inst = self.ser
+          is_open = ser_inst is not None and bool(getattr(ser_inst, "is_open", False))
 
-      if is_open:
-        # 优先级流控调度：控制帧（ACK/NACK/ABORT）优先出队，避免大文件数据帧队头阻塞
-        frame = None
-        try:
-          frame = self.tx_high_queue.get_nowait()
-        except queue.Empty:
+        if ser_inst is not None and not is_open:
+          # Some drivers flip is_open to False without raising from read().
+          # Normalize that state through the same disconnect/RX cleanup path.
+          self.disconnect_serial()
+
+        if is_open:
           try:
-            frame = self.tx_low_queue.get_nowait()
-          except queue.Empty:
-            frame = None
-
-        if frame is not None:
-          try:
-            with self.lock:
-              if self.ser and self.ser.is_open:
-                self.ser.write(frame.pack())
-                self.sig.sig_tx_activity.emit()
-            had_activity = True
-
-            # 核心机制：真实物理硬件写入时间戳注入，彻底剥离软件队列排队延时
-            if frame.frame_type == FrameType.FILE_CHUNK and len(frame.payload) >= 2:
-              chunk_idx = int.from_bytes(frame.payload[:2], byteorder="big")
-              with self.window_cv:
-                if chunk_idx in self.unacked_chunks:
-                  self.unacked_chunks[chunk_idx]["tx_time"] = time.time()
-          except (OSError, serial.SerialException) as e:
-            self.sig.sig_rx_log.emit("WARN", f"写入异常: {e}")
+            if ser_inst.in_waiting > 0:
+              raw = ser_inst.read(ser_inst.in_waiting)
+              self.sig.sig_rx_activity.emit()
+              for received in self.parser.feed(raw):
+                self._handle_incoming_frame(received)
+              had_activity = True
+          except (OSError, serial.SerialException) as exc:
+            self.sig.sig_rx_log.emit("WARN", f"物理链路断开: {exc}")
             self.disconnect_serial()
+            if self._is_shutting_down():
+              self.running = False
+              break
+            # A transient unplug/error must not kill the Worker thread; the GUI
+            # can reconnect the port and the same run loop will resume RX/TX.
             continue
 
-      if had_activity:
-        time.sleep(0.0005)
-      else:
-        time.sleep(0.003)
+        with self._shutdown_condition:
+          abort_incomplete_rx = (
+              self._rx_shutdown_abort_requested
+              and getattr(self, "rx_file_handle", None) is not None
+          )
+          notify_peer = self._rx_abort_notify_peer and is_open
+          if abort_incomplete_rx:
+            self._rx_shutdown_abort_requested = False
+            self._rx_abort_notify_peer = False
+        if abort_incomplete_rx:
+          if notify_peer:
+            self.send_frame(FrameType.FILE_ABORT, b"WORKER_SHUTTING_DOWN")
+          self._abort_rx_file_receive("worker/disconnect cancelled incomplete receive")
+
+        if is_open and self.pending_dup_acks:
+          now_t = time.time()
+          ready_acks = [ack for ack, due in self.pending_dup_acks if now_t >= due]
+          self.pending_dup_acks = [
+              (ack, due) for ack, due in self.pending_dup_acks if now_t < due
+          ]
+          for ack_tag in ready_acks:
+            self.send_frame(FrameType.ACK, ack_tag)
+            had_activity = True
+
+        if is_open:
+          # Dequeue and mark in-flight under the same condition wait_for_idle uses.
+          with self._shutdown_condition:
+            frame = None
+            try:
+              frame = self.tx_high_queue.get_nowait()
+            except queue.Empty:
+              try:
+                frame = self.tx_low_queue.get_nowait()
+              except queue.Empty:
+                frame = None
+            if frame is not None:
+              self._tx_inflight += 1
+              self._shutdown_condition.notify_all()
+
+          if frame is not None:
+            try:
+              wrote_frame = False
+              with self.lock:
+                if self.ser and self.ser.is_open:
+                  self.ser.write(frame.pack())
+                  self.sig.sig_tx_activity.emit()
+                  wrote_frame = True
+              if wrote_frame:
+                had_activity = True
+                if frame.frame_type == FrameType.FILE_CHUNK and len(frame.payload) >= 2:
+                  chunk_idx = int.from_bytes(frame.payload[:2], byteorder="big")
+                  with self.window_cv:
+                    if chunk_idx in self.unacked_chunks:
+                      self.unacked_chunks[chunk_idx]["tx_time"] = time.time()
+            except (OSError, serial.SerialException) as exc:
+              self.sig.sig_rx_log.emit("WARN", f"写入异常: {exc}")
+              self.disconnect_serial()
+              if self._is_shutting_down():
+                self.running = False
+                break
+              # The dequeued frame has an unknown delivery outcome. Keep the
+              # Worker alive so a later reconnect can resume queued traffic.
+              continue
+            finally:
+              with self._shutdown_condition:
+                self._tx_inflight = max(0, self._tx_inflight - 1)
+                self._shutdown_condition.notify_all()
+
+        time.sleep(0.0005 if had_activity else 0.003)
+    finally:
+      # A live Worker closes its own serial port here, never from the caller.
+      # RequestBroker is intentionally not closed by SerialWorker.
+      self._finalize_worker_resources()
+
+  def _shutdown_rejected_frame_types(self):
+    return {
+        FrameType.FILE_PULL_REQ,
+        FrameType.FILE_START,
+        FrameType.EDA_TASK_SUBMIT,
+        FrameType.EDA_APP_CLOSE,
+        FrameType.EDA_FORCE_KILL,
+        FrameType.SHELL_EXEC,
+        FrameType.SHELL_KILL,
+        FrameType.FS_REQUEST,
+    }
+
+  def _incoming_frame_is_rejected_during_shutdown(self, frame: ABFPFrame) -> bool:
+    self._ensure_shutdown_state()
+    with self._shutdown_condition:
+      rejected = (
+          self.shutting_down
+          and frame.frame_type in self._shutdown_rejected_frame_types()
+      )
+    if rejected:
+      self._send_incoming_shutdown_rejection(frame)
+    return rejected
+
+  def _send_incoming_shutdown_rejection(self, frame: ABFPFrame) -> None:
+    error = {
+        "code": "WORKER_SHUTTING_DOWN",
+        "message": "SerialWorker is shutting down and rejects new business requests",
+    }
+    try:
+      if frame.frame_type == FrameType.FS_REQUEST:
+        try:
+          request = FSEngine.unpack_payload(frame.payload)
+        except Exception:
+          request = {}
+        response = {
+            "req_id": request.get("req_id", 0),
+            "action": request.get("action", ""),
+            "request_id": request.get("request_id"),
+            "request_state": "failed",
+            "success": False,
+            "error": error,
+        }
+        self.send_frame(FrameType.FS_RESPONSE, FSEngine.pack_payload(response))
+      elif frame.frame_type == FrameType.SHELL_EXEC:
+        try:
+          request = json.loads(frame.payload.decode("utf-8", errors="replace"))
+        except Exception:
+          request = {}
+        response = {
+            "request_id": request.get("request_id"),
+            "request_state": "failed",
+            "success": False,
+            "error": error,
+        }
+        self.send_frame(
+            FrameType.SHELL_RESULT,
+            encode_bounded_json_payload(response, MAX_PAYLOAD_LEN),
+        )
+      elif frame.frame_type == FrameType.EDA_TASK_SUBMIT:
+        try:
+          request = json.loads(frame.payload.decode("utf-8", errors="replace"))
+        except Exception:
+          request = {}
+        response = {
+            "request_id": request.get("request_id"),
+            "request_state": "failed",
+            "returncode": -1,
+            "error": error,
+        }
+        self.send_frame(
+            FrameType.EDA_TASK_FIN,
+            encode_bounded_json_payload(response, MAX_PAYLOAD_LEN),
+        )
+      elif frame.frame_type == FrameType.SHELL_KILL:
+        try:
+          request = json.loads(frame.payload.decode("utf-8", errors="replace"))
+        except Exception:
+          request = {}
+        response = {
+            "request_id": request.get("request_id"),
+            "success": False,
+            "error": error,
+        }
+        self.send_frame(
+            FrameType.SHELL_RESULT,
+            encode_bounded_json_payload(response, MAX_PAYLOAD_LEN),
+        )
+      elif frame.frame_type in (FrameType.EDA_APP_CLOSE, FrameType.EDA_FORCE_KILL):
+        self.send_frame(
+            FrameType.EDA_LOG_STREAM,
+            f"[AirBridge] {error['message']}".encode("utf-8"),
+        )
+      elif frame.frame_type == FrameType.FILE_START:
+        self.send_frame(FrameType.FILE_ABORT, b"WORKER_SHUTTING_DOWN")
+      elif frame.frame_type == FrameType.FILE_PULL_REQ:
+        self.sig.sig_rx_log.emit("WARN", error["message"])
+    except Exception as exc:
+      self.sig.sig_rx_log.emit("WARN", f"拒绝停机期间的新请求时发送响应失败: {exc}")
 
   def _handle_incoming_frame(self, frame: ABFPFrame):
+    self._ensure_shutdown_state()
+    with self._shutdown_condition:
+      self._active_inbound_frames += 1
+      rejected = (
+          self.shutting_down
+          and frame.frame_type in self._shutdown_rejected_frame_types()
+      )
+      self._shutdown_condition.notify_all()
+    try:
+      if rejected:
+        # Keep a shutdown rejection response inside the in-flight window.
+        self._send_incoming_shutdown_rejection(frame)
+        return
+      self._handle_incoming_frame_admitted(frame)
+    finally:
+      with self._shutdown_condition:
+        self._active_inbound_frames = max(0, self._active_inbound_frames - 1)
+        self._shutdown_condition.notify_all()
+
+  def _handle_incoming_frame_admitted(self, frame: ABFPFrame):
     with self.session_protocol_lock:
       self.session_last_peer_message_at = time.time()
       self.session_last_peer_message_monotonic = time.monotonic()
@@ -1282,7 +2054,9 @@ class SerialWorker(threading.Thread):
             "INFO", f"对端请求拉取本地文件: {target_path}，正在准备推流..."
         )
         if os.path.exists(target_path):
-          self.send_file_async(target_path)
+          result = self.send_file_async(target_path)
+          if not isinstance(result, dict) or not result.get("success"):
+            self.send_frame(FrameType.FILE_ABORT, b"WORKER_SHUTTING_DOWN")
         else:
           self.sig.sig_rx_log.emit("ERROR", f"被请求的文件不存在: {target_path}")
       except Exception as e:
@@ -1290,23 +2064,49 @@ class SerialWorker(threading.Thread):
 
     elif frame.frame_type == FrameType.FILE_START:
       meta = json.loads(frame.payload.decode("utf-8"))
-      self.rx_file_name = meta["filename"]
-      self.rx_filesize = meta.get("filesize", 0)
-      self.rx_chunk_size = meta.get("chunk_size", 4096)
-      self.rx_total_chunks = meta["total_chunks"]
+      rx_file_name = meta["filename"]
+      rx_filesize = meta.get("filesize", 0)
+      rx_chunk_size = meta.get("chunk_size", 4096)
+      rx_total_chunks = meta["total_chunks"]
       dest_dir = meta.get("dest_dir", "").strip()
-      self.rx_target_dir = (
+      rx_target_dir = (
           dest_dir
           if dest_dir and os.path.isdir(dest_dir)
           else self.default_recv_dir
       )
-      os.makedirs(self.rx_target_dir, exist_ok=True)
-      self.rx_recv_chunks = 0
-      self.rx_received_set = set()
-      self.rx_expected_chunk = 0
-      self.rx_nak_sent_time.clear()
-      temp_path = os.path.join(self.rx_target_dir, f"_temp_{self.rx_file_name}")
-      self.rx_file_handle = open(temp_path, "wb")
+      os.makedirs(rx_target_dir, exist_ok=True)
+      temp_path = os.path.join(rx_target_dir, f"_temp_{rx_file_name}")
+      rx_handle = open(temp_path, "wb")
+
+      # Open outside the Condition, then publish the handle atomically with
+      # begin_shutdown()'s RX-handle check.
+      with self._shutdown_condition:
+        shutdown_started = self.shutting_down
+        if not shutdown_started:
+          self.rx_file_name = rx_file_name
+          self.rx_filesize = rx_filesize
+          self.rx_chunk_size = rx_chunk_size
+          self.rx_total_chunks = rx_total_chunks
+          self.rx_target_dir = rx_target_dir
+          self.rx_recv_chunks = 0
+          self.rx_received_set = set()
+          self.rx_expected_chunk = 0
+          self.rx_nak_sent_time.clear()
+          self.rx_file_handle = rx_handle
+          self._shutdown_condition.notify_all()
+
+      if shutdown_started:
+        try:
+          rx_handle.close()
+        finally:
+          try:
+            if os.path.exists(temp_path):
+              os.remove(temp_path)
+          except OSError:
+            pass
+        self.send_frame(FrameType.FILE_ABORT, b"WORKER_SHUTTING_DOWN")
+        return
+
       self.sig.sig_rx_log.emit(
           "INFO", f"正在接收文件: {self.rx_file_name} -> {self.rx_target_dir}..."
       )
@@ -1346,41 +2146,72 @@ class SerialWorker(threading.Thread):
 
     elif frame.frame_type == FrameType.FILE_END:
       if self.rx_file_handle:
-        if self.rx_filesize > 0:
-          self.rx_file_handle.truncate(self.rx_filesize)
-        self.rx_file_handle.flush()
-        self.rx_file_handle.close()
-        self.rx_file_handle = None
-        temp_path = os.path.join(
-            self.rx_target_dir, f"_temp_{self.rx_file_name}"
-        )
-        final_path = os.path.join(self.rx_target_dir, self.rx_file_name)
-        if os.path.exists(final_path):
-          os.remove(final_path)
-        os.rename(temp_path, final_path)
-        self.sig.sig_rx_log.emit(
-            "SUCCESS",
-            f"文件 [{self.rx_file_name}] 已成功落盘于 {final_path}！",
-        )
-        self.sig.sig_file_done.emit(self.rx_file_name)
-        self.send_frame(FrameType.ACK, b"END_ACK")
+        with self._shutdown_condition:
+          self._rx_file_finalizing = True
+        try:
+          rx_handle = self.rx_file_handle
+          if self.rx_filesize > 0:
+            rx_handle.truncate(self.rx_filesize)
+          rx_handle.flush()
+          rx_handle.close()
+          with self._shutdown_condition:
+            self.rx_file_handle = None
+            self._rx_shutdown_abort_requested = False
+            self._rx_abort_notify_peer = False
+            self._shutdown_condition.notify_all()
+          temp_path = os.path.join(
+              self.rx_target_dir, f"_temp_{self.rx_file_name}"
+          )
+          final_path = os.path.join(self.rx_target_dir, self.rx_file_name)
+          if os.path.exists(final_path):
+            os.remove(final_path)
+          os.rename(temp_path, final_path)
+          self.sig.sig_rx_log.emit(
+              "SUCCESS",
+              f"文件 [{self.rx_file_name}] 已成功落盘于 {final_path}！",
+          )
+          self.sig.sig_file_done.emit(self.rx_file_name)
+          # Queue the final ACK before marking RX receive state idle.
+          self.send_frame(FrameType.ACK, b"END_ACK")
+        finally:
+          with self._shutdown_condition:
+            self._rx_file_finalizing = False
+            if self.rx_file_handle is None:
+              self._rx_shutdown_abort_requested = False
+              self._rx_abort_notify_peer = False
+            self._shutdown_condition.notify_all()
 
     elif frame.frame_type == FrameType.FILE_ABORT:
-      if self.rx_file_handle:
-        self.rx_file_handle.close()
-        self.rx_file_handle = None
-        temp_path = os.path.join(
-            self.rx_target_dir, f"_temp_{self.rx_file_name}"
+      with self._shutdown_condition:
+        self._rx_file_finalizing = True
+      try:
+        rx_handle = self.rx_file_handle
+        if rx_handle:
+          rx_handle.close()
+          with self._shutdown_condition:
+            self.rx_file_handle = None
+            self._rx_shutdown_abort_requested = False
+            self._rx_abort_notify_peer = False
+            self._shutdown_condition.notify_all()
+          temp_path = os.path.join(
+              self.rx_target_dir, f"_temp_{self.rx_file_name}"
+          )
+          if os.path.exists(temp_path):
+            try:
+              os.remove(temp_path)
+            except Exception:
+              pass
+        self.sig.sig_rx_log.emit(
+            "WARN", "对端中止了文件传输，已清理临时碎片。"
         )
-        if os.path.exists(temp_path):
-          try:
-            os.remove(temp_path)
-          except Exception:
-            pass
-      self.sig.sig_rx_log.emit(
-          "WARN", "对端中止了文件传输，已清理临时碎片。"
-      )
-      self.sig.sig_file_aborted.emit("对端已取消发送")
+        self.sig.sig_file_aborted.emit("对端已取消发送")
+      finally:
+        with self._shutdown_condition:
+          self._rx_file_finalizing = False
+          if self.rx_file_handle is None:
+            self._rx_shutdown_abort_requested = False
+            self._rx_abort_notify_peer = False
+          self._shutdown_condition.notify_all()
 
     elif frame.frame_type == FrameType.EDA_LOG_STREAM:
       self.sig.sig_eda_log.emit(frame.payload.decode("utf-8", errors="ignore"))
@@ -1425,8 +2256,8 @@ class SerialWorker(threading.Thread):
         def stream_back_log(line: str):
           self.send_frame(FrameType.EDA_LOG_STREAM, line.encode("utf-8"))
 
-        threading.Thread(
-            target=self._exec_eda_async,
+        thread = self._start_background_task(
+            self._exec_eda_async,
             args=(
                 task_data.get("script", ""),
                 task_data.get("hint", "auto.tcl"),
@@ -1437,8 +2268,12 @@ class SerialWorker(threading.Thread):
                 task_data.get("keep_open", False),
                 task_data.get("request_id"),
             ),
-            daemon=True,
-        ).start()
+            name="AirBridgeEDAExecute",
+        )
+        if thread is None:
+          self._send_incoming_shutdown_rejection(
+              ABFPFrame(FrameType.EDA_TASK_SUBMIT, frame.seq, frame.payload)
+          )
       except Exception as e:
         self.send_frame(
             FrameType.EDA_LOG_STREAM, f"[Fatal] 载荷解析失败: {e}".encode("utf-8")
@@ -1451,11 +2286,15 @@ class SerialWorker(threading.Thread):
         self.sig.sig_rx_log.emit(
             "EDA", f"[任务调度] 收到关闭 Cadence 应用请求: {application}"
         )
-        threading.Thread(
-            target=self._close_eda_application_async,
+        thread = self._start_background_task(
+            self._close_eda_application_async,
             args=(application,),
-            daemon=True,
-        ).start()
+            name="AirBridgeEDAClose",
+        )
+        if thread is None:
+          self._send_incoming_shutdown_rejection(
+              ABFPFrame(FrameType.EDA_APP_CLOSE, frame.seq, frame.payload)
+          )
       except Exception as e:
         self.send_frame(
             FrameType.EDA_LOG_STREAM,
@@ -1472,7 +2311,13 @@ class SerialWorker(threading.Thread):
         req = json.loads(frame.payload.decode("utf-8", errors="replace"))
       except Exception:
         req = {}
-      threading.Thread(target=self._handle_shell_exec, args=(req,), daemon=True).start()
+      thread = self._start_background_task(
+          self._handle_shell_exec, args=(req,), name="AirBridgeShellExecute"
+      )
+      if thread is None:
+        self._send_incoming_shutdown_rejection(
+            ABFPFrame(FrameType.SHELL_EXEC, frame.seq, frame.payload)
+        )
 
     elif frame.frame_type == FrameType.SHELL_KILL:
       try:
@@ -1594,9 +2439,15 @@ class SerialWorker(threading.Thread):
     elif frame.frame_type == FrameType.FS_REQUEST:
       try:
         req_obj = FSEngine.unpack_payload(frame.payload)
-        threading.Thread(
-            target=self._handle_fs_request_worker, args=(req_obj,), daemon=True
-        ).start()
+        thread = self._start_background_task(
+            self._handle_fs_request_worker,
+            args=(req_obj,),
+            name="AirBridgeFSRequest",
+        )
+        if thread is None:
+          self._send_incoming_shutdown_rejection(
+              ABFPFrame(FrameType.FS_REQUEST, frame.seq, frame.payload)
+          )
       except Exception as e:
         self.sig.sig_rx_log.emit("ERROR", f"FS Request 解码异常: {e}")
 
