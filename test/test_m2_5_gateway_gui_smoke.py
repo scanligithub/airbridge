@@ -230,6 +230,11 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                     )
                 finally:
                     window.close()
+                    deadline = __import__("time").monotonic() + 2.0
+                    while not window._shutdown_completed and __import__("time").monotonic() < deadline:
+                        self.qt_app.processEvents()
+                        __import__("time").sleep(0.01)
+                    self.assertTrue(window._shutdown_completed)
 
     def test_legacy_opencode_adapter_is_offered_for_explicit_migration(self):
         with tempfile.TemporaryDirectory(prefix="airbridge-gateway-legacy-opencode-") as temp:
@@ -289,6 +294,11 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                     )
                 finally:
                     window.close()
+                    deadline = __import__("time").monotonic() + 2.0
+                    while not window._shutdown_completed and __import__("time").monotonic() < deadline:
+                        self.qt_app.processEvents()
+                        __import__("time").sleep(0.01)
+                    self.assertTrue(window._shutdown_completed)
 
 
 if __name__ == "__main__":

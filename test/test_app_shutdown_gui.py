@@ -1,10 +1,14 @@
 """Offscreen tests for asynchronous main-window shutdown."""
 from __future__ import annotations
-import os, tempfile, time, unittest
+import os, sys, tempfile, time, unittest
 from pathlib import Path
+GATEWAY_PACKAGE = Path(__file__).resolve().parents[1] / 'mcp_gateway'
+if str(GATEWAY_PACKAGE) not in sys.path:
+    sys.path.insert(0, str(GATEWAY_PACKAGE))
 from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM","offscreen")
 from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QTimer
 import airbridge_ui, serial_worker
 class Cred:
     def exists(self,_agent): return False
@@ -44,6 +48,8 @@ class Tests(unittest.TestCase):
             self.assertFalse(w.btn_send_file.isEnabled()); self.assertFalse(w.btn_connect.isEnabled()); self.assertFalse(w.combo_ports.isEnabled())
     def test_remote_dialog_close_is_independent(self):
         with tempfile.TemporaryDirectory() as d:
-            w=self.make_window(d); dialog=airbridge_ui.RemoteFileDialog(w.worker,w,"test",[".dsn"])
+            w=self.make_window(d)
+            with patch.object(QTimer,"singleShot",lambda *_a,**_k:None):
+                dialog=airbridge_ui.RemoteFileDialog(w.worker,w,"test",[".dsn"])
             dialog.close(); self.assertFalse(w._shutdown_started)
 if __name__=="__main__": unittest.main()

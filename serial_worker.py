@@ -522,6 +522,7 @@ class SerialWorker(threading.Thread):
             logger.emit("WARN", f"关闭串口时发生异常，保留句柄供诊断: {exc}")
         else:
           self.ser = None
+          self._resource_finalize_error = None
 
     with self._shutdown_condition:
       self._resources_finalized = (

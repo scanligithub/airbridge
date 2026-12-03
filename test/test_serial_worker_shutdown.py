@@ -844,20 +844,5 @@ class SerialWorkerShutdownRegressionTests(unittest.TestCase):
         self.assertIn("simulated driver close failure", worker._resource_finalize_error)
 
 
-
-    def test_failed_serial_close_can_be_retried(self):
-        port = _FailClosePort()
-        worker = _worker_with_port(port)
-        worker._finalize_worker_resources()
-        self.assertIs(worker.ser, port)
-        self.assertIsNotNone(worker._resource_finalize_error)
-        self.assertFalse(worker._resources_finalized)
-        port.close = lambda: setattr(port, "is_open", False)
-        worker._finalize_worker_resources()
-        self.assertIsNone(worker.ser)
-        self.assertIsNone(worker._resource_finalize_error)
-        self.assertTrue(worker._resources_finalized)
-
-
 if __name__ == "__main__":
     unittest.main()

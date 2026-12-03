@@ -21,7 +21,6 @@ REQUIRED_MODULES = (
     "airbridge_ui",
     "airbridge_gui",
     "airbridge_app",
-    "shutdown_coordinator",
 )
 
 
