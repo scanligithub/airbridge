@@ -94,6 +94,9 @@ class _FailClosePort:
 
 def _worker_with_port(port):
     worker = SerialWorker.__new__(SerialWorker)
+    # The helper starts this object with Thread.start(), so initialize the
+    # threading.Thread base state even though SerialWorker.__init__ is bypassed.
+    threading.Thread.__init__(worker)
     worker._ensure_shutdown_state()
     worker.running = True
     worker.ser = port
