@@ -1344,31 +1344,38 @@ class CorrelatedRequestHTTPTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "in-flight HTTP handler"):
                 server.stop()
             self.assertLess(time.monotonic() - started, 2.0)
+            self.assertTrue(server._shutting_down, "shutdown admission gate must never roll back")
             self.assertIsNotNone(server.security_store)
             self.assertEqual(len(owned_store.list_tokens("shutdown-agent")), 1)
 
-            release.set()
-            client.join(timeout=3.0)
-            self.assertFalse(client.is_alive(), "HTTP client did not finish after handler release")
-            self.assertIsNotNone(server._server, "listener should remain open after a timed-out close")
+            # The listener remains alive while the admitted Handler drains, but
+            # its admission gate rejects new connections instead of reopening.
             follow_up = urllib.request.Request(
                 f"http://127.0.0.1:{server.port}/api/v1/runtime/capabilities",
                 headers={"Authorization": "Bearer " + issued["token"]},
                 method="GET",
             )
-            with urllib.request.urlopen(follow_up, timeout=3.0) as response:
-                self.assertEqual(response.status, 200)
-            server.stop()
+            with self.assertRaises((urllib.error.URLError, ConnectionError, OSError)):
+                urllib.request.urlopen(follow_up, timeout=2.0)
+
+            release.set()
+            client.join(timeout=3.0)
+            self.assertFalse(client.is_alive(), "HTTP client did not finish after handler release")
+            result = server.wait_for_shutdown(timeout=3.0)
+            self.assertTrue(result["stopped"], result)
+            self.assertTrue(server._shutting_down)
+            self.assertIsNone(server._server)
             self.assertIsNone(server.security_store)
             with self.assertRaises(sqlite3.ProgrammingError):
                 owned_store.list_tokens("shutdown-agent")
+
+            # Compatibility stop is idempotent after wait_for_shutdown completed.
+            server.stop()
         finally:
             release.set()
             client.join(timeout=3.0)
             if server.security_store is not None:
-                server._shutdown_timeout_seconds = 3.0
-                server.stop()
-
+                server.wait_for_shutdown(timeout=3.0)
     def test_legacy_eda_execute_alias_requires_authentication(self):
         status, body = self._request_json(
             "POST",

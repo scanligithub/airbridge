@@ -82,6 +82,9 @@ class AntigravityIPCServer:
     self._handler_condition = threading.Condition()
     self._active_handlers = 0
     self._shutting_down = False
+    self._shutdown_event = threading.Event()
+    self._release_threads: set[threading.Thread] = set()
+    self._active_release_threads = 0
     self._shutdown_timeout_seconds = 5.0
     if allow_eda_execute is None:
       allow_eda_execute = os.environ.get(
@@ -121,6 +124,130 @@ class AntigravityIPCServer:
       if self._active_handlers > 0:
         self._active_handlers -= 1
       self._handler_condition.notify_all()
+
+  def _shutdown_status(self, *, started_at, stopped, error=None):
+    with self._handler_condition:
+      alive_release_threads = sorted(
+          thread.name
+          for thread in self._release_threads
+          if thread.is_alive()
+      )
+      active_handlers = self._active_handlers
+      active_release_threads = self._active_release_threads
+    listener_open = self._server is not None
+    security_store_open = self.security_store is not None
+
+    if not stopped and error is None:
+      reasons = []
+      if active_handlers:
+        reasons.append(f"in-flight HTTP handler(s): {active_handlers}")
+      if active_release_threads:
+        reasons.append(
+            f"active AgentExecutionRelease thread(s): {active_release_threads}"
+        )
+      if alive_release_threads:
+        reasons.append(
+            "AgentExecutionRelease thread(s) still alive: "
+            + ", ".join(alive_release_threads)
+        )
+      if listener_open:
+        reasons.append("HTTP listener remains open")
+      if security_store_open:
+        reasons.append("SecurityStore remains open")
+      error = "; ".join(reasons) or "HTTP shutdown is not yet complete"
+
+    return {
+        "stopped": bool(stopped),
+        "state": "stopped" if stopped else "shutdown_blocked",
+        "shutting_down": True,
+        "active_handlers": active_handlers,
+        "active_release_threads": active_release_threads,
+        "alive_release_thread_names": alive_release_threads,
+        "listener_open": listener_open,
+        "security_store_open": security_store_open,
+        "elapsed_ms": round((time.monotonic() - started_at) * 1000.0, 3),
+        "error": error,
+    }
+
+  def _start_execution_release_waiter(
+    self,
+    *,
+    request_id: str,
+    owner_agent_id: str,
+    owner_token_id: str,
+    worker_ref,
+    security_ref,
+    poll_interval: float = 0.2,
+  ) -> bool:
+    """Start a tracked waiter; uncertainty or shutdown retains the execution reservation."""
+    def release_when_request_finishes():
+      try:
+        while True:
+          final_state = worker_ref.request_tracker.get(request_id).get("state")
+          if final_state in ("completed", "failed", "unknown"):
+            final_http_status = (
+                200 if final_state == "completed"
+                else 502 if final_state == "failed"
+                else 503
+            )
+            try:
+              security_ref.audit_request(
+                  agent_id=owner_agent_id,
+                  token_id=owner_token_id,
+                  method="ASYNC",
+                  path="/api/v1/eda/execute",
+                  decision=final_state,
+                  http_status=final_http_status,
+                  reason_code="ASYNC_EXECUTION_FINALIZED",
+                  request_id=request_id,
+              )
+            except Exception:
+              # Keep the persistent reservation when the outcome/audit is uncertain.
+              if final_state == "unknown":
+                return
+            if final_state in ("completed", "failed"):
+              security_ref.end_execution(owner_agent_id, request_id)
+            # UNKNOWN is terminal for this waiter but never frees the reservation.
+            return
+
+          # Event.wait() provides an immediate stop wakeup for pending/accepted/
+          # not_found requests. No SecurityStore access follows this branch.
+          if self._shutdown_event.wait(max(0.01, float(poll_interval))):
+            return
+      except Exception:
+        # Retain the reservation rather than freeing quota on uncertainty.
+        return
+      finally:
+        with self._handler_condition:
+          if self._active_release_threads > 0:
+            self._active_release_threads -= 1
+          self._handler_condition.notify_all()
+
+    with self._handler_condition:
+      self._release_threads = {
+          thread for thread in self._release_threads if thread.is_alive()
+      }
+      if self._shutting_down:
+        return False
+
+      thread = threading.Thread(
+          target=release_when_request_finishes,
+          name=f"AgentExecutionRelease-{request_id[:8]}",
+          daemon=True,
+      )
+      self._release_threads.add(thread)
+      self._active_release_threads += 1
+      try:
+        # Registration and start are atomic with begin_shutdown(): a waiter
+        # cannot be omitted from the shutdown drain after admission.
+        thread.start()
+      except Exception:
+        self._release_threads.discard(thread)
+        self._active_release_threads -= 1
+        self._handler_condition.notify_all()
+        return False
+      self._handler_condition.notify_all()
+      return True
 
   def start(self):
     worker_ref = self.worker
@@ -750,47 +877,16 @@ class AntigravityIPCServer:
           else:
             owner_agent_id = self._principal.agent_id
 
-            def release_when_request_finishes():
-              try:
-                final_state = worker_ref.request_tracker.wait(request_id, None).get("state")
-                if final_state in ("completed", "failed", "unknown"):
-                  final_http_status = (
-                      200 if final_state == "completed"
-                      else 502 if final_state == "failed"
-                      else 503
-                  )
-                  try:
-                    security_ref.audit_request(
-                        agent_id=owner_agent_id,
-                        token_id=self._principal.token_id,
-                        method="ASYNC",
-                        path="/api/v1/eda/execute",
-                        decision=final_state,
-                        http_status=final_http_status,
-                        reason_code="ASYNC_EXECUTION_FINALIZED",
-                        request_id=request_id,
-                    )
-                  except Exception:
-                    # Admission was durably audited before dispatch; the
-                    # final outcome event may be absent if storage is failing.
-                    if final_state in ("unknown",):
-                      return
-                  if final_state in ("completed", "failed"):
-                    security_ref.end_execution(owner_agent_id, request_id)
-                # UNKNOWN / not_found means the outcome cannot be confirmed.
-                # Keep the persistent reservation until its conservative TTL.
-              except Exception:
-                # Retain the reservation rather than freeing quota on uncertainty.
-                return
-
-            # Pending, accepted, and unknown requests keep the per-Agent
-            # reservation. The waiter releases only on a known terminal result.
+            # Pending and accepted requests retain their durable execution
+            # reservation. The server owns and drains the release waiter.
             if result.get("state") in ("pending", "accepted"):
-              threading.Thread(
-                  target=release_when_request_finishes,
-                  name=f"AgentExecutionRelease-{request_id[:8]}",
-                  daemon=True,
-              ).start()
+              server_owner._start_execution_release_waiter(
+                  request_id=request_id,
+                  owner_agent_id=owner_agent_id,
+                  owner_token_id=self._principal.token_id,
+                  worker_ref=worker_ref,
+                  security_ref=security_ref,
+              )
           status_code = (
               200 if result.get("state") == "completed"
               else 503 if result.get("state") == "unknown"
@@ -1321,42 +1417,135 @@ class AntigravityIPCServer:
     if self._server_error is not None:
       raise RuntimeError(f"AirBridge HTTP server failed to start: {self._server_error}")
 
-  def stop(self):
+  def begin_shutdown(self) -> bool:
+    """Permanently close HTTP admission and wake managed release waiters."""
+    with self._handler_condition:
+      changed = not self._shutting_down
+      self._shutting_down = True
+      self._shutdown_event.set()
+      self._handler_condition.notify_all()
+      return changed
+
+  def wait_for_shutdown(
+    self, timeout: Optional[float] = None
+  ) -> Dict[str, Any]:
+    """Drain HTTP handlers/release waiters and then release server-owned resources.
+
+    A timeout is non-destructive: admission remains closed, the listener and
+    SecurityStore remain available for a later retry, and no thread is killed.
+    """
+    started_at = time.monotonic()
+    if not self._shutting_down:
+      self.begin_shutdown()
+    deadline = (
+        None
+        if timeout is None
+        else time.monotonic() + max(0.0, float(timeout))
+    )
+
     with self._stop_lock:
-      deadline = time.monotonic() + max(0.0, self._shutdown_timeout_seconds)
       with self._handler_condition:
-        self._shutting_down = True
-        while self._active_handlers:
-          remaining = deadline - time.monotonic()
-          if remaining <= 0:
-            active = self._active_handlers
-            # The close was not completed. Resume normal service so the GUI
-            # can remain usable while the caller retries a later close.
-            self._shutting_down = False
-            self._handler_condition.notify_all()
-            raise RuntimeError(
-                f"AirBridge shutdown timed out with {active} "
-                "in-flight HTTP handler(s); the window and API service remain open"
+        while self._active_handlers or self._active_release_threads:
+          remaining = (
+              None if deadline is None
+              else deadline - time.monotonic()
+          )
+          if remaining is not None and remaining <= 0:
+            return self._shutdown_status(
+                started_at=started_at,
+                stopped=False,
             )
           self._handler_condition.wait(timeout=remaining)
+        release_threads = tuple(self._release_threads)
 
-      # The drain completed while new accepted connections were being rejected.
-      # It is now safe to stop the serve loop and close the listening socket.
+      # The active counter reaches zero just before the Python thread returns.
+      # Join every registered waiter before closing its SecurityStore.
+      for release_thread in release_threads:
+        if release_thread is threading.current_thread():
+          return self._shutdown_status(
+              started_at=started_at,
+              stopped=False,
+              error="cannot join the current AgentExecutionRelease thread",
+          )
+        remaining = (
+            None if deadline is None
+            else max(0.0, deadline - time.monotonic())
+        )
+        release_thread.join(timeout=remaining)
+
+      with self._handler_condition:
+        alive_release_threads = [
+            thread for thread in self._release_threads if thread.is_alive()
+        ]
+        self._release_threads = set(alive_release_threads)
+        if self._active_handlers or self._active_release_threads or alive_release_threads:
+          return self._shutdown_status(
+              started_at=started_at,
+              stopped=False,
+          )
+
+      # Listener shutdown is deliberately after Handler and release-thread
+      # drain. Keep the store open if any listener/thread cleanup step fails.
       server = self._server
       if server is not None:
-        server.shutdown()
-        server.server_close()
-        self._server = None
+        try:
+          server.shutdown()
+          server.server_close()
+          self._server = None
+        except Exception as exc:
+          return self._shutdown_status(
+              started_at=started_at,
+              stopped=False,
+              error=f"HTTP listener shutdown failed: {exc}",
+          )
 
-      thread = self._server_thread
-      if thread is not None and thread is not threading.current_thread():
-        # The drain deadline may already be consumed; allow a small, separate
-        # bound for the serve_forever thread to return after shutdown().
-        thread.join(timeout=max(1.0, deadline - time.monotonic()))
-        if thread.is_alive():
-          raise RuntimeError("AirBridge HTTP server thread did not stop")
+      server_thread = self._server_thread
+      if server_thread is threading.current_thread():
+        return self._shutdown_status(
+            started_at=started_at,
+            stopped=False,
+            error="cannot join the HTTP server thread from itself",
+        )
+      if server_thread is not None:
+        remaining = (
+            None if deadline is None
+            else max(0.0, deadline - time.monotonic())
+        )
+        server_thread.join(timeout=remaining)
+        if server_thread.is_alive():
+          return self._shutdown_status(
+              started_at=started_at,
+              stopped=False,
+              error="HTTP server thread did not stop",
+          )
         self._server_thread = None
 
       if self._owns_security_store and self.security_store is not None:
-        self.security_store.close()
+        try:
+          self.security_store.close()
+        except Exception as exc:
+          return self._shutdown_status(
+              started_at=started_at,
+              stopped=False,
+              error=f"SecurityStore close failed: {exc}",
+          )
         self.security_store = None
+
+      return self._shutdown_status(
+          started_at=started_at,
+          stopped=True,
+          error=None,
+      )
+
+  def stop(self, timeout: Optional[float] = None) -> None:
+    """Compatibility wrapper: begin one-way shutdown and wait for a bounded drain."""
+    self.begin_shutdown()
+    effective_timeout = (
+        self._shutdown_timeout_seconds if timeout is None else timeout
+    )
+    result = self.wait_for_shutdown(timeout=effective_timeout)
+    if not result["stopped"]:
+      raise RuntimeError(
+          "AirBridge shutdown blocked: "
+          + str(result.get("error") or "resources remain active")
+      )
