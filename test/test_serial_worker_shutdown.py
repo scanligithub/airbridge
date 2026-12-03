@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import threading
@@ -47,6 +48,38 @@ class _FakePort:
     def close(self):
         self.closed = True
         self.is_open = False
+
+
+class _BlockingCloseHandle:
+    def __init__(self, wrapped, entered, release):
+        self._wrapped = wrapped
+        self._entered = entered
+        self._release = release
+
+    def __getattr__(self, name):
+        return getattr(self._wrapped, name)
+
+    def close(self):
+        self._entered.set()
+        if not self._release.wait(timeout=1.0):
+            raise AssertionError("test did not release blocked close()")
+        self._wrapped.close()
+
+
+class _ControlledAckEvent:
+    def __init__(self):
+        self.wait_entered = threading.Event()
+        self.release = threading.Event()
+
+    def clear(self):
+        pass
+
+    def wait(self, timeout=None):
+        self.wait_entered.set()
+        return self.release.wait(timeout=timeout)
+
+    def set(self):
+        self.release.set()
 
 
 class _FailClosePort:
@@ -440,6 +473,358 @@ class SerialWorkerShutdownRegressionTests(unittest.TestCase):
                 else:
                     self.assertFalse(os.path.exists(temp_path))
                 self.assertTrue(handle.closed)
+
+
+    def test_file_start_racing_shutdown_closes_unpublished_handle_and_drains(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            worker = SerialWorker.__new__(SerialWorker)
+            worker._ensure_shutdown_state()
+            worker.default_recv_dir = temp_dir
+            worker.rx_nak_sent_time = {}
+            worker.session_protocol_lock = threading.RLock()
+            worker.session_last_peer_message_at = None
+            worker.session_last_peer_message_monotonic = None
+            sent = []
+            worker.send_frame = lambda kind, payload=b"": sent.append((kind, payload))
+
+            opened = threading.Event()
+            release_open = threading.Event()
+            opened_handles = []
+            original_open = open
+
+            def blocking_open(path, mode="r", *args, **kwargs):
+                handle = original_open(path, mode, *args, **kwargs)
+                opened_handles.append(handle)
+                opened.set()
+                if not release_open.wait(timeout=1.0):
+                    raise AssertionError("test did not release FILE_START open")
+                return handle
+
+            frame = ABFPFrame(
+                FrameType.FILE_START,
+                1,
+                json.dumps({
+                    "filename": "race.bin",
+                    "filesize": 4,
+                    "chunk_size": 4,
+                    "total_chunks": 1,
+                    "dest_dir": "",
+                }).encode("utf-8"),
+            )
+            errors = []
+            handler = threading.Thread(
+                target=lambda: self._capture_thread_error(
+                    errors, worker._handle_incoming_frame, frame
+                )
+            )
+
+            with patch("builtins.open", side_effect=blocking_open):
+                handler.start()
+                self.assertTrue(opened.wait(timeout=0.5))
+                worker.begin_shutdown()
+                drained = []
+                waiter = threading.Thread(
+                    target=lambda: drained.append(worker.wait_for_idle(timeout=1.0))
+                )
+                waiter.start()
+                time.sleep(0.03)
+                self.assertTrue(waiter.is_alive(), "Drain must wait for FILE_START admission")
+                release_open.set()
+                handler.join(timeout=1.0)
+                waiter.join(timeout=1.0)
+
+            self.assertFalse(handler.is_alive())
+            self.assertFalse(waiter.is_alive())
+            self.assertEqual(errors, [])
+            self.assertEqual(drained, [True])
+            self.assertTrue(opened_handles[0].closed)
+            self.assertFalse(os.path.exists(os.path.join(temp_dir, "_temp_race.bin")))
+            self.assertIsNone(worker.rx_file_handle)
+            self.assertEqual(worker._active_inbound_frames, 0)
+            self.assertIn((FrameType.FILE_ABORT, b"WORKER_SHUTTING_DOWN"), sent)
+
+    def _capture_thread_error(self, errors, target, *args):
+        try:
+            target(*args)
+        except BaseException as exc:
+            errors.append(exc)
+
+    def test_inbound_shell_kill_admitted_before_shutdown_is_counted_until_response(self):
+        worker = SerialWorker.__new__(SerialWorker)
+        worker._ensure_shutdown_state()
+        worker.session_protocol_lock = threading.RLock()
+        worker.session_last_peer_message_at = None
+        worker.session_last_peer_message_monotonic = None
+        entered = threading.Event()
+        release = threading.Event()
+        sent = []
+
+        def kill_task(**kwargs):
+            entered.set()
+            if not release.wait(timeout=1.0):
+                raise AssertionError("test did not release Shell kill")
+            return {"success": True, "task_id": kwargs.get("task_id")}
+
+        worker.shell_engine = SimpleNamespace(kill_task=kill_task)
+        worker.send_frame = lambda kind, payload=b"": sent.append((kind, payload))
+        frame = ABFPFrame(
+            FrameType.SHELL_KILL,
+            2,
+            b'{"task_id":"task-1","pid":0}',
+        )
+        errors = []
+        handler = threading.Thread(
+            target=lambda: self._capture_thread_error(
+                errors, worker._handle_incoming_frame, frame
+            )
+        )
+        handler.start()
+        self.assertTrue(entered.wait(timeout=0.5))
+
+        worker.begin_shutdown()
+        drained = []
+        waiter = threading.Thread(
+            target=lambda: drained.append(worker.wait_for_idle(timeout=1.0))
+        )
+        waiter.start()
+        time.sleep(0.03)
+        self.assertTrue(waiter.is_alive(), "Drain must wait for synchronous inbound work")
+
+        release.set()
+        handler.join(timeout=1.0)
+        waiter.join(timeout=1.0)
+        self.assertFalse(handler.is_alive())
+        self.assertFalse(waiter.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(drained, [True])
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][0], FrameType.SHELL_RESULT)
+        self.assertEqual(worker._active_inbound_frames, 0)
+
+    def test_shutdown_rejection_response_remains_inbound_inflight_until_enqueued(self):
+        worker = SerialWorker.__new__(SerialWorker)
+        worker._ensure_shutdown_state()
+        entered = threading.Event()
+        release = threading.Event()
+        sent = []
+
+        def blocking_send(kind, payload=b""):
+            entered.set()
+            if not release.wait(timeout=1.0):
+                raise AssertionError("test did not release rejection response")
+            sent.append((kind, payload))
+
+        worker.send_frame = blocking_send
+        worker.begin_shutdown()
+        frame = ABFPFrame(
+            FrameType.SHELL_EXEC,
+            3,
+            b'{"request_id":"00000000-0000-4000-8000-000000000001"}',
+        )
+        errors = []
+        handler = threading.Thread(
+            target=lambda: self._capture_thread_error(
+                errors, worker._handle_incoming_frame, frame
+            )
+        )
+        handler.start()
+        self.assertTrue(entered.wait(timeout=0.5))
+
+        drained = []
+        waiter = threading.Thread(
+            target=lambda: drained.append(worker.wait_for_idle(timeout=1.0))
+        )
+        waiter.start()
+        time.sleep(0.03)
+        self.assertTrue(waiter.is_alive(), "Drain must include rejection response submission")
+
+        release.set()
+        handler.join(timeout=1.0)
+        waiter.join(timeout=1.0)
+        self.assertEqual(errors, [])
+        self.assertEqual(drained, [True])
+        self.assertEqual(sent[0][0], FrameType.SHELL_RESULT)
+        self.assertEqual(worker._active_inbound_frames, 0)
+
+    def test_file_end_and_abort_racing_shutdown_finish_rx_cleanup_before_drain(self):
+        for frame_type, filename in (
+            (FrameType.FILE_END, "complete.bin"),
+            (FrameType.FILE_ABORT, "aborted.bin"),
+        ):
+            with self.subTest(frame_type=frame_type), tempfile.TemporaryDirectory() as temp_dir:
+                temp_path = os.path.join(temp_dir, f"_temp_{filename}")
+                with open(temp_path, "wb") as stream:
+                    stream.write(b"payload")
+                entered = threading.Event()
+                release = threading.Event()
+                wrapped = open(temp_path, "r+b")
+                handle = _BlockingCloseHandle(wrapped, entered, release)
+
+                worker = SerialWorker.__new__(SerialWorker)
+                worker._ensure_shutdown_state()
+                worker._started = threading.Event()
+                worker._started.set()
+                worker.session_protocol_lock = threading.RLock()
+                worker.session_last_peer_message_at = None
+                worker.session_last_peer_message_monotonic = None
+                worker.rx_file_handle = handle
+                worker.rx_file_name = filename
+                worker.rx_target_dir = temp_dir
+                worker.rx_filesize = 7
+                worker.sig = SimpleNamespace(
+                    sig_rx_log=_Signal(),
+                    sig_file_done=_Signal(),
+                    sig_file_aborted=_Signal(),
+                )
+                sent = []
+                worker.send_frame = lambda kind, payload=b"": sent.append((kind, payload))
+                errors = []
+                handler = threading.Thread(
+                    target=lambda: self._capture_thread_error(
+                        errors, worker._handle_incoming_frame,
+                        ABFPFrame(frame_type, 4, b"")
+                    )
+                )
+                handler.start()
+                self.assertTrue(entered.wait(timeout=0.5))
+                worker.begin_shutdown()
+
+                drained = []
+                waiter = threading.Thread(
+                    target=lambda: drained.append(worker.wait_for_idle(timeout=1.0))
+                )
+                waiter.start()
+                time.sleep(0.03)
+                self.assertTrue(waiter.is_alive(), "Drain must wait for RX finalization")
+
+                release.set()
+                handler.join(timeout=1.0)
+                waiter.join(timeout=1.0)
+                self.assertEqual(errors, [])
+                self.assertEqual(drained, [True])
+                self.assertIsNone(worker.rx_file_handle)
+                self.assertFalse(worker._rx_file_finalizing)
+                self.assertFalse(worker._rx_shutdown_abort_requested)
+                self.assertFalse(worker._rx_abort_notify_peer)
+                self.assertEqual(worker._active_inbound_frames, 0)
+                if frame_type == FrameType.FILE_END:
+                    self.assertTrue(os.path.exists(os.path.join(temp_dir, filename)))
+                    self.assertEqual(sent[-1][0], FrameType.ACK)
+                else:
+                    self.assertFalse(os.path.exists(temp_path))
+                    self.assertFalse(sent)
+
+    def test_abort_file_send_wakes_ack_wait_without_false_success(self):
+        worker = SerialWorker.__new__(SerialWorker)
+        worker._ensure_shutdown_state()
+        worker.ack_event = _ControlledAckEvent()
+        result = []
+        waiter = threading.Thread(
+            target=lambda: result.append(
+                worker._wait_for_ack(b"END_ACK", timeout=1.0, max_retries=1)
+            )
+        )
+        waiter.start()
+        self.assertTrue(worker.ack_event.wait_entered.wait(timeout=0.5))
+
+        worker.abort_file_send(force=True)
+        waiter.join(timeout=1.0)
+        self.assertFalse(waiter.is_alive())
+        self.assertEqual(result, [False])
+
+    def test_send_fs_request_sync_cleans_pending_entry_when_payload_pack_fails(self):
+        worker = SerialWorker.__new__(SerialWorker)
+        worker._ensure_shutdown_state()
+        with patch(
+            "serial_worker.FSEngine.pack_payload",
+            side_effect=ValueError("simulated serialization failure"),
+        ):
+            result = worker.send_fs_request_sync({"action": "eda_versions"})
+
+        self.assertFalse(result["success"])
+        self.assertEqual(result["request_state"], "unknown")
+        self.assertEqual(result["error"]["code"], "TRANSPORT_SUBMISSION_UNKNOWN")
+        self.assertFalse(worker.fs_pending_requests)
+
+    def test_connect_serial_open_does_not_hold_shutdown_condition(self):
+        worker = SerialWorker.__new__(SerialWorker)
+        worker._ensure_shutdown_state()
+        worker.request_tracker = SimpleNamespace(fail_all_pending=lambda *_: None)
+        worker._reset_session_peer_status = lambda *_: None
+        worker._start_auto_session_negotiation = lambda: None
+        worker.sig = SimpleNamespace(sig_connected=_Signal())
+        port = _FakePort()
+        open_entered = threading.Event()
+        release_open = threading.Event()
+
+        def blocking_serial(*args, **kwargs):
+            open_entered.set()
+            if not release_open.wait(timeout=1.0):
+                raise AssertionError("test did not release serial open")
+            return port
+
+        results = []
+        with patch("serial_worker.serial.Serial", side_effect=blocking_serial):
+            connector = threading.Thread(
+                target=lambda: results.append(worker.connect_serial("COM_TEST", 115200))
+            )
+            connector.start()
+            self.assertTrue(open_entered.wait(timeout=0.5))
+
+            shutdown_done = threading.Event()
+            shutdown = threading.Thread(
+                target=lambda: (worker.begin_shutdown(), shutdown_done.set())
+            )
+            shutdown.start()
+            self.assertTrue(
+                shutdown_done.wait(timeout=0.5),
+                "begin_shutdown must not wait for the serial driver open call",
+            )
+
+            release_open.set()
+            connector.join(timeout=1.0)
+            shutdown.join(timeout=1.0)
+
+        self.assertFalse(connector.is_alive())
+        self.assertFalse(shutdown.is_alive())
+        self.assertEqual(results[0]["state"], "shutting_down")
+        self.assertTrue(port.closed)
+        self.assertIsNone(worker.ser)
+        self.assertEqual(worker._active_connection_attempts, 0)
+        self.assertTrue(worker.wait_for_idle(timeout=0.5))
+
+    def test_session_hello_frame_is_enqueued_after_releasing_worker_lock(self):
+        worker = SerialWorker.__new__(SerialWorker)
+        worker._ensure_shutdown_state()
+        worker.ser = _FakePort()
+        worker.session_protocol_lock = threading.RLock()
+        worker.session_link_generation = 1
+        worker.session_handshake_timeout = 1.0
+        worker.session_pending_limit = 8
+        worker.session_pending_handshakes = {}
+        worker.session_negotiation_operation = {
+            "operation_id": "op-1",
+            "generation": 1,
+            "phase": "retry_wait",
+            "owner": "manual",
+        }
+        worker.session_peer_status = {"last_successful_handshake_at": None}
+        worker._new_session_peer_status = lambda state, **kwargs: {"state": state, **kwargs}
+        send_lock_results = []
+
+        def send_frame(kind, payload):
+            acquired = worker.lock.acquire(timeout=0.1)
+            send_lock_results.append(acquired)
+            if acquired:
+                worker.lock.release()
+
+        worker.send_frame = send_frame
+        result = worker._begin_session_negotiation_attempt_admitted(
+            generation=1, operation_id="op-1", timeout=1.0
+        )
+
+        self.assertTrue(result["success"])
+        self.assertEqual(send_lock_results, [True])
 
     def test_finalizer_retains_serial_handle_when_close_fails(self):
         port = _FailClosePort()

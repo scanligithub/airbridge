@@ -173,6 +173,9 @@ class SerialWorker(threading.Thread):
         "_shutdown_event": threading.Event(),
         "_background_threads": set(),
         "_active_background_tasks": 0,
+        "_active_inbound_frames": 0,
+        "_active_connection_attempts": 0,
+        "_connect_serial_lock": threading.Lock(),
         "_tx_inflight": 0,
         "_active_outbound_waiters": 0,
         "_resources_finalized": False,
@@ -368,6 +371,8 @@ class SerialWorker(threading.Thread):
             producers_idle
             and outbound_idle
             and self._active_outbound_waiters == 0
+            and self._active_inbound_frames == 0
+            and self._active_connection_attempts == 0
         )
         if producers_idle and self._background_threads:
           threads_to_join = list(self._background_threads)
@@ -532,40 +537,80 @@ class SerialWorker(threading.Thread):
     with self._shutdown_condition:
       if self.shutting_down:
         return self._worker_shutting_down_result("serial.connect")
-      self.request_tracker.fail_all_pending("serial connection is being reinitialized")
+      self._active_connection_attempts += 1
+      self._shutdown_condition.notify_all()
+
+    connected = False
+    error_message = None
+    candidate = None
+    try:
+      fail_pending = getattr(getattr(self, "request_tracker", None), "fail_all_pending", None)
+      if callable(fail_pending):
+        fail_pending("serial connection is being reinitialized")
       self._reset_session_peer_status("serial connection is being reinitialized")
-      connected = False
-      with self.lock:
-        existing_port = self.ser
-        try:
-          # Do not overwrite a port handle whose previous close failed.
+
+      # Serialize concurrent connects, but never hold _shutdown_condition while
+      # opening a driver handle or configuring its buffers.
+      with self._connect_serial_lock:
+        with self.lock:
+          existing_port = self.ser
           if existing_port is not None:
             if getattr(existing_port, "is_open", False):
               raise RuntimeError(
                   "existing serial port is still open; disconnect it before reconnecting"
               )
             self.ser = None
+
+        candidate = serial.Serial(port, baudrate=baud, timeout=0.1)
+        if sys.platform == "win32":
+          try:
+            candidate.set_buffer_size(rx_size=65536, tx_size=65536)
+          except Exception:
+            pass
+
+        with self.lock:
           self.parser = FrameParser()
-          self.ser = serial.Serial(port, baudrate=baud, timeout=0.1)
-          # Windows 驱动层缓冲区扩容至 64KB，防止 CH592/BLE 蓝牙或高速串口硬件 FIFO 溢出丢包
-          if sys.platform == "win32":
-            try:
-              self.ser.set_buffer_size(rx_size=65536, tx_size=65536)
-            except Exception:
-              pass
-          self.sig.sig_connected.emit(True, f"已连接 {port} @ {baud}")
-          connected = True
-        except Exception as e:
-          if self.ser is not existing_port:
-            self.ser = None
-          err_str = str(e)
-          if "87" in err_str and baud > 115200:
-            err_str += " (主板原生 COM 端口最高仅支持 115200，请调低波特率！)"
-          self.sig.sig_connected.emit(False, f"连接失败: {err_str}")
+          self.ser = candidate
+
+        with self._shutdown_condition:
+          shutdown_started = self.shutting_down
+
+        if shutdown_started:
+          with self.lock:
+            if self.ser is candidate:
+              self.ser = None
+          try:
+            candidate.close()
+          except Exception:
+            # Preserve an unclosed handle so the Worker finalizer can retry.
+            with self.lock:
+              if self.ser is None:
+                self.ser = candidate
+          return self._worker_shutting_down_result("serial.connect")
+
+        connected = True
+    except Exception as exc:
+      error_message = str(exc)
+      if "87" in error_message and baud > 115200:
+        error_message += " (主板原生 COM 端口最高仅支持 115200，请调低波特率！)"
+    finally:
+      with self._shutdown_condition:
+        self._active_connection_attempts = max(
+            0, self._active_connection_attempts - 1
+        )
+        self._shutdown_condition.notify_all()
+
     if connected:
+      self.sig.sig_connected.emit(True, f"已连接 {port} @ {baud}")
       self._start_auto_session_negotiation()
       return {"success": True, "state": "connected"}
-    return {"success": False, "state": "disconnected", "error": "serial connection failed"}
+
+    self.sig.sig_connected.emit(False, f"连接失败: {error_message or 'unknown error'}")
+    return {
+        "success": False,
+        "state": "disconnected",
+        "error": error_message or "serial connection failed",
+    }
 
   def _abort_rx_file_receive(self, reason: str = "serial link disconnected") -> None:
     """Close and remove an incomplete RX file, then wake graceful-shutdown waiters."""
@@ -900,26 +945,26 @@ class SerialWorker(threading.Thread):
             last_handshake_started_at=started_at,
             last_successful_handshake_at=previous_success,
         )
-      try:
-        self.send_frame(FrameType.SESSION_HELLO, payload)
-      except Exception:
-        with self.session_protocol_lock:
-          pending = self.session_pending_handshakes.get(message_id)
-          if pending and pending.get("response") is None:
-            pending["response"] = {
-                "state": "unconfirmed",
-                "error": "failed to submit SESSION_HELLO",
-            }
-            pending["completed_at"] = time.monotonic()
-            pending["event"].set()
-          self._settle_session_negotiation_failure_locked(
-              operation_id,
-              generation,
-              "unconfirmed",
-              "failed to submit SESSION_HELLO",
-              message_id,
-          )
-        raise
+    try:
+      self.send_frame(FrameType.SESSION_HELLO, payload)
+    except Exception:
+      with self.session_protocol_lock:
+        pending = self.session_pending_handshakes.get(message_id)
+        if pending and pending.get("response") is None:
+          pending["response"] = {
+              "state": "unconfirmed",
+              "error": "failed to submit SESSION_HELLO",
+          }
+          pending["completed_at"] = time.monotonic()
+          pending["event"].set()
+        self._settle_session_negotiation_failure_locked(
+            operation_id,
+            generation,
+            "unconfirmed",
+            "failed to submit SESSION_HELLO",
+            message_id,
+        )
+      raise
     return {
         "success": True,
         "state": "negotiating",
@@ -1308,8 +1353,22 @@ class SerialWorker(threading.Thread):
             "event": wait_event,
             "response": None,
         }
-      compressed_payload = FSEngine.pack_payload(req_dict)
-      self.send_frame(FrameType.FS_REQUEST, compressed_payload)
+      try:
+        compressed_payload = FSEngine.pack_payload(req_dict)
+        self.send_frame(FrameType.FS_REQUEST, compressed_payload)
+      except Exception as exc:
+        with self.fs_pending_lock:
+          self.fs_pending_requests.pop(req_id, None)
+        self._shutdown_condition.notify_all()
+        return {
+            "success": False,
+            "request_state": "unknown",
+            "action": req_dict.get("action"),
+            "error": {
+                "code": "TRANSPORT_SUBMISSION_UNKNOWN",
+                "message": str(exc),
+            },
+        }
 
     ok = wait_event.wait(timeout=timeout)
     with self.fs_pending_lock:
@@ -1581,7 +1640,7 @@ class SerialWorker(threading.Thread):
         return False
       self.ack_event.clear()
       if self.ack_event.wait(timeout=timeout):
-        return True
+        return not self.file_transfer_abort
       if retry < max_retries - 1:
         self.sig.sig_rx_log.emit(
             "WARN", f"分片确认重试 ({retry + 1}/{max_retries})..."
@@ -1840,26 +1899,28 @@ class SerialWorker(threading.Thread):
       # RequestBroker is intentionally not closed by SerialWorker.
       self._finalize_worker_resources()
 
+  def _shutdown_rejected_frame_types(self):
+    return {
+        FrameType.FILE_PULL_REQ,
+        FrameType.FILE_START,
+        FrameType.EDA_TASK_SUBMIT,
+        FrameType.EDA_APP_CLOSE,
+        FrameType.EDA_FORCE_KILL,
+        FrameType.SHELL_EXEC,
+        FrameType.SHELL_KILL,
+        FrameType.FS_REQUEST,
+    }
+
   def _incoming_frame_is_rejected_during_shutdown(self, frame: ABFPFrame) -> bool:
     self._ensure_shutdown_state()
-    frame_type = frame.frame_type
     with self._shutdown_condition:
-      if not self.shutting_down:
-        return False
-      rejected_types = {
-          FrameType.FILE_PULL_REQ,
-          FrameType.FILE_START,
-          FrameType.EDA_TASK_SUBMIT,
-          FrameType.EDA_APP_CLOSE,
-          FrameType.EDA_FORCE_KILL,
-          FrameType.SHELL_EXEC,
-          FrameType.SHELL_KILL,
-          FrameType.FS_REQUEST,
-      }
-      if frame_type not in rejected_types:
-        return False
-    self._send_incoming_shutdown_rejection(frame)
-    return True
+      rejected = (
+          self.shutting_down
+          and frame.frame_type in self._shutdown_rejected_frame_types()
+      )
+    if rejected:
+      self._send_incoming_shutdown_rejection(frame)
+    return rejected
 
   def _send_incoming_shutdown_rejection(self, frame: ABFPFrame) -> None:
     error = {
@@ -1938,11 +1999,29 @@ class SerialWorker(threading.Thread):
       self.sig.sig_rx_log.emit("WARN", f"拒绝停机期间的新请求时发送响应失败: {exc}")
 
   def _handle_incoming_frame(self, frame: ABFPFrame):
+    self._ensure_shutdown_state()
+    with self._shutdown_condition:
+      self._active_inbound_frames += 1
+      rejected = (
+          self.shutting_down
+          and frame.frame_type in self._shutdown_rejected_frame_types()
+      )
+      self._shutdown_condition.notify_all()
+    try:
+      if rejected:
+        # Keep a shutdown rejection response inside the in-flight window.
+        self._send_incoming_shutdown_rejection(frame)
+        return
+      self._handle_incoming_frame_admitted(frame)
+    finally:
+      with self._shutdown_condition:
+        self._active_inbound_frames = max(0, self._active_inbound_frames - 1)
+        self._shutdown_condition.notify_all()
+
+  def _handle_incoming_frame_admitted(self, frame: ABFPFrame):
     with self.session_protocol_lock:
       self.session_last_peer_message_at = time.time()
       self.session_last_peer_message_monotonic = time.monotonic()
-    if self._incoming_frame_is_rejected_during_shutdown(frame):
-      return
     if frame.frame_type == FrameType.SESSION_HELLO:
       self._handle_session_hello(frame)
 
@@ -1975,7 +2054,9 @@ class SerialWorker(threading.Thread):
             "INFO", f"对端请求拉取本地文件: {target_path}，正在准备推流..."
         )
         if os.path.exists(target_path):
-          self.send_file_async(target_path)
+          result = self.send_file_async(target_path)
+          if not isinstance(result, dict) or not result.get("success"):
+            self.send_frame(FrameType.FILE_ABORT, b"WORKER_SHUTTING_DOWN")
         else:
           self.sig.sig_rx_log.emit("ERROR", f"被请求的文件不存在: {target_path}")
       except Exception as e:
@@ -1983,23 +2064,49 @@ class SerialWorker(threading.Thread):
 
     elif frame.frame_type == FrameType.FILE_START:
       meta = json.loads(frame.payload.decode("utf-8"))
-      self.rx_file_name = meta["filename"]
-      self.rx_filesize = meta.get("filesize", 0)
-      self.rx_chunk_size = meta.get("chunk_size", 4096)
-      self.rx_total_chunks = meta["total_chunks"]
+      rx_file_name = meta["filename"]
+      rx_filesize = meta.get("filesize", 0)
+      rx_chunk_size = meta.get("chunk_size", 4096)
+      rx_total_chunks = meta["total_chunks"]
       dest_dir = meta.get("dest_dir", "").strip()
-      self.rx_target_dir = (
+      rx_target_dir = (
           dest_dir
           if dest_dir and os.path.isdir(dest_dir)
           else self.default_recv_dir
       )
-      os.makedirs(self.rx_target_dir, exist_ok=True)
-      self.rx_recv_chunks = 0
-      self.rx_received_set = set()
-      self.rx_expected_chunk = 0
-      self.rx_nak_sent_time.clear()
-      temp_path = os.path.join(self.rx_target_dir, f"_temp_{self.rx_file_name}")
-      self.rx_file_handle = open(temp_path, "wb")
+      os.makedirs(rx_target_dir, exist_ok=True)
+      temp_path = os.path.join(rx_target_dir, f"_temp_{rx_file_name}")
+      rx_handle = open(temp_path, "wb")
+
+      # Open outside the Condition, then publish the handle atomically with
+      # begin_shutdown()'s RX-handle check.
+      with self._shutdown_condition:
+        shutdown_started = self.shutting_down
+        if not shutdown_started:
+          self.rx_file_name = rx_file_name
+          self.rx_filesize = rx_filesize
+          self.rx_chunk_size = rx_chunk_size
+          self.rx_total_chunks = rx_total_chunks
+          self.rx_target_dir = rx_target_dir
+          self.rx_recv_chunks = 0
+          self.rx_received_set = set()
+          self.rx_expected_chunk = 0
+          self.rx_nak_sent_time.clear()
+          self.rx_file_handle = rx_handle
+          self._shutdown_condition.notify_all()
+
+      if shutdown_started:
+        try:
+          rx_handle.close()
+        finally:
+          try:
+            if os.path.exists(temp_path):
+              os.remove(temp_path)
+          except OSError:
+            pass
+        self.send_frame(FrameType.FILE_ABORT, b"WORKER_SHUTTING_DOWN")
+        return
+
       self.sig.sig_rx_log.emit(
           "INFO", f"正在接收文件: {self.rx_file_name} -> {self.rx_target_dir}..."
       )
@@ -2047,7 +2154,11 @@ class SerialWorker(threading.Thread):
             rx_handle.truncate(self.rx_filesize)
           rx_handle.flush()
           rx_handle.close()
-          self.rx_file_handle = None
+          with self._shutdown_condition:
+            self.rx_file_handle = None
+            self._rx_shutdown_abort_requested = False
+            self._rx_abort_notify_peer = False
+            self._shutdown_condition.notify_all()
           temp_path = os.path.join(
               self.rx_target_dir, f"_temp_{self.rx_file_name}"
           )
@@ -2065,6 +2176,9 @@ class SerialWorker(threading.Thread):
         finally:
           with self._shutdown_condition:
             self._rx_file_finalizing = False
+            if self.rx_file_handle is None:
+              self._rx_shutdown_abort_requested = False
+              self._rx_abort_notify_peer = False
             self._shutdown_condition.notify_all()
 
     elif frame.frame_type == FrameType.FILE_ABORT:
@@ -2074,7 +2188,11 @@ class SerialWorker(threading.Thread):
         rx_handle = self.rx_file_handle
         if rx_handle:
           rx_handle.close()
-          self.rx_file_handle = None
+          with self._shutdown_condition:
+            self.rx_file_handle = None
+            self._rx_shutdown_abort_requested = False
+            self._rx_abort_notify_peer = False
+            self._shutdown_condition.notify_all()
           temp_path = os.path.join(
               self.rx_target_dir, f"_temp_{self.rx_file_name}"
           )
@@ -2090,6 +2208,9 @@ class SerialWorker(threading.Thread):
       finally:
         with self._shutdown_condition:
           self._rx_file_finalizing = False
+          if self.rx_file_handle is None:
+            self._rx_shutdown_abort_requested = False
+            self._rx_abort_notify_peer = False
           self._shutdown_condition.notify_all()
 
     elif frame.frame_type == FrameType.EDA_LOG_STREAM:
