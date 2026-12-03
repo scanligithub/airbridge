@@ -19,4 +19,14 @@ def run_gui() -> int:
     app = QApplication(sys.argv)
     window = AirBridgeMainWindow()
     window.show()
-    return app.exec()
+    exit_code = app.exec()
+    # Normal closeEvent accepts only after the shared coordinator reaches STOPPED.
+    # If the event loop exits through an external application-quit path, reuse
+    # that same coordinator as a final safety net instead of creating a second
+    # shutdown implementation.
+    if not window._shutdown_completed:
+        result = window._shutdown_coordinator.shutdown()
+        if not result.get("stopped"):
+            return 1
+        window._shutdown_completed = True
+    return exit_code

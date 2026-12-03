@@ -13,6 +13,7 @@ on:
       - "airbridge_app.py"
       - "airbridge_ui.py"
       - "airbridge_gui.py"
+      - "shutdown_coordinator.py"
       - "http_api.py"
       - "test/test_http_api_import.py"
       - "serial_worker.py"
@@ -37,6 +38,8 @@ on:
       - "test/test_airbridge_entry.py"
       - "test/test_mcp_stdio_frozen_smoke.py"
       - "test/test_m2_5_gateway_gui_smoke.py"
+      - "test/test_shutdown_coordinator.py"
+      - "test/test_app_shutdown_gui.py"
       - ".github/workflows/build-airbridge-exe.yml"
   pull_request:
     branches:
@@ -48,6 +51,7 @@ on:
       - "airbridge_app.py"
       - "airbridge_ui.py"
       - "airbridge_gui.py"
+      - "shutdown_coordinator.py"
       - "http_api.py"
       - "test/test_http_api_import.py"
       - "serial_worker.py"
@@ -72,6 +76,8 @@ on:
       - "test/test_airbridge_entry.py"
       - "test/test_mcp_stdio_frozen_smoke.py"
       - "test/test_m2_5_gateway_gui_smoke.py"
+      - "test/test_shutdown_coordinator.py"
+      - "test/test_app_shutdown_gui.py"
       - ".github/workflows/build-airbridge-exe.yml"
   workflow_dispatch:
 
@@ -112,7 +118,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          python -m py_compile build_identity.py scripts/write_build_identity.py scripts/verify_frozen_modules.py test/test_runtime_session_build_identity.py airbridge_entry.py stdio_io.py airbridge_app.py airbridge_ui.py airbridge_gui.py serial_worker.py http_api.py protocol.py eda_engine.py fs_engine.py shell_engine.py capture_tcl_bridge.py runtime_adapter.py runtime_session_protocol.py request_tracker.py request_broker.py process_supervisor.py agent_security.py tools/__init__.py tools/airbridge_agent_admin.py test/test_airbridge_entry.py test/test_serial_worker_import.py test/test_http_api_import.py test/test_mcp_stdio_frozen_smoke.py test/test_m2_5_gateway_gui_smoke.py
+          python -m py_compile build_identity.py scripts/write_build_identity.py scripts/verify_frozen_modules.py test/test_runtime_session_build_identity.py airbridge_entry.py stdio_io.py airbridge_app.py airbridge_ui.py airbridge_gui.py serial_worker.py http_api.py protocol.py eda_engine.py fs_engine.py shell_engine.py capture_tcl_bridge.py runtime_adapter.py runtime_session_protocol.py request_tracker.py request_broker.py process_supervisor.py agent_security.py tools/__init__.py tools/airbridge_agent_admin.py test/test_airbridge_entry.py test/test_serial_worker_import.py test/test_http_api_import.py test/test_mcp_stdio_frozen_smoke.py test/test_m2_5_gateway_gui_smoke.py test/test_shutdown_coordinator.py test/test_app_shutdown_gui.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m compileall -q mcp_gateway/airbridge_mcp_gateway
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -843,6 +843,14 @@ class SerialWorkerShutdownRegressionTests(unittest.TestCase):
         self.assertEqual(port.close_calls, 1)
         self.assertIn("simulated driver close failure", worker._resource_finalize_error)
 
+        # The exited Worker can retry local handle finalization after the
+        # underlying driver becomes closable; the Broker remains untouched.
+        port.close = lambda: setattr(port, "is_open", False)
+        self.assertTrue(worker.stop(timeout=0.1))
+        self.assertIsNone(worker.ser)
+        self.assertIsNone(worker._resource_finalize_error)
+        self.assertTrue(worker._resources_finalized)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -74,7 +74,13 @@ class _NoopAntigravityIPCServer:
     def start(self) -> None:
         return None
 
-    def stop(self) -> None:
+    def begin_shutdown(self) -> None:
+        return None
+
+    def wait_for_shutdown(self, timeout=None) -> dict:
+        return {"stopped": True}
+
+    def stop(self, timeout=None) -> None:
         return None
 
 
@@ -148,6 +154,11 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                     self.assertFalse(window.btn_gateway_antigravity_revoke.isEnabled())
                 finally:
                     window.close()
+                    deadline = __import__("time").monotonic() + 2.0
+                    while not window._shutdown_completed and __import__("time").monotonic() < deadline:
+                        self.qt_app.processEvents()
+                        __import__("time").sleep(0.01)
+                    self.assertTrue(window._shutdown_completed)
 
     def test_main_window_loads_policy_and_both_client_adapter_panels(self):
         with tempfile.TemporaryDirectory(prefix="airbridge-gateway-gui-") as temp:
@@ -219,6 +230,11 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                     )
                 finally:
                     window.close()
+                    deadline = __import__("time").monotonic() + 2.0
+                    while not window._shutdown_completed and __import__("time").monotonic() < deadline:
+                        self.qt_app.processEvents()
+                        __import__("time").sleep(0.01)
+                    self.assertTrue(window._shutdown_completed)
 
     def test_legacy_opencode_adapter_is_offered_for_explicit_migration(self):
         with tempfile.TemporaryDirectory(prefix="airbridge-gateway-legacy-opencode-") as temp:
@@ -278,6 +294,11 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                     )
                 finally:
                     window.close()
+                    deadline = __import__("time").monotonic() + 2.0
+                    while not window._shutdown_completed and __import__("time").monotonic() < deadline:
+                        self.qt_app.processEvents()
+                        __import__("time").sleep(0.01)
+                    self.assertTrue(window._shutdown_completed)
 
 
 if __name__ == "__main__":
