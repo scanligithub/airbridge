@@ -461,10 +461,13 @@ class SerialWorker(threading.Thread):
       )
     if threading.current_thread() is self:
       return False
+    # Only retry here when the thread had already exited before this stop()
+    # invocation. The first caller must preserve a failed finalizer for a
+    # later explicit retry instead of immediately repeating a driver close.
+    worker_was_alive = self.is_alive()
     remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
     self.join(timeout=remaining)
-    # Retry local finalization after run() has exited on a transient driver close failure.
-    if not self.is_alive() and (
+    if not worker_was_alive and not self.is_alive() and (
         getattr(self, "ser", None) is not None
         or getattr(self, "_resource_finalize_error", None) is not None
     ):
