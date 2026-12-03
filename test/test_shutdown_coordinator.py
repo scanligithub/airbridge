@@ -44,11 +44,12 @@ class FakeBroker:
         self.log.append("broker.wait")
         return self.wait_results.pop(0)
 
+    def execute(self):
+        self.log.append("broker.execute")
+        return {"accepted": True}
+
     def close(self, timeout=None):
         self.log.append("broker.close")
-        if not self.wait_results and not self._closed:
-            self._closed = True
-            return True
         self._closed = True
         return True
 
@@ -70,6 +71,8 @@ class FakeWorker:
 
     def wait_for_idle(self, timeout=None):
         self.log.append("worker.wait")
+        # Model an already-admitted Worker task that still needs Broker access.
+        self.request_broker.execute()
         return self.drain
 
     def stop(self, timeout=None):
@@ -83,12 +86,14 @@ class FakeWorker:
 class ShutdownCoordinatorTests(unittest.TestCase):
     def test_import_does_not_load_qt_or_gui_modules(self):
         root = Path(__file__).resolve().parents[1]
-        code = (
-            "import sys, shutdown_coordinator; "
-            "forbidden={'PySide6','airbridge_ui','airbridge_gui','airbridge_app'}; "
-            "assert not any(name == item or name.startswith(item + '.') "
-            "for name in sys.modules for item in forbidden)"
-        )
+        code = """import sys
+import shutdown_coordinator
+forbidden = {'PySide6', 'airbridge_ui', 'airbridge_gui', 'airbridge_app'}
+assert not any(
+    name == item or name.startswith(item + '.')
+    for name in sys.modules for item in forbidden
+)
+"""
         subprocess.run([sys.executable, "-c", code], cwd=root, check=True)
 
     def test_strict_order_and_idempotency(self):
@@ -100,7 +105,7 @@ class ShutdownCoordinatorTests(unittest.TestCase):
         self.assertEqual(
             log,
             ["http.begin", "http.wait", "worker.begin", "worker.wait",
-             "worker.stop", "broker.begin", "broker.wait", "broker.close"],
+             "broker.execute", "worker.stop", "broker.begin", "broker.wait", "broker.close"],
         )
         coordinator.shutdown()
         self.assertEqual(log.count("http.begin"), 1)
