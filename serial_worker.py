@@ -480,6 +480,7 @@ class SerialWorker(threading.Thread):
     with self._shutdown_condition:
       if self._resources_finalized and getattr(self, "ser", None) is None:
         return
+      self._resources_finalized = False
       self.running = False
       self._shutdown_condition.notify_all()
 
