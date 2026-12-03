@@ -13,6 +13,7 @@ on:
       - "airbridge_app.py"
       - "airbridge_ui.py"
       - "airbridge_gui.py"
+      - "shutdown_coordinator.py"
       - "http_api.py"
       - "test/test_http_api_import.py"
       - "serial_worker.py"
@@ -37,6 +38,8 @@ on:
       - "test/test_airbridge_entry.py"
       - "test/test_mcp_stdio_frozen_smoke.py"
       - "test/test_m2_5_gateway_gui_smoke.py"
+      - "test/test_shutdown_coordinator.py"
+      - "test/test_app_shutdown_gui.py"
       - ".github/workflows/build-airbridge-exe.yml"
   pull_request:
     branches:
@@ -48,6 +51,7 @@ on:
       - "airbridge_app.py"
       - "airbridge_ui.py"
       - "airbridge_gui.py"
+      - "shutdown_coordinator.py"
       - "http_api.py"
       - "test/test_http_api_import.py"
       - "serial_worker.py"
@@ -72,6 +76,8 @@ on:
       - "test/test_airbridge_entry.py"
       - "test/test_mcp_stdio_frozen_smoke.py"
       - "test/test_m2_5_gateway_gui_smoke.py"
+      - "test/test_shutdown_coordinator.py"
+      - "test/test_app_shutdown_gui.py"
       - ".github/workflows/build-airbridge-exe.yml"
   workflow_dispatch:
 
