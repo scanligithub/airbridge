@@ -463,6 +463,12 @@ class SerialWorker(threading.Thread):
       return False
     remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
     self.join(timeout=remaining)
+    # Retry local finalization after run() has exited on a transient driver close failure.
+    if not self.is_alive() and (
+        getattr(self, "ser", None) is not None
+        or getattr(self, "_resource_finalize_error", None) is not None
+    ):
+      self._finalize_worker_resources()
     return (
         not self.is_alive()
         and getattr(self, "ser", None) is None
@@ -472,9 +478,8 @@ class SerialWorker(threading.Thread):
   def _finalize_worker_resources(self) -> None:
     """Release resources from run() finally, or locally if the Thread never started."""
     with self._shutdown_condition:
-      if self._resources_finalized:
+      if self._resources_finalized and getattr(self, "ser", None) is None:
         return
-      self._resources_finalized = True
       self.running = False
       self._shutdown_condition.notify_all()
 
@@ -518,11 +523,15 @@ class SerialWorker(threading.Thread):
         else:
           self.ser = None
 
+    with self._shutdown_condition:
+      self._resources_finalized = (
+          getattr(self, "ser", None) is None
+          and getattr(self, "_resource_finalize_error", None) is None
+      )
+      self._shutdown_condition.notify_all()
     connected_signal = getattr(getattr(self, "sig", None), "sig_connected", None)
     if connected_signal is not None:
       connected_signal.emit(False, "串口已关闭（AirBridge 停机）")
-    with self._shutdown_condition:
-      self._shutdown_condition.notify_all()
 
   def is_serial_connected(self) -> bool:
     self._ensure_shutdown_state()

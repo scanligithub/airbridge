@@ -47,6 +47,7 @@ from PySide6.QtWidgets import (
 
 from http_api import AntigravityIPCServer
 from serial_worker import SerialWorker
+from shutdown_coordinator import ShutdownCoordinator
 from protocol import FrameType
 
 
@@ -77,6 +78,10 @@ BUILTIN_TEST_ALLEGRO_SKILL = """procedure(AirBridgeTestSkill()
 )
 AirBridgeTestSkill()
 """
+
+
+class _ShutdownSignals(QObject):
+  finished = Signal(dict)
 
 
 class SerialWorkerSignals(QObject):
@@ -389,117 +394,66 @@ class RemoteFileDialog(QDialog):
     super().reject()
 
   def closeEvent(self, event):
-    self._closing = True
-    super().closeEvent(event)
-
-
-DARK_STYLE = """
-QMainWindow, QWidget { background-color: #1E1E1E; color: #D4D4D4; font-family: 'Segoe UI', Consolas; }
-QGroupBox { border: 1px solid #3E3E42; margin-top: 6px; padding: 10px; font-weight: bold; }
-QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 5px; }
-QPushButton { background-color: #0E639C; color: white; border: none; padding: 6px 14px; border-radius: 3px; font-weight: 500; }
-QPushButton:hover { background-color: #1177BB; }
-QPushButton:pressed { background-color: #094771; }
-QPushButton:disabled { background-color: #333333; color: #666666; }
-QComboBox, QLineEdit { background-color: #2D2D30; border: 1px solid #3E3E42; padding: 4px; color: white; }
-QComboBox:disabled { background-color: #1E1E1E; color: #666666; }
-QTextEdit { background-color: #252526; border: 1px solid #3E3E42; font-family: Consolas; font-size: 12px; }
-QTabWidget::pane { border: 1px solid #3E3E42; background: #1E1E1E; }
-QTabBar::tab { background: #2D2D30; padding: 8px 16px; border: 1px solid #3E3E42; margin-right: 2px; }
-QTabBar::tab:selected { background: #0E639C; color: white; }
-QProgressBar { border: 1px solid #3E3E42; text-align: center; background-color: #252526; height: 20px; }
-QProgressBar::chunk { background-color: #388A34; }
-QTableWidget { background-color: #252526; gridline-color: #3E3E42; border: 1px solid #3E3E42; color: #D4D4D4; }
-QHeaderView::section { background-color: #2D2D30; color: white; padding: 4px; border: 1px solid #3E3E42; font-weight: bold; }
-"""
-
-
-class AirBridgeMainWindow(QMainWindow):
-
-  def __init__(self):
-    super().__init__()
-    self.setWindowTitle(
-        "AirBridge - 物理网闸通用中继器 & EDA 自动化中枢 v2.3 (多版本 Cadence"
-        " 自适应版)"
-    )
-    self.resize(1160, 820)
-    self.setStyleSheet(DARK_STYLE)
-
-    self.current_hint = "auto.tcl"
-    self.current_remote_dir = "e:\\RK3588智能盒子"
-
-    # Load the M2.5 support only when the GUI is instantiated. Some existing
-    # protocol tests import this module without installing the optional MCP
-    # package; the unified EXE bundles it, while source runs can use mcp_gateway/.
-    try:
-      from airbridge_mcp_gateway.gateway_policy import GatewayPolicyStore
-      from airbridge_mcp_gateway.credential_store import default_credential_store
-      from airbridge_mcp_gateway.client_adapters import AntigravityAdapter, OpenCodeAdapter
-      from tools import airbridge_agent_admin
-    except ModuleNotFoundError:
-      gateway_package_dir = os.path.join(os.path.dirname(__file__), "mcp_gateway")
-      if gateway_package_dir not in sys.path:
-        sys.path.insert(0, gateway_package_dir)
-      from airbridge_mcp_gateway.gateway_policy import GatewayPolicyStore
-      from airbridge_mcp_gateway.credential_store import default_credential_store
-      from airbridge_mcp_gateway.client_adapters import AntigravityAdapter, OpenCodeAdapter
-      from tools import airbridge_agent_admin
-
-    self.gateway_agent_admin = airbridge_agent_admin
-    self.gateway_policy_store = GatewayPolicyStore.for_current_user()
-    self._gateway_policy_agents: Dict[str, bool] = {}
-    self._gateway_policy_invalid = False
-
-    # Adapter edits are enabled only in the installed/frozen AirBridge.exe.
-    # Source-run development sessions must never write "python.exe mcp stdio".
-    self.gateway_adapter_executable = None
-    if getattr(sys, "frozen", False):
-      candidate = Path(sys.executable).resolve()
-      if candidate.is_file() and candidate.name.lower() == "airbridge.exe":
-        self.gateway_adapter_executable = candidate
-    adapter_executable = self.gateway_adapter_executable or Path(sys.executable)
-    self.gateway_antigravity_adapter = AntigravityAdapter(adapter_executable)
-    self.gateway_opencode_adapter = OpenCodeAdapter(adapter_executable)
-    self.gateway_antigravity_config_path = AntigravityAdapter.global_config()
-    self.gateway_opencode_config_path = OpenCodeAdapter.global_config()
-    self.gateway_adapter_actions_enabled = self.gateway_adapter_executable is not None
-    try:
-      self.gateway_credential_store = default_credential_store()
-      self._gateway_credential_store_error = ""
-    except Exception as exc:
-      self.gateway_credential_store = None
-      self._gateway_credential_store_error = str(exc)
-
-    self.signals = SerialWorkerSignals()
-    self.worker = SerialWorker(self.signals)
-    self.worker.start()
-
-    self.ipc = AntigravityIPCServer(self.worker, port=8888)
-    self.ipc.start()
-    # The existing M2.4 registry remains the authority for server-side Agent
-    # credentials; the GUI reuses it rather than creating another SQLite DB.
-    self.gateway_security_store = getattr(self.ipc, "security_store", None)
-
-    self.init_ui()
-    self.bind_events()
-    self.scan_ports()
-    # Auto-connect to host B: prefer the USB/FTDI gateway and verify the link with a probe request
-    QTimer.singleShot(100, self.auto_connect_serial)
-
-  def closeEvent(self, event):
-    try:
-      self.ipc.stop()
-    except Exception as exc:
-      QMessageBox.critical(
-          self,
-          "AirBridge shutdown failed",
-          f"The local API server could not shut down safely. The window will remain open.\n{exc}",
-      )
-      event.ignore()
+    if self._shutdown_completed:
+      event.accept()
       return
-    event.accept()
+    event.ignore()
+    if self._shutdown_attempt_active:
+      self.statusBar().showMessage("AirBridge 正在执行优雅停机，请稍候...")
+      return
+    self._start_shutdown_attempt()
+
+  def _start_shutdown_attempt(self):
+    if self._shutdown_attempt_active or self._shutdown_completed:
+      return
+    self._shutdown_started = True
+    self._shutdown_attempt_active = True
+    central = self.centralWidget()
+    if central is not None:
+      central.setEnabled(False)
+    self.statusBar().showMessage("正在停止 HTTP、串口 Worker 与 Runtime Broker...")
+    if self._shutdown_coordinator is None:
+      self._shutdown_coordinator = ShutdownCoordinator(
+          ipc=self.ipc, worker=self.worker,
+          broker=getattr(self.worker, "request_broker", None),
+      )
+    def run_shutdown():
+      try:
+        result = self._shutdown_coordinator.shutdown()
+      except Exception as exc:
+        result = {
+            "state": "SHUTDOWN_BLOCKED", "stopped": False,
+            "phase": "coordinator", "components": {}, "alive_threads": [],
+            "pending_request_ids": [], "resources": {},
+            "error": f"{type(exc).__name__}: {exc}", "retryable": True,
+        }
+      self._shutdown_signals.finished.emit(result)
+    self._shutdown_thread = threading.Thread(
+        target=run_shutdown, name="AirBridgeShutdownCoordinator", daemon=True,
+    )
+    self._shutdown_thread.start()
+
+  def _on_shutdown_finished(self, result: dict):
+    self._shutdown_attempt_active = False
+    self._shutdown_result = dict(result or {})
+    if self._shutdown_result.get("stopped") is True:
+      self._shutdown_completed = True
+      self.statusBar().showMessage("AirBridge 已安全停止。")
+      self.close()
+      return
+    phase = self._shutdown_result.get("phase", "unknown")
+    error = self._shutdown_result.get("error") or "仍有资源未完成释放"
+    retry = QMessageBox.question(
+        self, "AirBridge 优雅停机受阻",
+        f"停机阶段：{phase}\\n{error}\\n\\n资源保持安全状态。是否立即重试？",
+        QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes,
+    )
+    if retry == QMessageBox.Yes:
+      self._start_shutdown_attempt()
 
   def auto_connect_serial(self):
+    if self._shutdown_started:
+      return
     candidates = []
     for p in serial.tools.list_ports.comports():
       candidates.append((p.device, "VID:PID" in (p.hwid or "")))
@@ -1493,6 +1447,12 @@ class AirBridgeMainWindow(QMainWindow):
         self.worker.connect_serial(p, b)
 
   def on_serial_connected(self, conn: bool, desc: str):
+    if self._shutdown_started:
+      self.btn_connect.setEnabled(False)
+      self.combo_ports.setEnabled(False)
+      self.combo_baud.setEnabled(False)
+      self.btn_refresh.setEnabled(False)
+      return
     if conn:
       self.lbl_status.setText(f"链路: {desc}")
       self.lbl_status.setStyleSheet("color: #388A34; font-weight: bold;")
@@ -1745,11 +1705,21 @@ class AirBridgeMainWindow(QMainWindow):
     self.btn_abort_file.setEnabled(False)
 
   def on_file_complete(self, fn: str):
+    if self._shutdown_started:
+      self.btn_send_file.setEnabled(False)
+      self.btn_abort_file.setEnabled(False)
+      return
     self.btn_send_file.setEnabled(True)
     self.btn_abort_file.setEnabled(False)
     self.progress_file.setValue(100)
 
   def on_file_aborted(self, reason: str):
+    if self._shutdown_started:
+      self.btn_send_file.setEnabled(False)
+      self.btn_abort_file.setEnabled(False)
+      self.progress_file.setValue(0)
+      self.append_log("WARN", f"[停机期间传输中止] {reason}")
+      return
     self.btn_send_file.setEnabled(True)
     self.btn_abort_file.setEnabled(False)
     self.progress_file.setValue(0)
