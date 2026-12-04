@@ -36,6 +36,15 @@ EXPECTED_TOOLS = {
     "airbridge_rfs_read",
     "airbridge_artifact_upload_roots",
     "airbridge_artifact_download_roots",
+    "airbridge_workspace_open",
+    "airbridge_workspace_close",
+    "airbridge_workspace_stat",
+    "airbridge_workspace_list",
+    "airbridge_workspace_read",
+    "airbridge_workspace_write",
+    "airbridge_workspace_mkdir",
+    "airbridge_workspace_move",
+    "airbridge_workspace_delete",
 }
 
 
@@ -109,6 +118,14 @@ class _FakeAirBridgeHandler(BaseHTTPRequestHandler):
                 "success": True,
                 "roots": [],
             }
+            status = 200
+        elif self.path.startswith("/api/v1/workspace/"):
+            operation = self.path.rsplit("/", 1)[-1]
+            result = {"success": True, "operation": operation}
+            if operation == "open":
+                result["workspace_id"] = "11111111-1111-4111-8111-111111111111"
+            response = {"request_id": payload["request_id"], "request_state": "completed",
+                        "success": True, "result": result}
             status = 200
         elif self.path.startswith("/api/v1/rfs/"):
             response = {"state": "not_implemented", "error": "unexpected RFS test path"}
@@ -211,6 +228,33 @@ def _assert_m2_5_input_schemas(tools) -> None:
         raise AssertionError(f"RFS read required fields mismatch: {read_schema!r}")
     if "path" in read_schema.get("properties", {}):
         raise AssertionError("RFS read must not expose an absolute path field")
+
+    workspace_required = {
+        "airbridge_workspace_open": ["path"],
+        "airbridge_workspace_close": ["workspace_id"],
+        "airbridge_workspace_stat": ["workspace_id"],
+        "airbridge_workspace_list": ["workspace_id"],
+        "airbridge_workspace_read": ["workspace_id", "relative_path"],
+        "airbridge_workspace_write": ["workspace_id", "relative_path", "content_base64"],
+        "airbridge_workspace_mkdir": ["workspace_id", "relative_path"],
+        "airbridge_workspace_move": ["workspace_id", "source_relative_path", "destination_relative_path"],
+        "airbridge_workspace_delete": ["workspace_id", "relative_path"],
+    }
+    for name, required in workspace_required.items():
+        schema = _get_tool_input_schema(by_name[name])
+        if schema.get("required") != required:
+            raise AssertionError(f"{name} required fields mismatch: {schema!r}")
+        props = schema.get("properties", {})
+        if "owner_agent_id" in props or "allowed_ops" in props:
+            raise AssertionError(f"{name} leaked server-controlled fields: {props!r}")
+        rid = props.get("request_id", {})
+        variants = rid.get("anyOf", rid.get("oneOf", [rid]))
+        if not any(item.get("format") == "uuid" for item in variants):
+            raise AssertionError(f"{name} request_id must be an optional UUID: {rid!r}")
+    if _get_tool_input_schema(by_name["airbridge_workspace_read"])["properties"]["length"].get("maximum") != 40960:
+        raise AssertionError("Workspace read schema must cap length at 40960 bytes")
+    if _get_tool_input_schema(by_name["airbridge_workspace_write"])["properties"]["content_base64"].get("maxLength") != 54616:
+        raise AssertionError("Workspace write schema must cap base64 at 54616 characters")
 
     shell_schema = _get_tool_input_schema(by_name["airbridge_shell_execute"])
     if shell_schema.get("required") != ["request_id", "command"]:
@@ -367,6 +411,21 @@ async def exercise_frozen_stdio(
                 f"Frozen Artifact download-root discovery failed: {download_roots_result.structured_content!r}"
             )
 
+        workspace_open_id = str(uuid.uuid4())
+        workspace_open = await client.call_tool(
+            "airbridge_workspace_open",
+            {"path": r"C:\\workspace", "mode": "ro", "request_id": workspace_open_id},
+        )
+        workspace_id = workspace_open.structured_content.get("result", {}).get("workspace_id")
+        if workspace_open.is_error or workspace_open.structured_content.get("request_id") != workspace_open_id or workspace_id != "11111111-1111-4111-8111-111111111111":
+            raise AssertionError(f"Frozen Workspace open failed: {workspace_open.structured_content!r}")
+        workspace_stat = await client.call_tool("airbridge_workspace_stat", {"workspace_id": workspace_id})
+        if workspace_stat.is_error or workspace_stat.structured_content.get("request_state") != "completed":
+            raise AssertionError(f"Frozen Workspace stat failed: {workspace_stat.structured_content!r}")
+        workspace_close = await client.call_tool("airbridge_workspace_close", {"workspace_id": workspace_id})
+        if workspace_close.is_error or workspace_close.structured_content.get("request_state") != "completed":
+            raise AssertionError(f"Frozen Workspace close failed: {workspace_close.structured_content!r}")
+
         status_result = await client.call_tool(
             "airbridge_request_status",
             {"request_id": shell_request_id},
@@ -435,6 +494,15 @@ async def exercise_frozen_stdio(
             }),
             ("airbridge_artifact_upload_roots", {}),
             ("airbridge_artifact_download_roots", {}),
+            ("airbridge_workspace_open", {"path": r"C:\\sensitive"}),
+            ("airbridge_workspace_close", {"workspace_id": "11111111-1111-4111-8111-111111111111"}),
+            ("airbridge_workspace_stat", {"workspace_id": "11111111-1111-4111-8111-111111111111"}),
+            ("airbridge_workspace_list", {"workspace_id": "11111111-1111-4111-8111-111111111111"}),
+            ("airbridge_workspace_read", {"workspace_id": "11111111-1111-4111-8111-111111111111", "relative_path": "secret.bin"}),
+            ("airbridge_workspace_write", {"workspace_id": "11111111-1111-4111-8111-111111111111", "relative_path": "secret.bin", "content_base64": "c2VjcmV0"}),
+            ("airbridge_workspace_mkdir", {"workspace_id": "11111111-1111-4111-8111-111111111111", "relative_path": "secret"}),
+            ("airbridge_workspace_move", {"workspace_id": "11111111-1111-4111-8111-111111111111", "source_relative_path": "a", "destination_relative_path": "b"}),
+            ("airbridge_workspace_delete", {"workspace_id": "11111111-1111-4111-8111-111111111111", "relative_path": "secret.bin"}),
             ("airbridge_get_eda_versions", {}),
             ("airbridge_eda_execute", {
                 "script": "SENSITIVE_EDA_SCRIPT_MUST_NOT_BE_STORED",
@@ -497,6 +565,15 @@ async def exercise_frozen_stdio(
             (agent_id, "airbridge_rfs_read", "DENY", "GATEWAY_DISABLED"),
             (agent_id, "airbridge_artifact_upload_roots", "DENY", "GATEWAY_DISABLED"),
             (agent_id, "airbridge_artifact_download_roots", "DENY", "GATEWAY_DISABLED"),
+            (agent_id, "airbridge_workspace_open", "DENY", "GATEWAY_DISABLED"),
+            (agent_id, "airbridge_workspace_close", "DENY", "GATEWAY_DISABLED"),
+            (agent_id, "airbridge_workspace_stat", "DENY", "GATEWAY_DISABLED"),
+            (agent_id, "airbridge_workspace_list", "DENY", "GATEWAY_DISABLED"),
+            (agent_id, "airbridge_workspace_read", "DENY", "GATEWAY_DISABLED"),
+            (agent_id, "airbridge_workspace_write", "DENY", "GATEWAY_DISABLED"),
+            (agent_id, "airbridge_workspace_mkdir", "DENY", "GATEWAY_DISABLED"),
+            (agent_id, "airbridge_workspace_move", "DENY", "GATEWAY_DISABLED"),
+            (agent_id, "airbridge_workspace_delete", "DENY", "GATEWAY_DISABLED"),
             (agent_id, "airbridge_get_eda_versions", "DENY", "GATEWAY_DISABLED"),
             (agent_id, "airbridge_eda_execute", "DENY", "GATEWAY_DISABLED"),
             (agent_id, "airbridge_get_eda_versions", "DENY", "AGENT_DISABLED"),

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import threading
 import unittest
@@ -106,6 +107,12 @@ class _Handler(BaseHTTPRequestHandler):
                     "stderr": "",
                 },
             })
+        elif path.startswith("/api/v1/workspace/"):
+            operation = path.rsplit("/", 1)[-1]
+            result = {"success": True, "operation": operation}
+            if operation == "open":
+                result["workspace_id"] = "11111111-1111-4111-8111-111111111111"
+            self._send(200, {"request_id": payload["request_id"], "request_state": "completed", "success": True, "result": result})
         elif path.startswith("/api/v1/rfs/"):
             self._send(200, {
                 "request_id": payload["request_id"],
@@ -496,6 +503,46 @@ class GatewayTests(unittest.TestCase):
         )
         self.assertEqual(bad_read["error"]["code"], "INVALID_ARGUMENT")
         self.assertEqual(_State.requests, [])
+
+    def test_workspace_open_generates_uuid_and_omits_mode_for_scope_derivation(self):
+        result = self.gateway.workspace_open(path=r"D:\\workspace")
+        self.assertEqual(result["request_state"], "completed")
+        method, path, payload = _State.requests[-1]
+        self.assertEqual((method, path), ("POST", "/api/v1/workspace/open"))
+        self.assertRegex(payload["request_id"], r"^[0-9a-f-]{36}$")
+        self.assertNotIn("mode", payload)
+        self.assertNotIn("owner_agent_id", payload)
+        self.assertNotIn("allowed_ops", payload)
+
+    def test_workspace_expected_version_and_replay_request_id_are_forwarded(self):
+        request_id = str(uuid.uuid4())
+        digest = "a" * 64
+        self.gateway.workspace_write("11111111-1111-4111-8111-111111111111", "board.brd", "YWJj", mode="overwrite", expected_version=digest, request_id=request_id)
+        payload = _State.requests[-1][2]
+        self.assertEqual(payload["request_id"], request_id)
+        self.assertEqual(payload["expected_version"], digest)
+        self.assertNotIn("owner_agent_id", payload)
+        self.assertNotIn("allowed_ops", payload)
+
+    def test_workspace_40kib_validation_rejects_oversize_and_bad_base64_before_http(self):
+        wid = "11111111-1111-4111-8111-111111111111"
+        exact = base64.b64encode(b"x" * 40960).decode("ascii")
+        self.assertEqual(self.gateway.workspace_write(wid, "data.bin", exact)["request_state"], "completed")
+        before = len(_State.requests)
+        too_big = base64.b64encode(b"x" * 40961).decode("ascii")
+        self.assertEqual(self.gateway.workspace_write(wid, "data.bin", too_big)["error"]["code"], "INVALID_ARGUMENT")
+        self.assertEqual(self.gateway.workspace_write(wid, "data.bin", "%%%")["error"]["code"], "INVALID_ARGUMENT")
+        self.assertEqual(self.gateway.workspace_read(wid, "data.bin", length=40961)["error"]["code"], "INVALID_ARGUMENT")
+        self.assertEqual(len(_State.requests), before)
+
+    def test_workspace_unknown_result_has_same_uuid_retry_guidance(self):
+        class UnavailableClient:
+            def workspace_open(self, _payload):
+                raise AirBridgeTransportError("simulated timeout")
+        gateway = AirBridgeGateway(self.config, client=UnavailableClient())
+        result = gateway.workspace_open(path=r"D:\\workspace")
+        self.assertEqual(result["request_state"], "unknown")
+        self.assertIn("same request_id", result["error"]["next_step"])
 
     def test_rfs_transport_error_reports_unknown_with_original_uuid(self):
         class UnavailableClient:

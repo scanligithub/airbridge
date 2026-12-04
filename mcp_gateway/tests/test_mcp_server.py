@@ -15,6 +15,7 @@ class _FakeGateway:
     def __init__(self):
         self.execute_calls = 0
         self.rfs_calls = []
+        self.workspace_calls = []
 
     def get_capabilities(self):
         return {"state": "negotiated"}
@@ -67,6 +68,42 @@ class _FakeGateway:
         self.rfs_calls.append(("list", payload))
         return {"request_id": request_id, "request_state": "completed", "entries": []}
 
+    def workspace_open(self, **kwargs):
+        self.workspace_calls.append(("open", kwargs))
+        return {"success": True, "request_id": kwargs["request_id"], "request_state": "completed", "result": {"workspace_id": "11111111-1111-4111-8111-111111111111"}}
+
+    def workspace_close(self, **kwargs):
+        self.workspace_calls.append(("close", kwargs))
+        return {"success": True, "request_id": kwargs["request_id"], "request_state": "completed"}
+
+    def workspace_stat(self, **kwargs):
+        self.workspace_calls.append(("stat", kwargs))
+        return {"success": True, "request_id": kwargs["request_id"], "request_state": "completed"}
+
+    def workspace_list(self, **kwargs):
+        self.workspace_calls.append(("list", kwargs))
+        return {"success": True, "request_id": kwargs["request_id"], "request_state": "completed"}
+
+    def workspace_read(self, **kwargs):
+        self.workspace_calls.append(("read", kwargs))
+        return {"success": True, "request_id": kwargs["request_id"], "request_state": "completed"}
+
+    def workspace_write(self, **kwargs):
+        self.workspace_calls.append(("write", kwargs))
+        return {"success": True, "request_id": kwargs["request_id"], "request_state": "completed"}
+
+    def workspace_mkdir(self, **kwargs):
+        self.workspace_calls.append(("mkdir", kwargs))
+        return {"success": True, "request_id": kwargs["request_id"], "request_state": "completed"}
+
+    def workspace_move(self, **kwargs):
+        self.workspace_calls.append(("move", kwargs))
+        return {"success": True, "request_id": kwargs["request_id"], "request_state": "completed"}
+
+    def workspace_delete(self, **kwargs):
+        self.workspace_calls.append(("delete", kwargs))
+        return {"success": True, "request_id": kwargs["request_id"], "request_state": "completed"}
+
     def rfs_read(self, request_id, root_id, relative_path, offset=0, length=None):
         payload = {
             "request_id": request_id, "root_id": root_id,
@@ -95,6 +132,15 @@ class McpServerRegistrationTests(unittest.TestCase):
                 "airbridge_rfs_read",
                 "airbridge_artifact_upload_roots",
                 "airbridge_artifact_download_roots",
+                "airbridge_workspace_open",
+                "airbridge_workspace_close",
+                "airbridge_workspace_stat",
+                "airbridge_workspace_list",
+                "airbridge_workspace_read",
+                "airbridge_workspace_write",
+                "airbridge_workspace_mkdir",
+                "airbridge_workspace_move",
+                "airbridge_workspace_delete",
             },
         )
 
@@ -117,6 +163,15 @@ class McpServerRegistrationTests(unittest.TestCase):
                 "airbridge_rfs_read",
                 "airbridge_artifact_upload_roots",
                 "airbridge_artifact_download_roots",
+                "airbridge_workspace_open",
+                "airbridge_workspace_close",
+                "airbridge_workspace_stat",
+                "airbridge_workspace_list",
+                "airbridge_workspace_read",
+                "airbridge_workspace_write",
+                "airbridge_workspace_mkdir",
+                "airbridge_workspace_move",
+                "airbridge_workspace_delete",
             },
         )
 
@@ -185,6 +240,29 @@ class McpServerRegistrationTests(unittest.TestCase):
         self.assertEqual(read_schema["properties"]["offset"]["minimum"], 0)
         self.assertNotIn("path", read_schema["properties"])
 
+        workspace_required = {
+            "airbridge_workspace_open": ["path"],
+            "airbridge_workspace_close": ["workspace_id"],
+            "airbridge_workspace_stat": ["workspace_id"],
+            "airbridge_workspace_list": ["workspace_id"],
+            "airbridge_workspace_read": ["workspace_id", "relative_path"],
+            "airbridge_workspace_write": ["workspace_id", "relative_path", "content_base64"],
+            "airbridge_workspace_mkdir": ["workspace_id", "relative_path"],
+            "airbridge_workspace_move": ["workspace_id", "source_relative_path", "destination_relative_path"],
+            "airbridge_workspace_delete": ["workspace_id", "relative_path"],
+        }
+        for name, required in workspace_required.items():
+            schema = by_name[name].input_schema
+            self.assertEqual(schema["required"], required)
+            props = schema["properties"]
+            self.assertNotIn("owner_agent_id", props)
+            self.assertNotIn("allowed_ops", props)
+            rid = props["request_id"]
+            variants = rid.get("anyOf", rid.get("oneOf", [rid]))
+            self.assertTrue(any(item.get("format") == "uuid" for item in variants))
+        self.assertEqual(by_name["airbridge_workspace_read"].input_schema["properties"]["length"]["maximum"], 40960)
+        self.assertEqual(by_name["airbridge_workspace_write"].input_schema["properties"]["content_base64"]["maxLength"], 54616)
+
         execute_schema = by_name["airbridge_eda_execute"].input_schema
         self.assertEqual(execute_schema["required"], ["script"])
         properties = execute_schema["properties"]
@@ -223,7 +301,7 @@ class McpServerRegistrationTests(unittest.TestCase):
         self.assertTrue(execute_tool.annotations.destructive_hint)
         self.assertFalse(execute_tool.annotations.idempotent_hint)
 
-    def test_rfs_tools_are_read_only_and_no_mutation_tool_is_registered(self):
+    def test_rfs_tools_remain_read_only_and_workspace_mutations_are_explicit(self):
         server = create_server(_FakeGateway())
         tools = asyncio.run(server.list_tools())
         by_name = {tool.name: tool for tool in tools}
@@ -238,13 +316,35 @@ class McpServerRegistrationTests(unittest.TestCase):
             annotations = by_name[name].annotations
             self.assertTrue(annotations.read_only_hint)
             self.assertFalse(annotations.destructive_hint)
-        self.assertFalse(
-            any(
-                token in name
-                for name in by_name
-                for token in ("write", "mkdir", "move", "delete", "remove")
-            )
-        )
+        for name in ("airbridge_workspace_stat", "airbridge_workspace_list", "airbridge_workspace_read"):
+            self.assertTrue(by_name[name].annotations.read_only_hint)
+        for name in ("airbridge_workspace_close", "airbridge_workspace_write", "airbridge_workspace_mkdir", "airbridge_workspace_move", "airbridge_workspace_delete"):
+            self.assertFalse(by_name[name].annotations.read_only_hint)
+            self.assertTrue(by_name[name].annotations.destructive_hint)
+        for tool in tools:
+            self.assertNotIn("owner_agent_id", tool.input_schema.get("properties", {}))
+            self.assertNotIn("allowed_ops", tool.input_schema.get("properties", {}))
+
+    def test_workspace_mcp_tools_generate_uuid_and_preserve_replay_identity(self):
+        gateway = _FakeGateway()
+        server = create_server(gateway)
+        async def exercise():
+            async with Client(server) as client:
+                await client.call_tool("airbridge_workspace_open", {"path": r"D:\\workspace", "mode": "ro"})
+                opened = gateway.workspace_calls[-1][1]
+                self.assertRegex(opened["request_id"], r"^[0-9a-f-]{36}$")
+                self.assertNotIn("owner_agent_id", opened)
+                self.assertNotIn("allowed_ops", opened)
+                replay_id = "22222222-2222-4222-8222-222222222222"
+                await client.call_tool("airbridge_workspace_move", {
+                    "workspace_id": "11111111-1111-4111-8111-111111111111",
+                    "source_relative_path": "old.brd", "destination_relative_path": "new.brd",
+                    "expected_version": "a" * 64, "request_id": replay_id,
+                })
+                moved = gateway.workspace_calls[-1][1]
+                self.assertEqual(moved["request_id"], replay_id)
+                self.assertEqual(moved["expected_version"], "a" * 64)
+        asyncio.run(exercise())
 
     def test_in_process_mcp_client_can_list_and_call_tools(self):
         gateway = _FakeGateway()
