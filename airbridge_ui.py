@@ -1236,11 +1236,18 @@ class AirBridgeMainWindow(QMainWindow):
       self.lbl_gateway_scope_preview.setText("档位 Scopes：请选择能力档位")
       return
 
-    token = self._gateway_selected_token() or active_tokens[0]
-    if self.cmb_gateway_scope_token.currentData() != token.get("token_id"):
+    selected_id = self.cmb_gateway_scope_token.currentData()
+    token = next(
+        (item for item in active_tokens if item.get("token_id") == selected_id),
+        active_tokens[0],
+    )
+    if selected_id != token.get("token_id"):
       index = self.cmb_gateway_scope_token.findData(token.get("token_id"))
       if index >= 0:
         self.cmb_gateway_scope_token.setCurrentIndex(index)
+    self._display_gateway_token_scopes(token, len(active_tokens))
+
+  def _display_gateway_token_scopes(self, token: dict, active_count: int = 1):
     scopes = tuple(sorted(set(token.get("scopes") or [])))
     current_text = "、".join(scopes) if scopes else "（无有效 Scope）"
     self.lbl_gateway_current_scopes.setText(
@@ -1258,13 +1265,22 @@ class AirBridgeMainWindow(QMainWindow):
     self.cmb_gateway_scope_profile.blockSignals(False)
     self._update_gateway_scope_preview()
     self.btn_gateway_apply_scope_profile.setEnabled(True)
+    agent_id = self._selected_gateway_agent_id()
     self.lbl_gateway_authorization_status.setText(
-        f"已读取 {agent_id} 的 {len(active_tokens)} 个未过期活动 Token。"
+        f"已读取 {agent_id} 的 {active_count} 个未过期活动 Token。"
         "仅显示 Token ID 元数据，不读取 Credential Manager 中的 Secret。"
     )
 
   def _on_gateway_scope_token_changed(self, *_args):
-    self.refresh_gateway_authorization_controls()
+    token = self._gateway_selected_token()
+    if token is None:
+      self.lbl_gateway_current_scopes.setText("当前 Scopes：所选 Token 已失效或不可读取")
+      self.btn_gateway_apply_scope_profile.setEnabled(False)
+      self.lbl_gateway_authorization_status.setText(
+          "所选 Token 当前不可用。请刷新 Agent / Token 列表后再操作。"
+      )
+      return
+    self._display_gateway_token_scopes(token)
 
   def _on_gateway_scope_profile_changed(self, *_args):
     self._update_gateway_scope_preview()
