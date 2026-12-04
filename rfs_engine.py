@@ -1590,10 +1590,11 @@ def _canonical_workspace_protected_roots(paths: Iterable[str]) -> Tuple[str, ...
             # profile path cannot overlap a permitted local fixed-drive root.
             continue
         if os.path.exists(path):
-            handle = _WindowsPathAccess._open_handle(
-                path, FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS
-            )
+            handle = None
             try:
+                handle = _WindowsPathAccess._open_handle(
+                    path, FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS
+                )
                 info = _WindowsPathAccess._info(handle)
                 if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT:
                     raise RFSException(
@@ -1618,7 +1619,14 @@ def _canonical_workspace_protected_roots(paths: Iterable[str]) -> Tuple[str, ...
                             "a protected parent directory is a reparse point",
                         )
                 final_path = _WindowsPathAccess._final_path(handle)
-            except RFSException:
+            except RFSException as exc:
+                # Some protected Windows profile/system directories deny
+                # enumeration to a non-elevated AirBridge process. Retain the
+                # canonical lexical boundary; a target traversing a reparse
+                # point is independently rejected by _root_chain().
+                if exc.code == "ACCESS_DENIED":
+                    resolved.add(ntpath.normcase(ntpath.normpath(path)))
+                    continue
                 raise
             except Exception as exc:
                 raise RFSException(
@@ -1626,7 +1634,8 @@ def _canonical_workspace_protected_roots(paths: Iterable[str]) -> Tuple[str, ...
                     "a protected directory could not be canonicalized",
                 ) from exc
             finally:
-                _WindowsPathAccess._close(handle)
+                if handle is not None:
+                    _WindowsPathAccess._close(handle)
             resolved.add(ntpath.normcase(ntpath.normpath(final_path)))
         else:
             resolved.add(ntpath.normcase(path))
@@ -1975,13 +1984,17 @@ class WorkspaceRegistry:
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout < 0:
             raise RFSException("INVALID_ARGUMENT", "close timeout must be a non-negative number")
         deadline = time.monotonic() + float(timeout)
+        try:
+            normalized_workspace_id = str(uuid.UUID(workspace_id))
+        except (TypeError, ValueError, AttributeError) as exc:
+            raise RFSException("WORKSPACE_NOT_FOUND", "Workspace was not found") from exc
         with self._condition:
             self._purge_expired_locked(self._clock())
-            record = self._records.get(workspace_id) if isinstance(workspace_id, str) else None
+            record = self._records.get(normalized_workspace_id)
             if record is None:
-                tombstone = self._closed_owners.get(str(workspace_id))
+                tombstone = self._closed_owners.get(normalized_workspace_id)
                 if tombstone and tombstone[0] == owner:
-                    return {"success": True, "workspace_id": str(workspace_id), "closed": True, "already_closed": True}
+                    return {"success": True, "workspace_id": normalized_workspace_id, "closed": True, "already_closed": True}
                 if tombstone and tombstone[0] != owner:
                     raise RFSException("WORKSPACE_OWNERSHIP_DENIED", "Workspace belongs to a different Agent")
                 raise RFSException("WORKSPACE_NOT_FOUND", "Workspace was not found")
