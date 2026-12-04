@@ -1098,10 +1098,11 @@ class AntigravityIPCServer:
               self._audit_decision = "denied"; self._audit_reason = "WORKSPACE_NOT_OWNED_OR_INACTIVE"
               self._reply_json(404, {"success": False, "request_id": rid, "request_state": "not_found"}); return
           if operation == "workspace_open":
-            mode = body.get("mode", "rw")
+            has_write_capability = any(self._principal.allows(scope) for scope in ("fs.write", "fs.move", "fs.delete"))
+            mode = body.get("mode") if "mode" in body else ("rw" if has_write_capability else "ro")
             if mode not in ("ro", "rw"):
               self._reply_json(400, {"success": False, "request_state": "not_submitted", "error": {"code": "INVALID_WORKSPACE_MODE", "message": "mode must be ro or rw"}}); return
-            if mode == "rw" and not self._principal.allows("fs.write"):
+            if mode == "rw" and not has_write_capability:
               self._reply_json(403, {"success": False, "request_state": "not_submitted", "error": {"code": "AGENT_SCOPE_DENIED", "message": "rw Workspace requires fs.write"}}); return
           if operation == "workspace_read":
             n = body.get("length", 40960)
@@ -1120,7 +1121,7 @@ class AntigravityIPCServer:
             if len(decoded) > 40960:
               self._reply_json(400, {"success": False, "request_state": "not_submitted", "error": {"code": "WORKSPACE_WRITE_LIMIT", "message": "decoded content exceeds 40960 bytes"}}); return
           args = {k:v for k,v in body.items() if k != "request_id"}
-          if operation == "workspace_open": args["mode"] = body.get("mode", "rw")
+          if operation == "workspace_open": args["mode"] = mode
           defaults = {"workspace_stat":{"relative_path":""}, "workspace_list":{"relative_path":"","cursor":None,"limit":100}, "workspace_read":{"relative_path":"","offset":0,"length":40960}, "workspace_write":{"mode":"create","expected_version":None}, "workspace_mkdir":{"parents":False}, "workspace_move":{"expected_version":None}}
           for k,v in defaults.get(operation, {}).items(): args.setdefault(k,v)
           canonical = json.dumps({"rfs_action":operation,"arguments":args},ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False).encode("utf-8")
@@ -1153,7 +1154,8 @@ class AntigravityIPCServer:
             effective_ops = []
             if self._principal.allows("fs.read"):
               effective_ops.extend(("stat", "list", "read"))
-            if payload.get("mode") == "rw":
+            payload["mode"] = mode
+            if mode == "rw":
               if self._principal.allows("fs.write"):
                 effective_ops.extend(("write", "mkdir"))
               if self._principal.allows("fs.move"):
@@ -1483,7 +1485,8 @@ class AntigravityIPCServer:
             legacy_body = json.loads(raw_body) if raw_body else {}
           except Exception:
             legacy_body = {}
-          if isinstance(legacy_body, dict) and legacy_body.get("action") == "rfs":
+          legacy_action = legacy_body.get("action") if isinstance(legacy_body, dict) else None
+          if ((isinstance(legacy_action, str) and legacy_action.strip().lower() == "rfs") or (isinstance(legacy_body, dict) and "rfs_action" in legacy_body)):
             self._audit_decision = "denied"
             self._audit_reason = "LEGACY_FS_RFS_BYPASS_BLOCKED"
             self._reply_json(400, {"success": False, "request_state": "not_submitted", "error": {"code": "LEGACY_RFS_ROUTE_DISABLED", "message": "RFS requests must use the dedicated API"}})
