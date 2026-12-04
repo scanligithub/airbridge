@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import logging
 import uuid
@@ -400,6 +402,170 @@ class AirBridgeGateway:
                 "length": length,
             },
         )
+
+    @staticmethod
+    def _workspace_request_id(request_id: str | None) -> str | dict[str, Any]:
+        if request_id is None:
+            return str(uuid.uuid4())
+        try:
+            return str(uuid.UUID(request_id))
+        except (AttributeError, TypeError, ValueError):
+            return AirBridgeGateway._invalid("request_id must be a UUID")
+
+    @staticmethod
+    def _workspace_id(workspace_id: str) -> str | dict[str, Any]:
+        try:
+            return str(uuid.UUID(workspace_id))
+        except (AttributeError, TypeError, ValueError):
+            return AirBridgeGateway._invalid("workspace_id must be a UUID returned by workspace_open")
+
+    @staticmethod
+    def _workspace_path(value: str, *, allow_empty: bool = True) -> dict[str, Any] | None:
+        if not isinstance(value, str) or len(value) > 2048 or (not allow_empty and not value):
+            return AirBridgeGateway._invalid("relative_path must be a bounded root-relative string")
+        return None
+
+    @staticmethod
+    def _workspace_version(value: str | None) -> dict[str, Any] | None:
+        if value is not None and (not isinstance(value, str) or len(value) != 64 or any(ch not in "0123456789abcdefABCDEF" for ch in value)):
+            return AirBridgeGateway._invalid("expected_version must be a SHA-256 hex string or null")
+        return None
+
+    def _send_workspace(self, tool_name: str, method_name: str, request_id: str | None, arguments: dict[str, Any]) -> dict[str, Any]:
+        denied = self._policy_denial(tool_name)
+        if denied is not None:
+            return denied
+        canonical_id = self._workspace_request_id(request_id)
+        if isinstance(canonical_id, dict):
+            return canonical_id
+        payload = {"request_id": canonical_id, **arguments}
+        encoded_size = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        if encoded_size > self.config.max_request_body_bytes:
+            return {"success": False, "state": "not_submitted", "request_state": "not_submitted",
+                    "error": {"code": "REQUEST_TOO_LARGE", "message": "Serialized Workspace request exceeds the configured HTTP body limit"}}
+        try:
+            result = getattr(self.client, method_name)(payload)
+            if not isinstance(result, dict):
+                raise AirBridgeTransportError("Workspace endpoint returned a non-object response")
+            result.setdefault("request_id", canonical_id)
+            if result.get("request_state", result.get("state")) == "unknown":
+                result.setdefault("state", "unknown")
+                error = result.get("error")
+                if not isinstance(error, dict):
+                    error = {}
+                    result["error"] = error
+                error.setdefault("next_step", "Retry this exact tool call with the same request_id and identical arguments; do not generate a new UUID.")
+            return result
+        except AirBridgeTransportError as exc:
+            return {"success": False, "state": "unknown", "request_state": "unknown", "request_id": canonical_id,
+                    "error": {"code": "AIRBRIDGE_RESPONSE_UNCONFIRMED", "message": str(exc),
+                              "next_step": "Retry this exact tool call with the same request_id and identical arguments; do not generate a new UUID."}}
+
+    def workspace_open(self, path: str, mode: str | None = None, request_id: str | None = None) -> dict[str, Any]:
+        if not isinstance(path, str) or not path or len(path) > 32767:
+            return self._invalid("path must be a non-empty Host-B path of at most 32767 characters")
+        if mode is not None and mode not in ("ro", "rw"):
+            return self._invalid("mode must be ro, rw, or omitted for scope-derived access")
+        args: dict[str, Any] = {"path": path}
+        if mode is not None:
+            args["mode"] = mode
+        return self._send_workspace("airbridge_workspace_open", "workspace_open", request_id, args)
+
+    def workspace_close(self, workspace_id: str, request_id: str | None = None) -> dict[str, Any]:
+        wid = self._workspace_id(workspace_id)
+        if isinstance(wid, dict):
+            return wid
+        return self._send_workspace("airbridge_workspace_close", "workspace_close", request_id, {"workspace_id": wid})
+
+    def workspace_stat(self, workspace_id: str, relative_path: str = "", request_id: str | None = None) -> dict[str, Any]:
+        wid = self._workspace_id(workspace_id)
+        if isinstance(wid, dict):
+            return wid
+        invalid = self._workspace_path(relative_path)
+        if invalid is not None:
+            return invalid
+        return self._send_workspace("airbridge_workspace_stat", "workspace_stat", request_id, {"workspace_id": wid, "relative_path": relative_path})
+
+    def workspace_list(self, workspace_id: str, relative_path: str = "", cursor: str | None = None, limit: int = 100, request_id: str | None = None) -> dict[str, Any]:
+        wid = self._workspace_id(workspace_id)
+        if isinstance(wid, dict):
+            return wid
+        invalid = self._workspace_path(relative_path)
+        if invalid is not None:
+            return invalid
+        if cursor is not None and (not isinstance(cursor, str) or len(cursor) > 4096):
+            return self._invalid("cursor must be a string of at most 4096 characters or null")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
+            return self._invalid("limit must be an integer in 1..1000")
+        return self._send_workspace("airbridge_workspace_list", "workspace_list", request_id, {"workspace_id": wid, "relative_path": relative_path, "cursor": cursor, "limit": limit})
+
+    def workspace_read(self, workspace_id: str, relative_path: str, offset: int = 0, length: int = 40960, request_id: str | None = None) -> dict[str, Any]:
+        wid = self._workspace_id(workspace_id)
+        if isinstance(wid, dict):
+            return wid
+        invalid = self._workspace_path(relative_path, allow_empty=False)
+        if invalid is not None:
+            return invalid
+        if isinstance(offset, bool) or not isinstance(offset, int) or not 0 <= offset <= 2**63 - 1:
+            return self._invalid("offset must be a non-negative 64-bit integer")
+        if isinstance(length, bool) or not isinstance(length, int) or not 0 <= length <= 40960:
+            return self._invalid("length must be an integer in 0..40960 bytes")
+        return self._send_workspace("airbridge_workspace_read", "workspace_read", request_id, {"workspace_id": wid, "relative_path": relative_path, "offset": offset, "length": length})
+
+    def workspace_write(self, workspace_id: str, relative_path: str, content_base64: str, mode: str = "create", expected_version: str | None = None, request_id: str | None = None) -> dict[str, Any]:
+        wid = self._workspace_id(workspace_id)
+        if isinstance(wid, dict):
+            return wid
+        invalid = self._workspace_path(relative_path, allow_empty=False)
+        if invalid is not None:
+            return invalid
+        if mode not in ("create", "overwrite", "append"):
+            return self._invalid("mode must be create, overwrite, or append")
+        invalid = self._workspace_version(expected_version)
+        if invalid is not None:
+            return invalid
+        if not isinstance(content_base64, str):
+            return self._invalid("content_base64 must be a base64 string")
+        try:
+            decoded = base64.b64decode(content_base64, validate=True)
+        except (ValueError, binascii.Error):
+            return self._invalid("content_base64 is invalid")
+        if len(decoded) > 40960:
+            return self._invalid("decoded content_base64 exceeds 40960 bytes")
+        return self._send_workspace("airbridge_workspace_write", "workspace_write", request_id, {"workspace_id": wid, "relative_path": relative_path, "content_base64": content_base64, "mode": mode, "expected_version": expected_version})
+
+    def workspace_mkdir(self, workspace_id: str, relative_path: str, parents: bool = False, request_id: str | None = None) -> dict[str, Any]:
+        wid = self._workspace_id(workspace_id)
+        if isinstance(wid, dict):
+            return wid
+        invalid = self._workspace_path(relative_path, allow_empty=False)
+        if invalid is not None:
+            return invalid
+        if not isinstance(parents, bool):
+            return self._invalid("parents must be a Boolean")
+        return self._send_workspace("airbridge_workspace_mkdir", "workspace_mkdir", request_id, {"workspace_id": wid, "relative_path": relative_path, "parents": parents})
+
+    def workspace_move(self, workspace_id: str, source_relative_path: str, destination_relative_path: str, expected_version: str | None = None, request_id: str | None = None) -> dict[str, Any]:
+        wid = self._workspace_id(workspace_id)
+        if isinstance(wid, dict):
+            return wid
+        for path in (source_relative_path, destination_relative_path):
+            invalid = self._workspace_path(path, allow_empty=False)
+            if invalid is not None:
+                return invalid
+        invalid = self._workspace_version(expected_version)
+        if invalid is not None:
+            return invalid
+        return self._send_workspace("airbridge_workspace_move", "workspace_move", request_id, {"workspace_id": wid, "source_relative_path": source_relative_path, "destination_relative_path": destination_relative_path, "expected_version": expected_version})
+
+    def workspace_delete(self, workspace_id: str, relative_path: str, request_id: str | None = None) -> dict[str, Any]:
+        wid = self._workspace_id(workspace_id)
+        if isinstance(wid, dict):
+            return wid
+        invalid = self._workspace_path(relative_path, allow_empty=False)
+        if invalid is not None:
+            return invalid
+        return self._send_workspace("airbridge_workspace_delete", "workspace_delete", request_id, {"workspace_id": wid, "relative_path": relative_path})
 
     def artifact_upload_roots(self) -> dict[str, Any]:
         denied = self._policy_denial("airbridge_artifact_upload_roots")
