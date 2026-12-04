@@ -503,10 +503,8 @@ class SerialWorker(threading.Thread):
   def _clear_workspace_registry_after_broker_drain(self, timeout: Optional[float]) -> bool:
     """Clear ephemeral Workspaces after Worker work and Broker executions drain."""
     broker = getattr(self, "request_broker", None)
-    if broker is not None:
-      wait_for_idle = getattr(broker, "wait_for_idle", None)
-      if not callable(wait_for_idle):
-        return False
+    wait_for_idle = getattr(broker, "wait_for_idle", None)
+    if callable(wait_for_idle):
       try:
         if wait_for_idle(timeout=timeout) is not True:
           return False

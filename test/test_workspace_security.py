@@ -513,5 +513,90 @@ class SerialWorkerWorkspaceIntegrationTests(unittest.TestCase):
         )
 
 
+
+class SerialWorkerWorkspaceShutdownCompatibilityTests(unittest.TestCase):
+    """Exercise the real stop() path with optional and draining Broker interfaces."""
+
+    def make_worker(self, broker, registry):
+        from serial_worker import SerialWorker
+
+        worker = SerialWorker.__new__(SerialWorker)
+        worker.request_broker = broker
+        worker.workspace_registry = registry
+        # Keep this test focused on stop()'s broker/registry finalization path.
+        worker.begin_shutdown = lambda: True
+        worker.wait_for_idle = lambda timeout=None: True
+        worker._finalize_worker_resources = lambda: None
+        return worker
+
+    def make_open_registry(self):
+        registry = WorkspaceRegistry(
+            protected_roots_provider=lambda: (),
+            path_access_factory=FakePathAccess,
+        )
+        opened = registry.open(
+            owner_agent_id="antigravity",
+            path=r"E:\workspace",
+            mode="rw",
+        )
+        return registry, opened["workspace_id"]
+
+    def test_stop_allows_none_or_lightweight_broker_without_wait_for_idle(self):
+        for broker in (None, object()):
+            with self.subTest(broker_type=type(broker).__name__):
+                registry, _ = self.make_open_registry()
+                worker = self.make_worker(broker, registry)
+                self.assertTrue(worker.stop(timeout=0.5))
+                self.assertEqual(registry.active_count(), 0)
+
+    def test_stop_fails_closed_when_real_broker_does_not_drain_or_raises(self):
+        class Broker:
+            def __init__(self, raises=False):
+                self.raises = raises
+
+            def wait_for_idle(self, timeout=None):
+                if self.raises:
+                    raise RuntimeError("broker drain failed")
+                return False
+
+        for broker in (Broker(), Broker(raises=True)):
+            with self.subTest(raises=broker.raises):
+                registry, _ = self.make_open_registry()
+                worker = self.make_worker(broker, registry)
+                with patch.object(
+                    registry, "clear_after_drain", wraps=registry.clear_after_drain
+                ) as clear:
+                    self.assertFalse(worker.stop(timeout=0.5))
+                    clear.assert_not_called()
+                self.assertEqual(registry.active_count(), 1)
+
+    def test_stop_clears_workspace_after_real_broker_drains(self):
+        class Broker:
+            def wait_for_idle(self, timeout=None):
+                return True
+
+        registry, _ = self.make_open_registry()
+        worker = self.make_worker(Broker(), registry)
+        with patch.object(
+            registry, "clear_after_drain", wraps=registry.clear_after_drain
+        ) as clear:
+            self.assertTrue(worker.stop(timeout=0.5))
+            clear.assert_called_once_with()
+        self.assertEqual(registry.active_count(), 0)
+
+    def test_stop_preserves_workspace_when_operation_is_still_active(self):
+        class Broker:
+            def wait_for_idle(self, timeout=None):
+                return True
+
+        registry, workspace_id = self.make_open_registry()
+        worker = self.make_worker(Broker(), registry)
+        with registry.lease(workspace_id, "antigravity"):
+            self.assertFalse(worker.stop(timeout=0.5))
+            self.assertEqual(registry.active_count(), 1)
+        self.assertTrue(worker.stop(timeout=0.5))
+        self.assertEqual(registry.active_count(), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
