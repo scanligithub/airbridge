@@ -2,7 +2,7 @@ name: Host A Artifact Staging Security CI
 
 on:
   pull_request:
-    branches: [main, feature/p2-03c-pr1-host-b-workspace-engine]
+    branches: [main]
     paths:
       - "artifact_staging.py"
       - "rfs_engine.py"
