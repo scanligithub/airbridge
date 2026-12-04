@@ -342,6 +342,9 @@ class AntigravityIPCServer:
         elif method == "POST":
           if path == "/api/v1/rfs/roots":
             return "fs.roots.read"
+          workspace_scopes = {"/api/v1/workspace/open": "fs.workspace.open", "/api/v1/workspace/close": "fs.workspace.open", "/api/v1/workspace/stat": "fs.read", "/api/v1/workspace/list": "fs.read", "/api/v1/workspace/read": "fs.read", "/api/v1/workspace/write": "fs.write", "/api/v1/workspace/mkdir": "fs.write", "/api/v1/workspace/move": "fs.move", "/api/v1/workspace/delete": "fs.delete"}
+          if path in workspace_scopes:
+            return workspace_scopes[path]
           if path in (
               "/api/v1/rfs/stat",
               "/api/v1/rfs/list",
@@ -1055,6 +1058,125 @@ class AntigravityIPCServer:
               "hint": "任务列表将通过 SHELL_LIST_RESP 回传并打印到控制台",
           })
 
+        elif path.startswith("/api/v1/workspace/"):
+          routes = {
+            "/api/v1/workspace/open": ("workspace_open", {"request_id","path","mode"}, {"request_id","path"}),
+            "/api/v1/workspace/close": ("workspace_close", {"request_id","workspace_id"}, {"request_id","workspace_id"}),
+            "/api/v1/workspace/stat": ("workspace_stat", {"request_id","workspace_id","relative_path"}, {"request_id","workspace_id"}),
+            "/api/v1/workspace/list": ("workspace_list", {"request_id","workspace_id","relative_path","cursor","limit"}, {"request_id","workspace_id"}),
+            "/api/v1/workspace/read": ("workspace_read", {"request_id","workspace_id","relative_path","offset","length"}, {"request_id","workspace_id"}),
+            "/api/v1/workspace/write": ("workspace_write", {"request_id","workspace_id","relative_path","content_base64","mode","expected_version"}, {"request_id","workspace_id","relative_path","content_base64"}),
+            "/api/v1/workspace/mkdir": ("workspace_mkdir", {"request_id","workspace_id","relative_path","parents"}, {"request_id","workspace_id","relative_path"}),
+            "/api/v1/workspace/move": ("workspace_move", {"request_id","workspace_id","source_relative_path","destination_relative_path","expected_version"}, {"request_id","workspace_id","source_relative_path","destination_relative_path"}),
+            "/api/v1/workspace/delete": ("workspace_delete", {"request_id","workspace_id","relative_path"}, {"request_id","workspace_id","relative_path"}),
+          }
+          config = routes.get(path)
+          if config is None:
+            self._reply_json(404, {"success": False, "state": "not_found"}); return
+          operation, allowed, required = config
+          try:
+            body = json.loads(raw_body) if raw_body else {}
+          except (TypeError, ValueError):
+            body = None
+          if not isinstance(body, dict):
+            self._reply_json(400, {"success": False, "request_state": "not_submitted", "error": {"code": "INVALID_ARGUMENT", "message": "request body must be an object"}}); return
+          if "owner_agent_id" in body or "allowed_ops" in body:
+            self._reply_json(400, {"success": False, "request_state": "not_submitted", "error": {"code": "IDENTITY_FIELDS_FORBIDDEN", "message": "owner_agent_id and allowed_ops are server-controlled"}}); return
+          if set(body) - allowed or required - set(body):
+            self._reply_json(400, {"success": False, "request_state": "not_submitted", "error": {"code": "INVALID_ARGUMENT", "message": "missing or unexpected Workspace fields"}}); return
+          try:
+            rid = worker_ref.request_tracker.validate_request_id(body.get("request_id"))
+          except RequestTrackerError as exc:
+            self._reply_json(400, {"success": False, "request_state": "not_submitted", "error": {"code": "INVALID_REQUEST_ID", "message": str(exc)}}); return
+          self._set_request_audit(rid)
+          agent = self._principal.agent_id
+          wid = body.get("workspace_id")
+          owner = None
+          if operation != "workspace_open":
+            owner = security_ref.get_workspace_owner(wid) if isinstance(wid, str) else None
+            if owner is None or owner["owner_agent_id"] != agent or (owner["status"] != "active" and operation != "workspace_close"):
+              self._audit_decision = "denied"; self._audit_reason = "WORKSPACE_NOT_OWNED_OR_INACTIVE"
+              self._reply_json(404, {"success": False, "request_id": rid, "request_state": "not_found"}); return
+          if operation == "workspace_open":
+            mode = body.get("mode", "rw")
+            if mode not in ("ro", "rw"):
+              self._reply_json(400, {"success": False, "request_state": "not_submitted", "error": {"code": "INVALID_WORKSPACE_MODE", "message": "mode must be ro or rw"}}); return
+            if mode == "rw" and not self._principal.allows("fs.write"):
+              self._reply_json(403, {"success": False, "request_state": "not_submitted", "error": {"code": "AGENT_SCOPE_DENIED", "message": "rw Workspace requires fs.write"}}); return
+          if operation == "workspace_read":
+            n = body.get("length")
+            if n is not None and (isinstance(n, bool) or not isinstance(n, int) or n < 0 or n > 40960):
+              self._reply_json(400, {"success": False, "request_state": "not_submitted", "error": {"code": "WORKSPACE_READ_LIMIT", "message": "length must be 0..40960"}}); return
+          if operation == "workspace_write":
+            import base64, binascii
+            encoded = body.get("content_base64")
+            try:
+              decoded = base64.b64decode(encoded, validate=True) if isinstance(encoded, str) else None
+            except (ValueError, binascii.Error):
+              decoded = None
+            if decoded is None:
+              self._reply_json(400, {"success": False, "request_state": "not_submitted", "error": {"code": "INVALID_BASE64", "message": "content_base64 is invalid"}}); return
+            if len(decoded) > 40960:
+              self._reply_json(400, {"success": False, "request_state": "not_submitted", "error": {"code": "WORKSPACE_WRITE_LIMIT", "message": "decoded content exceeds 40960 bytes"}}); return
+          args = {k:v for k,v in body.items() if k != "request_id"}
+          if operation == "workspace_open": args["mode"] = body.get("mode", "rw")
+          defaults = {"workspace_list":{"relative_path":"","cursor":None,"limit":100}, "workspace_read":{"relative_path":"","offset":0,"length":None}, "workspace_write":{"mode":"create","expected_version":None}, "workspace_mkdir":{"parents":False}, "workspace_move":{"expected_version":None}}
+          for k,v in defaults.get(operation, {}).items(): args.setdefault(k,v)
+          canonical = json.dumps({"rfs_action":operation,"arguments":args},ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False).encode("utf-8")
+          try:
+            security_ref.bind_rfs_request_contract(rid, agent, operation, hashlib.sha256(canonical).hexdigest())
+          except AgentAuthorizationError:
+            self._audit_decision="denied"; self._audit_reason="REQUEST_NOT_OWNED"
+            self._reply_json(404, {"success":False,"request_id":rid,"request_state":"not_found"}); return
+          except AgentSecurityError as exc:
+            if "REQUEST_ID_CONFLICT" in str(exc):
+              self._audit_decision="denied"; self._audit_reason="WORKSPACE_REQUEST_ID_CONFLICT"
+              self._reply_json(409, {"success":False,"request_id":rid,"request_state":"unknown","error":{"code":"REQUEST_ID_CONFLICT","message":"request_id payload conflict"}})
+            else:
+              self._reply_json(503, {"success":False,"request_id":rid,"request_state":"unknown","error":{"code":"REQUEST_CONTRACT_UNAVAILABLE","message":"request contract unavailable"}})
+            return
+          cached = worker_ref.request_tracker.get(rid)
+          if cached and cached.get("state") in ("pending","accepted"):
+            self._reply_json(202, {"success":True,"request_id":rid,"request_state":"running","result":cached.get("result")}); return
+          remote = {"request_id":rid,"rfs_action":operation,"owner_agent_id":agent,**args}
+          try:
+            result = worker_ref.send_rfs_request_sync(remote, timeout=15.0)
+          except Exception:
+            result = {"success":False,"request_id":rid,"request_state":"unknown","error":{"code":"WORKSPACE_SUBMISSION_UNKNOWN","message":"retry with the identical request_id and body"}}
+          if not isinstance(result, dict):
+            result = {"success":False,"request_id":rid,"request_state":"unknown","error":{"code":"WORKSPACE_RESPONSE_INVALID","message":"invalid response"}}
+          result.setdefault("request_id", rid)
+          state = result.get("request_state","unknown")
+          payload = result.get("result") if isinstance(result.get("result"),dict) else {}
+          if operation == "workspace_open" and isinstance(payload, dict):
+            effective_ops = []
+            if self._principal.allows("fs.read"):
+              effective_ops.extend(("stat", "list", "read"))
+            if payload.get("mode") == "rw":
+              if self._principal.allows("fs.write"):
+                effective_ops.extend(("write", "mkdir"))
+              if self._principal.allows("fs.move"):
+                effective_ops.append("move")
+              if self._principal.allows("fs.delete"):
+                effective_ops.append("delete")
+            payload["allowed_ops"] = effective_ops
+          if operation == "workspace_open" and state in ("completed","succeeded") and result.get("success") and isinstance(payload.get("workspace_id"),str):
+            try:
+              security_ref.bind_workspace_owner(payload["workspace_id"],agent)
+            except AgentAuthorizationError:
+              self._audit_decision="denied"; self._audit_reason="WORKSPACE_OWNER_CONFLICT"
+              self._reply_json(404, {"success":False,"request_id":rid,"request_state":"not_found"}); return
+          if operation == "workspace_close" and state in ("completed","succeeded") and result.get("success"):
+            security_ref.close_workspace_owner(wid,agent)
+          err = result.get("error") if isinstance(result.get("error"),dict) else {}
+          if err.get("code") == "REQUEST_ID_CONFLICT":
+            result["request_state"]="unknown"; self._reply_json(409,result)
+          elif state in ("completed","succeeded"): self._reply_json(200,result)
+          elif state in ("running","accepted","pending"): self._reply_json(202,result)
+          elif state == "failed": self._reply_json(502,result)
+          else:
+            result["request_state"]="unknown"; self._reply_json(503,result)
+
         elif path.startswith("/api/v1/rfs/"):
           # New root-aware RFS is a distinct channel. Never route this to the
           # legacy absolute-path FSEngine or send_fs_request_sync().
@@ -1356,6 +1478,15 @@ class AntigravityIPCServer:
             self._reply_json(500, {"error": str(e)})
 
         elif self.path.startswith("/api/v1/fs/"):
+          try:
+            legacy_body = json.loads(raw_body) if raw_body else {}
+          except Exception:
+            legacy_body = {}
+          if isinstance(legacy_body, dict) and legacy_body.get("action") == "rfs":
+            self._audit_decision = "denied"
+            self._audit_reason = "LEGACY_FS_RFS_BYPASS_BLOCKED"
+            self._reply_json(400, {"success": False, "request_state": "not_submitted", "error": {"code": "LEGACY_RFS_ROUTE_DISABLED", "message": "RFS requests must use the dedicated API"}})
+            return
           action = self.path.split("/")[-1]
           try:
             req_data = json.loads(raw_body) if raw_body else {}

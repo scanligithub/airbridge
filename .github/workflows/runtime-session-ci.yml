@@ -37,6 +37,7 @@ on:
   pull_request:
     branches:
       - main
+      - feature/p2-03c-pr1-host-b-workspace-engine
     paths:
       - "protocol.py"
       - "runtime_session_protocol.py"

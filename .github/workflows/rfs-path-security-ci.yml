@@ -2,7 +2,7 @@ name: Host B RFS Path Security CI
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, feature/p2-03c-pr1-host-b-workspace-engine]
     paths:
       - "rfs_engine.py"
       - "serial_worker.py"
@@ -12,6 +12,7 @@ on:
       - "test/test_serial_worker_rfs_retry.py"
       - "test/test_request_tracker.py"
       - "test/test_request_broker.py"
+      - "test/test_agent_security.py"
       - "AirBridge.spec"
       - ".github/workflows/rfs-path-security-ci.yml"
   push:

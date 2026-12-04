@@ -7,6 +7,7 @@ on:
   pull_request:
     branches:
       - main
+      - feature/p2-03c-pr1-host-b-workspace-engine
   workflow_dispatch:
 
 permissions:
