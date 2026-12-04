@@ -1563,10 +1563,6 @@ _WORKSPACE_READ_OPS = ("stat", "list", "read")
 _WORKSPACE_WRITE_OPS = tuple(sorted(RFS_OPERATIONS))
 
 
-def _workspace_error(code: str, message: str) -> Dict[str, Any]:
-    return {"success": False, "error": {"code": code, "message": message}}
-
-
 def _canonical_workspace_protected_roots(paths: Iterable[str]) -> Tuple[str, ...]:
     """Resolve existing protected directories to handle-derived final paths.
 
