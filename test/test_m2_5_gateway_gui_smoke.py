@@ -399,6 +399,9 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                     self.assertFalse(window.btn_gateway_apply_scope_profile.isEnabled())
                     self.assertIn("Agent ID 无效", window.lbl_gateway_authorization_status.text())
 
+                    self.assertTrue(window._gateway_workspace_status_timer.isActive())
+                    self.assertEqual(window._gateway_workspace_status_timer.interval(), 2000)
+                    window._gateway_workspace_status_timer.stop()
                     window.worker.workspace_registry = workspace_registry
                     window.refresh_local_workspace_status()
                     self.assertIn("ACTIVE", window.lbl_gateway_workspace_status.text())
@@ -409,8 +412,6 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                         window.gateway_workspace_status_group.findChildren(airbridge_ui.QPushButton),
                         [],
                     )
-                    self.assertTrue(window._gateway_workspace_status_timer.isActive())
-                    self.assertEqual(window._gateway_workspace_status_timer.interval(), 2000)
                 finally:
                     window.close()
                     deadline = __import__("time").monotonic() + 2.0
