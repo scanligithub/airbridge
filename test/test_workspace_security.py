@@ -1,0 +1,349 @@
+"""Tests for dynamic Agent-owned RFS Workspaces."""
+from __future__ import annotations
+
+import base64
+import contextlib
+import ntpath
+import os
+import subprocess
+import tempfile
+import unittest
+import uuid
+
+from request_broker import RequestBroker
+from rfs_engine import (
+    RFSException,
+    WorkspaceRegistry,
+    WorkspaceService,
+    _WindowsPathAccess,
+    dispatch_brokered_workspace_request,
+)
+
+
+class FakePathAccess:
+    """Deterministic fake of the Windows handle-chain boundary for unit tests."""
+
+    def __init__(self, root, forbidden_final_roots=()):
+        self.root = root
+        self.forbidden_final_roots = tuple(forbidden_final_roots)
+
+    @contextlib.contextmanager
+    def _root_chain(self):
+        final_path = ntpath.normcase(ntpath.normpath(self.root.path))
+        for protected in self.forbidden_final_roots:
+            if _WindowsPathAccess._overlaps(final_path, protected):
+                raise RFSException("RESERVED_PATH_DENIED", "protected overlap")
+        yield [], self.root.path, object(), final_path, 1
+
+
+class WorkspaceRegistryTests(unittest.TestCase):
+    def make_registry(self, **kwargs):
+        return WorkspaceRegistry(
+            protected_roots_provider=kwargs.pop("protected_roots_provider", lambda: ()),
+            path_access_factory=kwargs.pop("path_access_factory", FakePathAccess),
+            **kwargs,
+        )
+
+    def test_open_returns_uuid_and_read_only_mode_is_enforced_in_registry(self):
+        registry = self.make_registry()
+        result = registry.open(
+            owner_agent_id="antigravity",
+            path=r"E:\engineering\board",
+            mode="ro",
+        )
+        self.assertTrue(result["success"])
+        self.assertEqual(str(uuid.UUID(result["workspace_id"])), result["workspace_id"])
+        self.assertEqual(result["mode"], "ro")
+        self.assertEqual(result["allowed_ops"], ["list", "read", "stat"])
+        with registry.lease(result["workspace_id"], "antigravity") as record:
+            self.assertEqual(record.root.path, r"e:\engineering\board")
+            self.assertEqual(record.root.allowed_ops, ("list", "read", "stat"))
+
+    def test_rw_mode_exposes_only_the_rfs_operation_set(self):
+        registry = self.make_registry()
+        result = registry.open(
+            owner_agent_id="antigravity",
+            path=r"E:\engineering\board",
+            mode="rw",
+        )
+        self.assertTrue(result["success"])
+        self.assertEqual(
+            set(result["allowed_ops"]),
+            {"stat", "list", "read", "write", "mkdir", "move", "delete"},
+        )
+
+    def test_invalid_owner_and_mode_fail_closed(self):
+        registry = self.make_registry()
+        with self.assertRaises(RFSException) as owner_error:
+            registry.open(owner_agent_id="Antigravity With Spaces", path=r"E:\workspace")
+        self.assertEqual(owner_error.exception.code, "INVALID_OWNER")
+        with self.assertRaises(RFSException) as mode_error:
+            registry.open(owner_agent_id="antigravity", path=r"E:\workspace", mode="admin")
+        self.assertEqual(mode_error.exception.code, "INVALID_MODE")
+
+    def test_protected_directory_and_its_parent_are_both_rejected(self):
+        registry = self.make_registry(
+            protected_roots_provider=lambda: (
+                r"C:\Users\alice\AppData",
+                r"C:\Users\alice\.ssh",
+            )
+        )
+        for path in (r"C:\Users\alice", r"C:\Users\alice\AppData\Local\AirBridge"):
+            with self.subTest(path=path):
+                with self.assertRaises(RFSException) as error:
+                    registry.open(owner_agent_id="antigravity", path=path)
+                self.assertEqual(error.exception.code, "WORKSPACE_PATH_PROTECTED")
+
+    def test_workspace_ownership_is_enforced_on_lease_and_service_calls(self):
+        registry = self.make_registry()
+        opened = registry.open(
+            owner_agent_id="antigravity",
+            path=r"E:\engineering\board",
+            mode="rw",
+        )
+        workspace_id = opened["workspace_id"]
+        with self.assertRaises(RFSException) as error:
+            with registry.lease(workspace_id, "opencode"):
+                self.fail("foreign Agent must never acquire a Workspace lease")
+        self.assertEqual(error.exception.code, "WORKSPACE_OWNERSHIP_DENIED")
+
+        service = WorkspaceService(registry)
+        result = service.execute("workspace_stat", {
+            "owner_agent_id": "opencode",
+            "workspace_id": workspace_id,
+            "relative_path": "",
+        })
+        self.assertFalse(result["success"])
+        self.assertEqual(result["error"]["code"], "WORKSPACE_OWNERSHIP_DENIED")
+
+    def test_close_waits_for_active_operations_and_is_idempotent_for_owner(self):
+        registry = self.make_registry()
+        opened = registry.open(
+            owner_agent_id="antigravity",
+            path=r"E:\engineering\board",
+        )
+        workspace_id = opened["workspace_id"]
+        with registry.lease(workspace_id, "antigravity"):
+            with self.assertRaises(RFSException) as busy:
+                registry.close(
+                    workspace_id=workspace_id,
+                    owner_agent_id="antigravity",
+                    timeout=0,
+                )
+            self.assertEqual(busy.exception.code, "WORKSPACE_BUSY")
+            with self.assertRaises(RFSException) as closing:
+                with registry.lease(workspace_id, "antigravity"):
+                    self.fail("closing Workspace must reject new leases")
+            self.assertEqual(closing.exception.code, "WORKSPACE_CLOSED")
+
+        closed = registry.close(
+            workspace_id=workspace_id,
+            owner_agent_id="antigravity",
+        )
+        self.assertTrue(closed["closed"])
+        repeated = registry.close(
+            workspace_id=workspace_id,
+            owner_agent_id="antigravity",
+        )
+        self.assertTrue(repeated["already_closed"])
+        with self.assertRaises(RFSException) as foreign:
+            registry.close(
+                workspace_id=workspace_id,
+                owner_agent_id="opencode",
+            )
+        self.assertEqual(foreign.exception.code, "WORKSPACE_OWNERSHIP_DENIED")
+
+    def test_per_agent_workspace_limit_is_enforced(self):
+        registry = self.make_registry(max_workspaces_per_agent=1)
+        registry.open(owner_agent_id="antigravity", path=r"E:\project-one")
+        with self.assertRaises(RFSException) as error:
+            registry.open(owner_agent_id="antigravity", path=r"E:\project-two")
+        self.assertEqual(error.exception.code, "WORKSPACE_LIMIT_REACHED")
+        # A different Agent has an independent quota.
+        registry.open(owner_agent_id="opencode", path=r"E:\project-two")
+
+    def test_idle_ttl_reclaims_only_idle_workspaces(self):
+        now = [1000.0]
+        registry = self.make_registry(
+            clock=lambda: now[0],
+            idle_ttl_seconds=10,
+        )
+        opened = registry.open(owner_agent_id="antigravity", path=r"E:\project")
+        workspace_id = opened["workspace_id"]
+        with registry.lease(workspace_id, "antigravity"):
+            now[0] += 20
+            self.assertEqual(registry.active_count("antigravity"), 1)
+        # Lease release refreshes last_accessed_at.
+        self.assertEqual(registry.active_count("antigravity"), 1)
+        now[0] += 11
+        self.assertEqual(registry.active_count("antigravity"), 0)
+        with self.assertRaises(RFSException) as missing:
+            with registry.lease(workspace_id, "antigravity"):
+                pass
+        self.assertEqual(missing.exception.code, "WORKSPACE_NOT_FOUND")
+
+    def test_clear_after_drain_refuses_to_clear_active_workspace_operations(self):
+        registry = self.make_registry()
+        opened = registry.open(owner_agent_id="antigravity", path=r"E:\project")
+        with registry.lease(opened["workspace_id"], "antigravity"):
+            self.assertFalse(registry.clear_after_drain())
+        self.assertTrue(registry.clear_after_drain())
+        self.assertEqual(registry.active_count(), 0)
+
+    def test_broker_replay_returns_same_workspace_result_and_rejects_changed_payload(self):
+        class StubWorkspaceService:
+            def __init__(self):
+                self.calls = 0
+
+            def execute(self, operation, arguments):
+                self.calls += 1
+                return {
+                    "success": True,
+                    "workspace_id": "11111111-1111-4111-8111-111111111111",
+                    "mode": arguments["mode"],
+                }
+
+        with tempfile.TemporaryDirectory() as temp:
+            broker = RequestBroker(os.path.join(temp, "workspace-broker.sqlite3"))
+            service = StubWorkspaceService()
+            request_id = str(uuid.uuid4())
+            try:
+                request = {
+                    "action": "rfs",
+                    "rfs_action": "workspace_open",
+                    "request_id": request_id,
+                    "req_id": 1,
+                    "owner_agent_id": "antigravity",
+                    "path": r"E:\project-one",
+                    "mode": "rw",
+                }
+                first = dispatch_brokered_workspace_request(request, service, broker)
+                replay = dispatch_brokered_workspace_request(
+                    {**request, "req_id": 2, "timeout": 99},
+                    service,
+                    broker,
+                )
+                self.assertEqual(first["request_state"], "completed")
+                self.assertEqual(replay["request_state"], "completed")
+                self.assertEqual(
+                    replay["result"]["workspace_id"],
+                    first["result"]["workspace_id"],
+                )
+                self.assertEqual(service.calls, 1)
+
+                conflict = dispatch_brokered_workspace_request(
+                    {**request, "req_id": 3, "path": r"E:\project-two"},
+                    service,
+                    broker,
+                )
+                self.assertEqual(conflict["request_state"], "failed")
+                self.assertEqual(conflict["error"]["code"], "REQUEST_ID_CONFLICT")
+                self.assertEqual(service.calls, 1)
+            finally:
+                broker.close(timeout=3)
+
+    def test_dispatch_rejects_unexpected_absolute_path_fields(self):
+        class NeverCalledService:
+            def execute(self, operation, arguments):
+                raise AssertionError("invalid request reached the service")
+
+        with tempfile.TemporaryDirectory() as temp:
+            broker = RequestBroker(os.path.join(temp, "workspace-broker.sqlite3"))
+            try:
+                result = dispatch_brokered_workspace_request({
+                    "action": "rfs",
+                    "rfs_action": "workspace_stat",
+                    "request_id": str(uuid.uuid4()),
+                    "req_id": 1,
+                    "owner_agent_id": "antigravity",
+                    "workspace_id": str(uuid.uuid4()),
+                    "relative_path": "file.txt",
+                    "absolute_path": r"C:\Windows\win.ini",
+                }, NeverCalledService(), broker)
+                self.assertEqual(result["request_state"], "failed")
+                self.assertEqual(result["error"]["code"], "UNEXPECTED_ARGUMENT")
+            finally:
+                broker.close(timeout=3)
+
+
+@unittest.skipUnless(os.name == "nt", "real Windows handle and Junction tests require Windows")
+class WindowsWorkspaceSecurityTests(unittest.TestCase):
+    def setUp(self):
+        base = os.environ.get("RUNNER_TEMP") or tempfile.gettempdir()
+        try:
+            self.temp = tempfile.TemporaryDirectory(prefix="airbridge-workspace-", dir=base)
+        except OSError as exc:
+            self.skipTest(f"no writable non-profile test directory is available: {exc}")
+        self.registry = WorkspaceRegistry()
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_real_workspace_read_write_roundtrip_and_ro_mode_denial(self):
+        opened = self.registry.open(
+            owner_agent_id="antigravity",
+            path=self.temp.name,
+            mode="rw",
+        )
+        workspace_id = opened["workspace_id"]
+        service = WorkspaceService(self.registry)
+        written = service.execute("workspace_write", {
+            "owner_agent_id": "antigravity",
+            "workspace_id": workspace_id,
+            "relative_path": "note.txt",
+            "content_base64": base64.b64encode(b"workspace-ok").decode("ascii"),
+            "mode": "create",
+        })
+        self.assertTrue(written["success"], written)
+        read = service.execute("workspace_read", {
+            "owner_agent_id": "antigravity",
+            "workspace_id": workspace_id,
+            "relative_path": "note.txt",
+        })
+        self.assertTrue(read["success"], read)
+        self.assertEqual(base64.b64decode(read["content"]), b"workspace-ok")
+
+        ro = self.registry.open(
+            owner_agent_id="opencode",
+            path=self.temp.name,
+            mode="ro",
+        )
+        denied = service.execute("workspace_write", {
+            "owner_agent_id": "opencode",
+            "workspace_id": ro["workspace_id"],
+            "relative_path": "blocked.txt",
+            "content_base64": base64.b64encode(b"no").decode("ascii"),
+        })
+        self.assertFalse(denied["success"])
+        self.assertEqual(denied["error"]["code"], "ROOT_OPERATION_DENIED")
+
+    def test_system_directory_and_user_profile_parent_are_protected(self):
+        windows_dir = os.environ.get("WINDIR") or os.environ.get("SystemRoot")
+        if windows_dir:
+            with self.assertRaises(RFSException) as system_error:
+                self.registry.open(owner_agent_id="antigravity", path=windows_dir)
+            self.assertEqual(system_error.exception.code, "WORKSPACE_PATH_PROTECTED")
+
+        user_profile = os.environ.get("USERPROFILE")
+        if user_profile:
+            with self.assertRaises(RFSException) as profile_error:
+                self.registry.open(owner_agent_id="antigravity", path=user_profile)
+            self.assertEqual(profile_error.exception.code, "WORKSPACE_PATH_PROTECTED")
+
+    def test_real_junction_workspace_root_is_denied(self):
+        junction = os.path.join(self.temp.name, "junction")
+        created = subprocess.run(
+            ["cmd.exe", "/c", "mklink", "/J", junction, self.temp.name],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if created.returncode != 0:
+            self.skipTest("Junction creation is unavailable: " + created.stdout + created.stderr)
+        with self.assertRaises(RFSException) as error:
+            self.registry.open(owner_agent_id="antigravity", path=junction)
+        self.assertEqual(error.exception.code, "REPARSE_POINT_DENIED")
+
+
+if __name__ == "__main__":
+    unittest.main()
