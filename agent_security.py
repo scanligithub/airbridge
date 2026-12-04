@@ -41,6 +41,7 @@ VALID_SCOPES = {
     "fs.move",
     "fs.delete",
     "fs.delete_recursive",
+    "fs.workspace.open",
     "artifact.upload",
     "artifact.download",
     "artifact.cancel",
@@ -142,6 +143,14 @@ class AgentSecurityStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_agent_rfs_contracts_agent
                     ON agent_rfs_request_contracts(agent_id, created_at);
+                CREATE TABLE IF NOT EXISTS agent_workspaces (
+                    workspace_id TEXT PRIMARY KEY,
+                    owner_agent_id TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK(status IN ('active', 'closed')),
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_agent_workspaces_owner ON agent_workspaces(owner_agent_id, status);
                 CREATE TABLE IF NOT EXISTS agent_active_executions (
                     request_id TEXT PRIMARY KEY,
                     agent_id TEXT NOT NULL,
@@ -312,6 +321,66 @@ class AgentSecurityStore:
             "created_at": self._timestamp(created),
             "expires_at": expires,
         }
+
+    def bind_workspace_owner(self, workspace_id: str, agent_id: str) -> bool:
+        try:
+            wid = str(uuid.UUID(workspace_id))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise AgentSecurityError("workspace_id must be a UUID") from exc
+        agent = self._validate_agent_id(agent_id)
+        now = self._timestamp(self._utc_now())
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute("SELECT owner_agent_id, status FROM agent_workspaces WHERE workspace_id=?", (wid,)).fetchone()
+                if row is not None:
+                    if row["owner_agent_id"] != agent:
+                        raise AgentAuthorizationError("workspace is not owned by this Agent")
+                    self._conn.execute("COMMIT")
+                    return row["status"] == "active"
+                self._conn.execute("INSERT INTO agent_workspaces VALUES (?, ?, 'active', ?, ?)", (wid, agent, now, now))
+                self._conn.execute("COMMIT")
+                return True
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def get_workspace_owner(self, workspace_id: str) -> Optional[dict[str, Any]]:
+        try:
+            wid = str(uuid.UUID(workspace_id))
+        except (ValueError, TypeError, AttributeError):
+            return None
+        with self._lock:
+            row = self._conn.execute("SELECT workspace_id, owner_agent_id, status, created_at, updated_at FROM agent_workspaces WHERE workspace_id=?", (wid,)).fetchone()
+        return dict(row) if row is not None else None
+
+    def close_workspace_owner(self, workspace_id: str, agent_id: str) -> bool:
+        try:
+            wid = str(uuid.UUID(workspace_id))
+        except (ValueError, TypeError, AttributeError):
+            return False
+        agent = self._validate_agent_id(agent_id)
+        with self._lock:
+            cur = self._conn.execute("UPDATE agent_workspaces SET status='closed', updated_at=? WHERE workspace_id=? AND owner_agent_id=?", (self._timestamp(self._utc_now()), wid, agent))
+            return cur.rowcount == 1
+
+    def update_token_scopes(self, token_id: str, scopes: list[str] | tuple[str, ...]) -> dict[str, Any]:
+        if not isinstance(token_id, str) or not re.fullmatch(r"[0-9a-f]{32}", token_id):
+            raise AgentSecurityError("token_id must be a 32-character lowercase hex ID")
+        normalized = self._validate_scopes(scopes)
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute("SELECT agent_id FROM agent_credentials WHERE token_id=? AND enabled=1", (token_id,)).fetchone()
+                if row is None:
+                    raise AgentSecurityError("active token_id not found")
+                self._conn.execute("UPDATE agent_credentials SET scopes_json=? WHERE token_id=? AND enabled=1", (json.dumps(normalized), token_id))
+                self._insert_audit_locked(agent_id=row["agent_id"], token_id=token_id, method="ADMIN", path="/admin/tokens/scopes", decision="updated", http_status=200, reason_code="AGENT_TOKEN_SCOPES_UPDATED")
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+        return {"token_id": token_id, "agent_id": row["agent_id"], "scopes": list(normalized)}
 
     def authenticate(self, authorization_header: Optional[str]) -> AgentPrincipal:
         if not isinstance(authorization_header, str):

@@ -23,6 +23,25 @@ class AgentSecurityStoreTests(unittest.TestCase):
         self.store.close()
         self.temp.cleanup()
 
+    def test_workspace_owner_tombstone_is_not_reactivated_by_open_replay(self):
+        workspace_id = "d20f8b2c-6d01-4f9b-9c18-53ddf5dcae31"
+        self.assertTrue(self.store.bind_workspace_owner(workspace_id, "owner-agent"))
+        self.assertTrue(self.store.close_workspace_owner(workspace_id, "owner-agent"))
+        self.assertFalse(self.store.bind_workspace_owner(workspace_id, "owner-agent"))
+        self.assertEqual(self.store.get_workspace_owner(workspace_id)["status"], "closed")
+        with self.assertRaises(AgentAuthorizationError):
+            self.store.bind_workspace_owner(workspace_id, "other-agent")
+
+    def test_token_scope_update_applies_to_same_bearer_token_immediately(self):
+        issued = self.store.issue_token("scope-agent", ["runtime.read"])
+        before = self.store.authenticate("Bearer " + issued["token"])
+        self.assertFalse(before.allows("fs.workspace.open"))
+        updated = self.store.update_token_scopes(issued["token_id"], ["runtime.read", "fs.workspace.open"])
+        after = self.store.authenticate("Bearer " + issued["token"])
+        self.assertEqual(set(after.scopes), {"runtime.read", "fs.workspace.open"})
+        self.assertEqual(updated["token_id"], issued["token_id"])
+        self.assertEqual(self.store.list_audit(agent_id="scope-agent", limit=1)[0]["reason_code"], "AGENT_TOKEN_SCOPES_UPDATED")
+
     def test_issue_token_and_authenticate_returns_server_side_identity(self):
         issued = self.store.issue_token(
             "OpenCode",

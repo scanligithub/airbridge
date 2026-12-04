@@ -2,6 +2,9 @@
 # -*- coding: utf-8 -*-
 """HTTP contract tests for the A-side correlated EDA and Shell endpoints."""
 import json
+import io
+import sys
+from contextlib import redirect_stdout
 import os
 import sqlite3
 import tempfile
@@ -18,6 +21,7 @@ from agent_security import AgentSecurityStore
 from http_api import AntigravityIPCServer
 from protocol import FrameType
 from request_tracker import RequestTracker
+from tools import airbridge_agent_admin
 
 
 class FakeWorker:
@@ -28,6 +32,7 @@ class FakeWorker:
         self.raise_on_send = False
         self.frames = []
         self.rfs_requests = []
+        self.fs_requests = []
         self.rfs_responses = []
         self.shell_task_finished = True
         self.shell_task_missing = False
@@ -48,6 +53,7 @@ class FakeWorker:
         return self.connected
 
     def send_fs_request_sync(self, req_dict, timeout=15.0):
+        self.fs_requests.append(dict(req_dict))
         return {
             "req_id": req_dict.get("req_id", 1),
             "action": req_dict.get("action", ""),
@@ -1871,6 +1877,191 @@ class CorrelatedRequestHTTPTests(unittest.TestCase):
         self.assertTrue(
             self.security.owns_request(request_id, "rfs-list-limit")
         )
+
+
+    def _workspace_token(self, agent_id, scopes):
+        return self.security.issue_token(agent_id, scopes)["token"]
+
+    def _workspace_open_result(self, workspace_id, mode="rw"):
+        return {"request_state": "completed", "success": True, "result": {"workspace_id": workspace_id, "mode": mode}}
+
+    def test_legacy_fs_rfs_bypass_rejects_action_variants_and_rfs_action(self):
+        token = self._workspace_token("legacy-bypass", ["filesystem.read", "filesystem.write"])
+        payloads = [
+            {"action": "rfs", "rfs_action": "workspace_open", "owner_agent_id": "forged"},
+            {"action": " RfS ", "path": "ignored"},
+            {"action": "RFS"},
+            {"rfs_action": "workspace_open"},
+        ]
+        for payload in payloads:
+            status, body = self._request_json("POST", "/api/v1/fs/exec", payload, token=token)
+            self.assertEqual(status, 400, (payload, body))
+            self.assertEqual(body["error"]["code"], "LEGACY_RFS_ROUTE_DISABLED")
+        self.assertEqual(self.worker.rfs_requests, [])
+        self.assertEqual(self.worker.fs_requests, [])
+
+    def test_workspace_rejects_client_identity_and_allowed_ops_fields(self):
+        token = self._workspace_token("identity-fields", ["fs.workspace.open", "fs.read", "fs.write"])
+        for field in ("owner_agent_id", "allowed_ops"):
+            payload = {"request_id": str(uuid.uuid4()), "path": "project", field: "forged"}
+            status, body = self._request_json("POST", "/api/v1/workspace/open", payload, token=token)
+            self.assertEqual(status, 400, body)
+            self.assertEqual(body["error"]["code"], "IDENTITY_FIELDS_FORBIDDEN")
+        self.assertEqual(self.worker.rfs_requests, [])
+
+    def test_workspace_route_scope_matrix_and_read_only_default_mode(self):
+        routes = {
+            "/api/v1/workspace/open": ("fs.workspace.open", {"request_id": str(uuid.uuid4()), "path": "project"}),
+            "/api/v1/workspace/close": ("fs.workspace.open", {"request_id": str(uuid.uuid4()), "workspace_id": str(uuid.uuid4())}),
+            "/api/v1/workspace/stat": ("fs.read", {"request_id": str(uuid.uuid4()), "workspace_id": str(uuid.uuid4())}),
+            "/api/v1/workspace/list": ("fs.read", {"request_id": str(uuid.uuid4()), "workspace_id": str(uuid.uuid4())}),
+            "/api/v1/workspace/read": ("fs.read", {"request_id": str(uuid.uuid4()), "workspace_id": str(uuid.uuid4())}),
+            "/api/v1/workspace/write": ("fs.write", {"request_id": str(uuid.uuid4()), "workspace_id": str(uuid.uuid4()), "relative_path": "x", "content_base64": ""}),
+            "/api/v1/workspace/mkdir": ("fs.write", {"request_id": str(uuid.uuid4()), "workspace_id": str(uuid.uuid4()), "relative_path": "d"}),
+            "/api/v1/workspace/move": ("fs.move", {"request_id": str(uuid.uuid4()), "workspace_id": str(uuid.uuid4()), "source_relative_path": "a", "destination_relative_path": "b"}),
+            "/api/v1/workspace/delete": ("fs.delete", {"request_id": str(uuid.uuid4()), "workspace_id": str(uuid.uuid4()), "relative_path": "x"}),
+        }
+        for path, (scope, payload) in routes.items():
+            token = self._workspace_token("no-scope-" + path.rsplit("/", 1)[-1], ["runtime.read"])
+            status, body = self._request_json("POST", path, payload, token=token)
+            self.assertEqual(status, 403, (path, body))
+        readonly = self._workspace_token("workspace-readonly", ["fs.workspace.open", "fs.read"])
+        workspace_id = str(uuid.uuid4())
+        self.worker.rfs_responses = [self._workspace_open_result(workspace_id, "ro")]
+        request_id = str(uuid.uuid4())
+        status, body = self._request_json("POST", "/api/v1/workspace/open", {"request_id": request_id, "path": "project"}, token=readonly)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["result"]["mode"], "ro")
+        self.assertEqual(body["result"]["allowed_ops"], ["stat", "list", "read"])
+        self.assertEqual(self.worker.rfs_requests[-1], {
+            "request_id": request_id, "rfs_action": "workspace_open",
+            "owner_agent_id": "workspace-readonly", "path": "project", "mode": "ro",
+        })
+        explicit_rw = str(uuid.uuid4())
+        status, body = self._request_json("POST", "/api/v1/workspace/open", {"request_id": explicit_rw, "path": "project", "mode": "rw"}, token=readonly)
+        self.assertEqual(status, 403, body)
+        for path, fields in (
+            ("/api/v1/workspace/write", {"relative_path": "x", "content_base64": ""}),
+            ("/api/v1/workspace/mkdir", {"relative_path": "d"}),
+            ("/api/v1/workspace/move", {"source_relative_path": "a", "destination_relative_path": "b"}),
+            ("/api/v1/workspace/delete", {"relative_path": "x"}),
+        ):
+            status, body = self._request_json("POST", path, {"request_id": str(uuid.uuid4()), "workspace_id": workspace_id, **fields}, token=readonly)
+            self.assertEqual(status, 403, (path, body))
+
+    def test_workspace_cross_agent_is_blocked_before_serial_dispatch(self):
+        workspace_id = str(uuid.uuid4())
+        self.security.bind_workspace_owner(workspace_id, "workspace-owner-a")
+        token_b = self._workspace_token("workspace-owner-b", ["fs.workspace.open", "fs.read", "fs.write"])
+        before = len(self.worker.rfs_requests)
+        requests = [
+            ("/api/v1/workspace/stat", {"workspace_id": workspace_id}),
+            ("/api/v1/workspace/read", {"workspace_id": workspace_id}),
+            ("/api/v1/workspace/write", {"workspace_id": workspace_id, "relative_path": "x", "content_base64": ""}),
+            ("/api/v1/workspace/close", {"workspace_id": workspace_id}),
+        ]
+        for path, fields in requests:
+            status, body = self._request_json("POST", path, {"request_id": str(uuid.uuid4()), **fields}, token=token_b)
+            self.assertEqual(status, 404, (path, body))
+        self.assertEqual(len(self.worker.rfs_requests), before)
+
+    def test_workspace_close_tombstone_replay_and_closed_operations(self):
+        token = self._workspace_token("workspace-lifecycle", ["fs.workspace.open", "fs.read", "fs.write"])
+        workspace_id = str(uuid.uuid4())
+        open_id = str(uuid.uuid4())
+        open_payload = {"request_id": open_id, "path": "project", "mode": "rw"}
+        self.worker.rfs_responses = [self._workspace_open_result(workspace_id, "rw")]
+        status, body = self._request_json("POST", "/api/v1/workspace/open", open_payload, token=token)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.security.get_workspace_owner(workspace_id)["status"], "active")
+
+        close_id = str(uuid.uuid4())
+        close_payload = {"request_id": close_id, "workspace_id": workspace_id}
+        self.worker.rfs_responses = [
+            {"request_id": close_id, "request_state": "unknown", "success": False, "error": {"code": "RFS_OUTCOME_UNKNOWN"}},
+            {"request_id": close_id, "request_state": "completed", "success": True, "result": {"already_closed": True}},
+        ]
+        status, body = self._request_json("POST", "/api/v1/workspace/close", close_payload, token=token)
+        self.assertEqual(status, 503, body)
+        self.assertEqual(self.security.get_workspace_owner(workspace_id)["status"], "active")
+        status, body = self._request_json("POST", "/api/v1/workspace/close", close_payload, token=token)
+        self.assertEqual(status, 200, body)
+        self.assertTrue(body["result"]["already_closed"])
+        self.assertEqual(self.security.get_workspace_owner(workspace_id)["status"], "closed")
+
+        for path, fields in (
+            ("/api/v1/workspace/stat", {}),
+            ("/api/v1/workspace/read", {}),
+            ("/api/v1/workspace/write", {"relative_path": "x", "content_base64": ""}),
+        ):
+            before = len(self.worker.rfs_requests)
+            status, body = self._request_json("POST", path, {"request_id": str(uuid.uuid4()), "workspace_id": workspace_id, **fields}, token=token)
+            self.assertEqual(status, 404, (path, body))
+            self.assertEqual(len(self.worker.rfs_requests), before)
+
+        # Same-owner close replay remains accepted after the local tombstone is closed.
+        status, body = self._request_json("POST", "/api/v1/workspace/close", close_payload, token=token)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.security.get_workspace_owner(workspace_id)["status"], "closed")
+
+        # Replaying the original successful open request must not reactivate the tombstone.
+        status, body = self._request_json("POST", "/api/v1/workspace/open", open_payload, token=token)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.security.get_workspace_owner(workspace_id)["status"], "closed")
+
+    def test_workspace_open_unknown_retry_binds_owner_and_enables_followup(self):
+        token = self._workspace_token("workspace-retry-owner", ["fs.workspace.open", "fs.read"])
+        workspace_id, request_id = str(uuid.uuid4()), str(uuid.uuid4())
+        self.worker.rfs_responses = [
+            {"request_id": request_id, "request_state": "unknown", "success": False, "error": {"code": "RFS_OUTCOME_UNKNOWN"}},
+            self._workspace_open_result(workspace_id, "ro"),
+            {"request_state": "completed", "success": True, "result": {"exists": True}},
+        ]
+        payload = {"request_id": request_id, "path": "project"}
+        first_status, first = self._request_json("POST", "/api/v1/workspace/open", payload, token=token)
+        self.assertEqual(first_status, 503, first)
+        self.assertIsNone(self.security.get_workspace_owner(workspace_id))
+        second_status, second = self._request_json("POST", "/api/v1/workspace/open", payload, token=token)
+        self.assertEqual(second_status, 200, second)
+        self.assertEqual(self.security.get_workspace_owner(workspace_id)["owner_agent_id"], "workspace-retry-owner")
+        stat_status, stat = self._request_json("POST", "/api/v1/workspace/stat", {"request_id": str(uuid.uuid4()), "workspace_id": workspace_id}, token=token)
+        self.assertEqual(stat_status, 200, stat)
+
+    def test_workspace_limits_invalid_base64_and_request_id_conflict(self):
+        token = self._workspace_token("workspace-limits", ["fs.workspace.open", "fs.read", "fs.write"])
+        workspace_id = str(uuid.uuid4())
+        self.security.bind_workspace_owner(workspace_id, "workspace-limits")
+        for length in (40961, True, -1):
+            status, body = self._request_json("POST", "/api/v1/workspace/read", {"request_id": str(uuid.uuid4()), "workspace_id": workspace_id, "length": length}, token=token)
+            self.assertEqual(status, 400, body)
+        for encoded in ("%%%not-base64%%%", __import__("base64").b64encode(b"x" * 40961).decode("ascii")):
+            status, body = self._request_json("POST", "/api/v1/workspace/write", {"request_id": str(uuid.uuid4()), "workspace_id": workspace_id, "relative_path": "x", "content_base64": encoded}, token=token)
+            self.assertEqual(status, 400, body)
+        conflict_id = str(uuid.uuid4())
+        good = {"request_id": conflict_id, "workspace_id": workspace_id, "relative_path": "x", "content_base64": ""}
+        status, body = self._request_json("POST", "/api/v1/workspace/write", good, token=token)
+        self.assertEqual(status, 200, body)
+        status, body = self._request_json("POST", "/api/v1/workspace/write", dict(good, relative_path="different"), token=token)
+        self.assertEqual(status, 409, body)
+        self.assertEqual(body["error"]["code"], "REQUEST_ID_CONFLICT")
+
+    def test_update_scopes_cli_keeps_existing_bearer_and_immediately_authorizes_http_write(self):
+        issued = self.security.issue_token("workspace-cli-scope-refresh", ["fs.workspace.open", "fs.read"])
+        workspace_id = str(uuid.uuid4())
+        self.security.bind_workspace_owner(workspace_id, "workspace-cli-scope-refresh")
+        class StoreProxy:
+            def update_token_scopes(inner_self, token_id, scopes):
+                return self.security.update_token_scopes(token_id, scopes)
+            def close(inner_self):
+                return None
+        output = io.StringIO()
+        with patch.object(AgentSecurityStore, "from_env", return_value=StoreProxy()):
+            with patch.object(sys, "argv", ["airbridge_agent_admin.py", "update-scopes", "--token-id", issued["token_id"], "--scope", "fs.workspace.open", "--scope", "fs.read", "--scope", "fs.write"]):
+                with redirect_stdout(output):
+                    self.assertEqual(airbridge_agent_admin.main(), 0)
+        self.assertNotIn(issued["token"], output.getvalue())
+        status, body = self._request_json("POST", "/api/v1/workspace/write", {"request_id": str(uuid.uuid4()), "workspace_id": workspace_id, "relative_path": "x", "content_base64": ""}, token=issued["token"])
+        self.assertEqual(status, 200, body)
 
 if __name__ == "__main__":
     unittest.main()

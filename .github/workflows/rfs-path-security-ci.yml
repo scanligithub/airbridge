@@ -12,6 +12,7 @@ on:
       - "test/test_serial_worker_rfs_retry.py"
       - "test/test_request_tracker.py"
       - "test/test_request_broker.py"
+      - "test/test_agent_security.py"
       - "AirBridge.spec"
       - ".github/workflows/rfs-path-security-ci.yml"
   push:

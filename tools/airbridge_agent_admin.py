@@ -67,6 +67,10 @@ def build_parser() -> argparse.ArgumentParser:
     audit = sub.add_parser("audit", help="Show recent authorization audit records.")
     audit.add_argument("--agent-id")
     audit.add_argument("--limit", type=int, default=100)
+
+    update_scopes = sub.add_parser("update-scopes", help="Update an active token scope set in place.")
+    update_scopes.add_argument("--token-id", required=True)
+    update_scopes.add_argument("--scope", action="append", required=True, choices=sorted(VALID_SCOPES))
     return parser
 
 
@@ -263,6 +267,9 @@ def main() -> int:
                     file=sys.stderr,
                 )
             return exit_code
+        if args.command == "update-scopes":
+            print(json.dumps(store.update_token_scopes(args.token_id, args.scope), ensure_ascii=False, indent=2))
+            return 0
         if args.command == "list":
             print(json.dumps(store.list_tokens(args.agent_id), ensure_ascii=False, indent=2))
             return 0
