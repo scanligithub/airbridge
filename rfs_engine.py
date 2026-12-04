@@ -1607,6 +1607,7 @@ def _canonical_workspace_protected_roots(paths: Iterable[str]) -> Tuple[str, ...
                             "WORKSPACE_PROTECTION_UNAVAILABLE",
                             "a protected path has no verifiable parent directory",
                         )
+                    _WindowsPathAccess._close(handle)
                     handle = _WindowsPathAccess._open_handle(
                         path, FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS
                     )
@@ -1712,6 +1713,9 @@ def get_workspace_protected_roots() -> Tuple[str, ...]:
     current_profile = os.environ.get("USERPROFILE")
     if current_profile:
         profile_paths.add(ntpath.normpath(os.path.expandvars(current_profile)))
+    public_profile = os.environ.get("PUBLIC")
+    if public_profile:
+        profile_paths.add(ntpath.normpath(os.path.expandvars(public_profile)))
 
     for profile in profile_paths:
         add(ntpath.join(profile, "AppData"))
@@ -1746,6 +1750,7 @@ def get_workspace_protected_roots() -> Tuple[str, ...]:
             "WORKSPACE_PROTECTION_UNAVAILABLE",
             "Windows logical drive inventory is unavailable",
         )
+    get_logical_drives.restype = ctypes.c_uint32
     drive_mask = int(get_logical_drives())
     for index, letter in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
         if drive_mask & (1 << index):
@@ -1845,14 +1850,22 @@ class WorkspaceRegistry:
 
         allowed_ops = list(_WORKSPACE_READ_OPS if mode == "ro" else _WORKSPACE_WRITE_OPS)
         workspace_id = str(uuid.uuid4())
-        candidate = RootConfig.from_mapping({
-            "root_id": workspace_id,
-            "path": path,
-            "enabled": True,
-            "allowed_ops": allowed_ops,
-            "max_read_bytes": MAX_RFS_IO_BYTES,
-            "max_write_bytes": MAX_RFS_IO_BYTES,
-        })
+        try:
+            candidate = RootConfig.from_mapping({
+                "root_id": workspace_id,
+                "path": path,
+                "enabled": True,
+                "allowed_ops": allowed_ops,
+                "max_read_bytes": MAX_RFS_IO_BYTES,
+                "max_write_bytes": MAX_RFS_IO_BYTES,
+            })
+        except RFSException as exc:
+            if exc.code in ("ROOT_PATH_INVALID", "ROOT_REGISTRY_INVALID"):
+                raise RFSException(
+                    "WORKSPACE_PATH_INVALID",
+                    "requested Workspace path is not a valid canonical local directory path",
+                ) from exc
+            raise
         try:
             protected_roots = tuple(self._protected_roots_provider())
             path_access = self._path_access_factory(
