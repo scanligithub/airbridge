@@ -947,7 +947,7 @@ class AirBridgeMainWindow(QMainWindow):
     self.lbl_gateway_authorization_status.setWordWrap(True)
     authorization_layout.addWidget(self.lbl_gateway_authorization_status)
     authorization_note = QLabel(
-        "档位为累积权限：Shell 执行包含 Workspace 读写；Shell + EDA 执行额外授予 eda.execute。"
+        "档位为累积权限：Shell 执行包含 Workspace 读写；Shell + EDA 执行额外授予 eda.execute；实际 EDA Tool 仍受 AIRBRIDGE_ENABLE_EDA_EXECUTE 功能开关控制。"
         "不提供 api.admin、通配符或递归删除权限。权限变更在该 Token 下一次 HTTP 请求时生效，"
         "无需重启或重新连接 MCP STDIO 会话。"
     )
@@ -955,7 +955,7 @@ class AirBridgeMainWindow(QMainWindow):
     authorization_layout.addWidget(authorization_note)
     gateway_layout.addWidget(gateway_authorization)
 
-    workspace_status_group = QGroupBox("本机 Host B Workspace 状态（只读观测）")
+    workspace_status_group = QGroupBox("本机 Workspace 状态（只读观测）")
     self.gateway_workspace_status_group = workspace_status_group
     workspace_status_layout = QVBoxLayout(workspace_status_group)
     self.lbl_gateway_workspace_status = QLabel("本机 Worker Workspace：检查中")
@@ -1364,18 +1364,18 @@ class AirBridgeMainWindow(QMainWindow):
       return
     registry = getattr(getattr(self, "worker", None), "workspace_registry", None)
     if registry is None or not callable(getattr(registry, "active_count", None)):
-      label.setText("本机 Host B Workspace：状态未知（Worker Registry 不可用）")
+      label.setText("本机 Worker Workspace：状态未知（Registry 不可用）")
       return
     try:
       count = registry.active_count()
       if isinstance(count, bool) or not isinstance(count, int) or count < 0:
         raise ValueError("invalid active Workspace count")
     except Exception:
-      label.setText("本机 Host B Workspace：状态未知（只读状态查询失败）")
+      label.setText("本机 Worker Workspace：状态未知（只读状态查询失败）")
       return
     state = "ACTIVE" if count else "IDLE"
     label.setText(
-        f"本机 Host B Workspace：{state}；活动数量：{count}（只读）"
+        f"本机 Worker Workspace：{state}；活动数量：{count}（只读）"
     )
 
   def _gateway_agent_credential_present(self, agent_id: str) -> bool:
