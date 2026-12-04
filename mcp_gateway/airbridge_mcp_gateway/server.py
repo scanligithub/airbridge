@@ -28,7 +28,10 @@ def create_server(gateway: AirBridgeGateway | None = None) -> MCPServer:
             "It does not interpret EDA scripts or provide Capture/Allegro business APIs. "
             "Never resubmit an execution whose result is unconfirmed; query its request_id. "
             "RFS tools are read-only and require root_id plus relative_path; never supply "
-            "an absolute host path."
+            "an absolute host path. Workspace tools open an Agent-owned Host-B directory, "
+            "then address it only by workspace_id and relative paths. Never provide "
+            "owner_agent_id or allowed_ops. If a Workspace result is UNKNOWN, retry only "
+            "with the same request_id and identical operation arguments."
         ),
     )
 
