@@ -1220,13 +1220,8 @@ class AirBridgeMainWindow(QMainWindow):
     active_tokens.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
     for token in active_tokens:
       token_id = token["token_id"]
-      label = str(token.get("label") or "").strip()
       expiry = str(token.get("expires_at") or "永不过期")
-      display = f"{token_id[:12]}…"
-      if label:
-        display += f" | {label}"
-      if expiry:
-        display += f" | 到期 {expiry}"
+      display = f"{token_id[:12]}… | 到期 {expiry}"
       self.cmb_gateway_scope_token.addItem(display, token_id)
     self.cmb_gateway_scope_token.blockSignals(False)
 
@@ -1248,7 +1243,7 @@ class AirBridgeMainWindow(QMainWindow):
         self.cmb_gateway_scope_token.setCurrentIndex(index)
     self._display_gateway_token_scopes(token, len(active_tokens))
 
-  def _display_gateway_token_scopes(self, token: dict, active_count: int = 1):
+  def _display_gateway_token_scopes(self, token: dict):
     scopes = tuple(sorted(set(token.get("scopes") or [])))
     current_text = "、".join(scopes) if scopes else "（无有效 Scope）"
     self.lbl_gateway_current_scopes.setText(
@@ -1268,7 +1263,7 @@ class AirBridgeMainWindow(QMainWindow):
     self.btn_gateway_apply_scope_profile.setEnabled(True)
     agent_id = self._selected_gateway_agent_id()
     self.lbl_gateway_authorization_status.setText(
-        f"已读取 {agent_id} 的 {active_count} 个未过期活动 Token。"
+        f"已读取 {agent_id} 当前选中活动 Token 的 Scope 元数据。"
         "仅显示 Token ID 元数据，不读取 Credential Manager 中的 Secret。"
     )
 
@@ -1339,11 +1334,11 @@ class AirBridgeMainWindow(QMainWindow):
       if result.get("token_id") != token_id or result.get("agent_id") != agent_id:
         raise RuntimeError("Agent Security Registry returned a mismatched token identity")
     except Exception as exc:
+      self.append_log("ERROR", f"Agent {agent_id} Scope update failed for token_id={token_id[:12]}…")
+      self.refresh_gateway_authorization_controls()
       self.lbl_gateway_authorization_status.setText(
           f"Scope 更新失败，凭据保持原状态：{exc}"
       )
-      self.append_log("ERROR", f"Agent {agent_id} Scope update failed for token_id={token_id[:12]}…")
-      self.refresh_gateway_authorization_controls()
       return
 
     scope_text = "、".join(result.get("scopes", scopes))
