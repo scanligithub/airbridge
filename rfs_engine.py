@@ -1813,7 +1813,7 @@ class WorkspaceRegistry:
         self._path_access_factory = path_access_factory or _WindowsPathAccess
         self.max_workspaces_per_agent = max_workspaces_per_agent
         self.idle_ttl_seconds = float(idle_ttl_seconds)
-        self._clock = clock or time.time
+        self._clock = clock or time.monotonic
 
     @staticmethod
     def _owner_id(value: Any) -> str:
@@ -1990,8 +1990,16 @@ class WorkspaceRegistry:
 
     def close(self, *, workspace_id: Any, owner_agent_id: Any, timeout: float = 5.0) -> Dict[str, Any]:
         owner = self._owner_id(owner_agent_id)
-        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout < 0:
-            raise RFSException("INVALID_ARGUMENT", "close timeout must be a non-negative number")
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(float(timeout))
+            or timeout < 0
+        ):
+            raise RFSException(
+                "INVALID_ARGUMENT",
+                "close timeout must be a finite non-negative number",
+            )
         deadline = time.monotonic() + float(timeout)
         try:
             normalized_workspace_id = str(uuid.UUID(workspace_id))
