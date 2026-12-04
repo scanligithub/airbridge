@@ -1241,7 +1241,7 @@ class AirBridgeMainWindow(QMainWindow):
       index = self.cmb_gateway_scope_token.findData(token.get("token_id"))
       if index >= 0:
         self.cmb_gateway_scope_token.setCurrentIndex(index)
-    self._display_gateway_token_scopes(token, len(active_tokens))
+    self._display_gateway_token_scopes(token)
 
   def _display_gateway_token_scopes(self, token: dict):
     scopes = tuple(sorted(set(token.get("scopes") or [])))
