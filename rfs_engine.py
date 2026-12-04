@@ -1680,7 +1680,7 @@ def get_workspace_protected_roots() -> Tuple[str, ...]:
 
     add(query_directory("GetWindowsDirectoryW"))
     add(query_directory("GetSystemDirectoryW"))
-    for variable in ("WINDIR", "SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
+    for variable in ("WINDIR", "SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData"):
         add(os.environ.get(variable))
 
     # Include each local profile, not only the account running AirBridge.
