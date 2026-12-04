@@ -956,6 +956,7 @@ class AirBridgeMainWindow(QMainWindow):
     gateway_layout.addWidget(gateway_authorization)
 
     workspace_status_group = QGroupBox("本机 Host B Workspace 状态（只读观测）")
+    self.gateway_workspace_status_group = workspace_status_group
     workspace_status_layout = QVBoxLayout(workspace_status_group)
     self.lbl_gateway_workspace_status = QLabel("本机 Worker Workspace：检查中")
     self.lbl_gateway_workspace_status.setWordWrap(True)
@@ -1346,16 +1347,16 @@ class AirBridgeMainWindow(QMainWindow):
       return
 
     scope_text = "、".join(result.get("scopes", scopes))
-    self.lbl_gateway_authorization_status.setText(
-        f"{agent_id} 的 Token {token_id[:12]}… 已原地更新为 {profile_name}。"
-        "审计事件已由 AgentSecurityStore 写入；下一次 HTTP 请求即时采用新 Scope，"
-        "无需重启或重新连接 MCP STDIO。"
-    )
     self.append_log(
         "INFO",
         f"Agent {agent_id} token_id={token_id[:12]}… scopes updated in place: {scope_text}",
     )
     self.refresh_gateway_authorization_controls()
+    self.lbl_gateway_authorization_status.setText(
+        f"{agent_id} 的 Token {token_id[:12]}… 已原地更新为 {profile_name}。"
+        "审计事件已由 AgentSecurityStore 写入；下一次 HTTP 请求即时采用新 Scope，"
+        "无需重启或重新连接 MCP STDIO。"
+    )
 
   def refresh_local_workspace_status(self):
     label = getattr(self, "lbl_gateway_workspace_status", None)
