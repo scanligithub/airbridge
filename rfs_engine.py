@@ -2115,6 +2115,10 @@ class WorkspaceService:
                     if key not in ("workspace_id", "owner_agent_id")
                 }
                 rfs_arguments["root_id"] = record.root.root_id
+                if mapped_operation == "delete":
+                    # P2-03C Workspace deletion is intentionally non-recursive,
+                    # even though the lower-level legacy RFS primitive supports it.
+                    rfs_arguments["recursive"] = False
                 service = RFSService(
                     _WorkspaceSingleRootRegistry(record.root),
                     forbidden_final_roots=record.forbidden_final_roots,
@@ -2184,7 +2188,7 @@ def dispatch_brokered_workspace_request(
             "owner_agent_id", "workspace_id", "source_relative_path",
             "destination_relative_path", "expected_version",
         },
-        "workspace_delete": {"owner_agent_id", "workspace_id", "relative_path", "recursive"},
+        "workspace_delete": {"owner_agent_id", "workspace_id", "relative_path"},
     }[operation]
     envelope_fields = {"action", "req_id", "request_id", "rfs_action", "timeout"}
     unexpected = set(request.keys()) - allowed_arguments - envelope_fields
@@ -2202,7 +2206,6 @@ def dispatch_brokered_workspace_request(
         "workspace_write": {"mode": "create", "expected_version": None},
         "workspace_mkdir": {"parents": False},
         "workspace_move": {"expected_version": None},
-        "workspace_delete": {"recursive": False},
     }.get(operation, {})
     for key, value in defaults.items():
         payload.setdefault(key, value)
