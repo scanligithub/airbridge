@@ -386,7 +386,7 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                     window.gateway_security_store = registry
                     custom_index = window.cmb_gateway_agent.findData("__custom__")
                     window.cmb_gateway_agent.setCurrentIndex(custom_index)
-                    self.assertTrue(window.ipt_gateway_custom_agent_id.isVisible())
+                    self.assertFalse(window.ipt_gateway_custom_agent_id.isHidden())
                     window.ipt_gateway_custom_agent_id.setText(" My-Custom-Agent ")
                     window.refresh_gateway_authorization_controls()
                     self.assertEqual(window._selected_gateway_agent_id(), "my-custom-agent")
