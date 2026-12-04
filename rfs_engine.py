@@ -11,6 +11,7 @@ import base64
 import ctypes
 import hashlib
 import json
+import math
 import ntpath
 import os
 import re
@@ -1798,8 +1799,13 @@ class WorkspaceRegistry:
     ):
         if isinstance(max_workspaces_per_agent, bool) or not isinstance(max_workspaces_per_agent, int) or max_workspaces_per_agent < 1:
             raise ValueError("max_workspaces_per_agent must be a positive integer")
-        if isinstance(idle_ttl_seconds, bool) or not isinstance(idle_ttl_seconds, (int, float)) or idle_ttl_seconds <= 0:
-            raise ValueError("idle_ttl_seconds must be positive")
+        if (
+            isinstance(idle_ttl_seconds, bool)
+            or not isinstance(idle_ttl_seconds, (int, float))
+            or not math.isfinite(float(idle_ttl_seconds))
+            or idle_ttl_seconds <= 0
+        ):
+            raise ValueError("idle_ttl_seconds must be a finite positive number")
         self._condition = threading.Condition(threading.RLock())
         self._records: Dict[str, _WorkspaceRecord] = {}
         self._closed_owners: Dict[str, Tuple[str, float]] = {}
@@ -1842,8 +1848,11 @@ class WorkspaceRegistry:
         owner = self._owner_id(owner_agent_id)
         if mode not in ("ro", "rw"):
             raise RFSException("INVALID_MODE", "mode must be 'ro' or 'rw'")
-        if not isinstance(path, str) or not path.strip():
-            raise RFSException("WORKSPACE_PATH_INVALID", "path must be a non-empty string")
+        if not isinstance(path, str) or not path or path != path.strip():
+            raise RFSException(
+                "WORKSPACE_PATH_INVALID",
+                "path must be a non-empty canonical path without surrounding whitespace",
+            )
 
         now = self._clock()
         with self._condition:
