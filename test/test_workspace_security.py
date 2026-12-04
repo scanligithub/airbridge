@@ -347,3 +347,86 @@ class WindowsWorkspaceSecurityTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SerialWorkerWorkspaceIntegrationTests(unittest.TestCase):
+    def test_serial_worker_routes_workspace_operations_to_workspace_service(self):
+        from serial_worker import SerialWorker
+        from protocol import FrameType
+        from fs_engine import FSEngine
+
+        class StubWorkspaceService:
+            def __init__(self):
+                self.calls = []
+
+            def execute(self, operation, arguments):
+                self.calls.append((operation, dict(arguments)))
+                return {
+                    "success": True,
+                    "workspace_id": "22222222-2222-4222-8222-222222222222",
+                    "mode": arguments["mode"],
+                    "allowed_ops": ["list", "read", "stat"],
+                }
+
+        with tempfile.TemporaryDirectory() as temp:
+            broker = RequestBroker(os.path.join(temp, "worker-workspace.sqlite3"))
+            service = StubWorkspaceService()
+            worker = SerialWorker.__new__(SerialWorker)
+            worker.request_broker = broker
+            worker.workspace_service = service
+            worker.workspace_registry = object()
+            frames = []
+            worker.send_frame = lambda frame_type, payload: frames.append((frame_type, payload))
+            request = {
+                "action": "rfs",
+                "rfs_action": "workspace_open",
+                "request_id": str(uuid.uuid4()),
+                "req_id": 17,
+                "owner_agent_id": "antigravity",
+                "path": r"E:\project",
+                "mode": "ro",
+            }
+            try:
+                worker._handle_fs_request_worker(request)
+                self.assertEqual(len(frames), 1)
+                self.assertEqual(frames[0][0], FrameType.FS_RESPONSE)
+                response = FSEngine.unpack_payload(frames[0][1])
+                self.assertTrue(response["success"], response)
+                self.assertEqual(response["request_state"], "completed")
+                self.assertEqual(len(service.calls), 1)
+                self.assertEqual(service.calls[0][0], "workspace_open")
+                self.assertEqual(service.calls[0][1]["owner_agent_id"], "antigravity")
+            finally:
+                broker.close(timeout=3)
+
+    def test_workspace_registry_is_cleared_only_after_broker_idle(self):
+        from serial_worker import SerialWorker
+
+        events = []
+
+        class Broker:
+            def __init__(self, result):
+                self.result = result
+
+            def wait_for_idle(self, timeout=None):
+                events.append(("broker.wait", timeout))
+                return self.result
+
+        class Registry:
+            def clear_after_drain(self):
+                events.append(("registry.clear", None))
+                return True
+
+        worker = type("WorkerHarness", (), {})()
+        worker.request_broker = Broker(False)
+        worker.workspace_registry = Registry()
+        self.assertFalse(SerialWorker._clear_workspace_registry_after_broker_drain(worker, 0.5))
+        self.assertEqual(events, [("broker.wait", 0.5)])
+
+        events.clear()
+        worker.request_broker = Broker(True)
+        self.assertTrue(SerialWorker._clear_workspace_registry_after_broker_drain(worker, 0.5))
+        self.assertEqual(
+            events,
+            [("broker.wait", 0.5), ("registry.clear", None)],
+        )
