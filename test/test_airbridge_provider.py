@@ -52,6 +52,15 @@ for line in sys.stdin:
                 "tools": [
                     {"name": "airbridge_shell_execute", "inputSchema": {"type": "object"}},
                     {"name": "airbridge_request_status", "inputSchema": {"type": "object"}},
+                    {"name": "airbridge_workspace_open", "inputSchema": {"type": "object"}},
+                    {"name": "airbridge_workspace_close", "inputSchema": {"type": "object"}},
+                    {"name": "airbridge_workspace_stat", "inputSchema": {"type": "object"}},
+                    {"name": "airbridge_workspace_list", "inputSchema": {"type": "object"}},
+                    {"name": "airbridge_workspace_read", "inputSchema": {"type": "object"}},
+                    {"name": "airbridge_workspace_write", "inputSchema": {"type": "object"}},
+                    {"name": "airbridge_workspace_mkdir", "inputSchema": {"type": "object"}},
+                    {"name": "airbridge_workspace_move", "inputSchema": {"type": "object"}},
+                    {"name": "airbridge_workspace_delete", "inputSchema": {"type": "object"}},
                 ]
             },
         })
@@ -75,6 +84,13 @@ for line in sys.stdin:
                     "state": "completed",
                     "result": {"success": True, "exit_code": 0, "stdout": command, "stderr": ""},
                 }
+        elif name.startswith("airbridge_workspace_"):
+            operation = name[len("airbridge_workspace_"):]
+            result = {"success": True, "request_id": rid, "request_state": "completed",
+                      "result": {"operation": operation, "expected_version": args.get("expected_version")}}
+            if operation == "open":
+                result["result"]["workspace_id"] = "11111111-1111-4111-8111-111111111111"
+            value = result
         elif name == "airbridge_request_status":
             value = {
                 "request_id": rid,
@@ -118,6 +134,9 @@ class AirBridgeProviderTests(TestCase):
         }
         self.assertTrue(capabilities["shell.execute"])
         self.assertTrue(capabilities["request.read"])
+        self.assertTrue(capabilities["workspace.open"])
+        self.assertTrue(capabilities["workspace.write"])
+        self.assertTrue(capabilities["workspace.delete"])
 
     def test_shell_execute_calls_generic_mcp_tool_and_preserves_original_uuid(self):
         command = "Get-Location | Select-Object -ExpandProperty Path"
@@ -130,6 +149,31 @@ class AirBridgeProviderTests(TestCase):
         self.assertEqual(response.request_id, self.request_id)
         self.assertTrue(response.success)
         self.assertEqual(response.result["stdout"], command)
+
+    def test_workspace_provider_generates_uuid_and_forwards_expected_version(self):
+        opened = self.provider.workspace_call("open", {"path": r"D:\\workspace", "mode": "ro"})
+        self.assertEqual(opened["request_state"], "completed")
+        self.assertRegex(opened["request_id"], r"^[0-9a-f-]{36}$")
+        self.assertEqual(opened["result"]["operation"], "open")
+        self.assertEqual(opened["result"]["workspace_id"], "11111111-1111-4111-8111-111111111111")
+        moved = self.provider.workspace_call(
+            "move",
+            {
+                "workspace_id": "11111111-1111-4111-8111-111111111111",
+                "source_relative_path": "old.brd",
+                "destination_relative_path": "new.brd",
+                "expected_version": "a" * 64,
+            },
+            request_id=self.request_id,
+        )
+        self.assertEqual(moved["request_id"], self.request_id)
+        self.assertEqual(moved["result"]["expected_version"], "a" * 64)
+
+    def test_workspace_provider_rejects_server_controlled_fields(self):
+        with self.assertRaises(ValueError):
+            self.provider.workspace_call("open", {"path": r"D:\\workspace", "owner_agent_id": "forged"})
+        with self.assertRaises(ValueError):
+            self.provider.workspace_call("open", {"path": r"D:\\workspace", "allowed_ops": ["delete"]})
 
     def test_accepted_and_unknown_states_remain_distinct(self):
         accepted = self.provider.shell_execute(

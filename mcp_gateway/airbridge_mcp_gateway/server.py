@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from mcp.server import MCPServer
@@ -28,7 +28,10 @@ def create_server(gateway: AirBridgeGateway | None = None) -> MCPServer:
             "It does not interpret EDA scripts or provide Capture/Allegro business APIs. "
             "Never resubmit an execution whose result is unconfirmed; query its request_id. "
             "RFS tools are read-only and require root_id plus relative_path; never supply "
-            "an absolute host path."
+            "an absolute host path. Workspace tools open an Agent-owned Host-B directory, "
+            "then address it only by workspace_id and relative paths. Never provide "
+            "owner_agent_id or allowed_ops. If a Workspace result is UNKNOWN, retry only "
+            "with the same request_id and identical operation arguments."
         ),
     )
 
@@ -189,6 +192,51 @@ def create_server(gateway: AirBridgeGateway | None = None) -> MCPServer:
         this tool does not create, write, or download any file.
         """
         return service.artifact_download_roots()
+
+    @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False))
+    def airbridge_workspace_open(path: Annotated[str, Field(min_length=1, max_length=32767)], mode: Literal["ro", "rw"] | None = None, request_id: UUID | None = None) -> dict[str, Any]:
+        """Open a Host-B directory as an Agent-owned Workspace; omitted mode is derived from Host-A scopes."""
+        return service.workspace_open(path=path, mode=mode, request_id=str(request_id) if request_id else None)
+
+    @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=False))
+    def airbridge_workspace_close(workspace_id: UUID, request_id: UUID | None = None) -> dict[str, Any]:
+        """Close an Agent-owned Workspace."""
+        return service.workspace_close(workspace_id=str(workspace_id), request_id=str(request_id) if request_id else None)
+
+    @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+    def airbridge_workspace_stat(workspace_id: UUID, relative_path: Annotated[str, Field(max_length=2048)] = "", request_id: UUID | None = None) -> dict[str, Any]:
+        """Read Workspace path metadata; requires fs.read."""
+        return service.workspace_stat(workspace_id=str(workspace_id), relative_path=relative_path, request_id=str(request_id) if request_id else None)
+
+    @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+    def airbridge_workspace_list(workspace_id: UUID, relative_path: Annotated[str, Field(max_length=2048)] = "", cursor: Annotated[str | None, Field(max_length=4096)] = None, limit: Annotated[int, Field(strict=True, ge=1, le=1000)] = 100, request_id: UUID | None = None) -> dict[str, Any]:
+        """List one bounded Workspace directory page; requires fs.read."""
+        return service.workspace_list(workspace_id=str(workspace_id), relative_path=relative_path, cursor=cursor, limit=limit, request_id=str(request_id) if request_id else None)
+
+    @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+    def airbridge_workspace_read(workspace_id: UUID, relative_path: Annotated[str, Field(min_length=1, max_length=2048)], offset: Annotated[int, Field(strict=True, ge=0)] = 0, length: Annotated[int, Field(strict=True, ge=0, le=40960)] = 40960, request_id: UUID | None = None) -> dict[str, Any]:
+        """Read at most 40 KiB from a Workspace file; requires fs.read."""
+        return service.workspace_read(workspace_id=str(workspace_id), relative_path=relative_path, offset=offset, length=length, request_id=str(request_id) if request_id else None)
+
+    @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=False))
+    def airbridge_workspace_write(workspace_id: UUID, relative_path: Annotated[str, Field(min_length=1, max_length=2048)], content_base64: Annotated[str, Field(max_length=54616)], mode: Literal["create", "overwrite", "append"] = "create", expected_version: Annotated[str | None, Field(pattern=r"^[0-9a-fA-F]{64}$")] = None, request_id: UUID | None = None) -> dict[str, Any]:
+        """Write at most 40 KiB of base64 content; requires fs.write. expected_version is an optional SHA-256 compare-and-swap guard."""
+        return service.workspace_write(workspace_id=str(workspace_id), relative_path=relative_path, content_base64=content_base64, mode=mode, expected_version=expected_version, request_id=str(request_id) if request_id else None)
+
+    @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=False))
+    def airbridge_workspace_mkdir(workspace_id: UUID, relative_path: Annotated[str, Field(min_length=1, max_length=2048)], parents: bool = False, request_id: UUID | None = None) -> dict[str, Any]:
+        """Create a Workspace-relative directory; requires fs.write."""
+        return service.workspace_mkdir(workspace_id=str(workspace_id), relative_path=relative_path, parents=parents, request_id=str(request_id) if request_id else None)
+
+    @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=False))
+    def airbridge_workspace_move(workspace_id: UUID, source_relative_path: Annotated[str, Field(min_length=1, max_length=2048)], destination_relative_path: Annotated[str, Field(min_length=1, max_length=2048)], expected_version: Annotated[str | None, Field(pattern=r"^[0-9a-fA-F]{64}$")] = None, request_id: UUID | None = None) -> dict[str, Any]:
+        """Move a Workspace-relative path; requires fs.move."""
+        return service.workspace_move(workspace_id=str(workspace_id), source_relative_path=source_relative_path, destination_relative_path=destination_relative_path, expected_version=expected_version, request_id=str(request_id) if request_id else None)
+
+    @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=False))
+    def airbridge_workspace_delete(workspace_id: UUID, relative_path: Annotated[str, Field(min_length=1, max_length=2048)], request_id: UUID | None = None) -> dict[str, Any]:
+        """Delete one non-recursive Workspace-relative path; requires fs.delete."""
+        return service.workspace_delete(workspace_id=str(workspace_id), relative_path=relative_path, request_id=str(request_id) if request_id else None)
 
     return server
 

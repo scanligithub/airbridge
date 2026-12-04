@@ -143,6 +143,33 @@ class AirBridgeHttpClient:
             "GET", "/api/v1/artifact-staging/roots/download"
         )
 
+    def workspace_open(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request_json("POST", "/api/v1/workspace/open", payload=payload)
+
+    def workspace_close(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request_json("POST", "/api/v1/workspace/close", payload=payload)
+
+    def workspace_stat(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request_json("POST", "/api/v1/workspace/stat", payload=payload)
+
+    def workspace_list(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request_json("POST", "/api/v1/workspace/list", payload=payload)
+
+    def workspace_read(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request_json("POST", "/api/v1/workspace/read", payload=payload)
+
+    def workspace_write(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request_json("POST", "/api/v1/workspace/write", payload=payload)
+
+    def workspace_mkdir(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request_json("POST", "/api/v1/workspace/mkdir", payload=payload)
+
+    def workspace_move(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request_json("POST", "/api/v1/workspace/move", payload=payload)
+
+    def workspace_delete(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request_json("POST", "/api/v1/workspace/delete", payload=payload)
+
     def get_request_status(self, request_id: str) -> dict[str, Any]:
         encoded_id = quote(request_id, safe="")
         return self.request_json("GET", f"/api/v1/requests/{encoded_id}")

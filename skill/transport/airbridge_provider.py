@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import re
+import uuid
 from typing import Any, Mapping, Optional, Sequence
 
 from .contract import (
@@ -132,6 +133,7 @@ class AirBridgeProvider:
         return [
             Capability("shell.execute", "airbridge_shell_execute" in self._client.tool_names),
             Capability("request.read", "airbridge_request_status" in self._client.tool_names),
+            *[Capability("workspace." + operation, "airbridge_workspace_" + operation in self._client.tool_names) for operation in ("open", "close", "stat", "list", "read", "write", "mkdir", "move", "delete")],
         ]
 
     @staticmethod
@@ -275,6 +277,64 @@ class AirBridgeProvider:
                 contract_version=LEGACY_CONTRACT_VERSION,
             )
         return self._convert(payload, request_id)
+
+    def workspace_call(
+        self,
+        operation: str,
+        arguments: Optional[Mapping[str, Any]] = None,
+        request_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Call one generic Agent-owned Workspace tool without exposing Host-A identity fields.
+
+        An omitted request_id is generated here. If the result is UNKNOWN, callers
+        must replay the same operation and arguments with the returned request_id.
+        """
+        self._ensure_open()
+        tool_name = {
+            "open": "airbridge_workspace_open",
+            "close": "airbridge_workspace_close",
+            "stat": "airbridge_workspace_stat",
+            "list": "airbridge_workspace_list",
+            "read": "airbridge_workspace_read",
+            "write": "airbridge_workspace_write",
+            "mkdir": "airbridge_workspace_mkdir",
+            "move": "airbridge_workspace_move",
+            "delete": "airbridge_workspace_delete",
+        }.get(operation)
+        if tool_name is None:
+            raise ValueError("unsupported Workspace operation")
+        if arguments is not None and not isinstance(arguments, Mapping):
+            raise TypeError("arguments must be a mapping or None")
+        payload = dict(arguments or {})
+        forbidden = {"owner_agent_id", "allowed_ops", "request_id"} & set(payload)
+        if forbidden:
+            raise ValueError("Workspace identity and request_id are controlled by the Provider")
+        canonical_id = normalize_request_id(request_id or str(uuid.uuid4()))
+        payload["request_id"] = canonical_id
+        try:
+            result = self._client.call_tool(
+                tool_name, payload, timeout_seconds=self.timeout_seconds
+            )
+        except McpStdioError as exc:
+            return {
+                "success": False, "state": "unknown", "request_state": "unknown",
+                "request_id": canonical_id,
+                "error": {
+                    "code": "MCP_RESPONSE_UNCONFIRMED", "message": str(exc),
+                    "next_step": "Retry the same Workspace operation with this request_id and identical arguments; do not generate a new UUID.",
+                },
+            }
+        response_id = result.get("request_id")
+        if response_id is not None and normalize_request_id(str(response_id)) != canonical_id:
+            raise AirBridgeProviderError("Workspace response request_id did not match")
+        result.setdefault("request_id", canonical_id)
+        if result.get("request_state", result.get("state")) == "unknown":
+            error = result.get("error")
+            if not isinstance(error, dict):
+                error = {}
+                result["error"] = error
+            error.setdefault("next_step", "Retry the same Workspace operation with this request_id and identical arguments; do not generate a new UUID.")
+        return result
 
     def close(self) -> None:
         if self._closed:
