@@ -1968,13 +1968,27 @@ class CorrelatedRequestHTTPTests(unittest.TestCase):
     def test_workspace_close_tombstone_replay_and_closed_operations(self):
         token = self._workspace_token("workspace-lifecycle", ["fs.workspace.open", "fs.read", "fs.write"])
         workspace_id = str(uuid.uuid4())
-        self.security.bind_workspace_owner(workspace_id, "workspace-lifecycle")
+        open_id = str(uuid.uuid4())
+        open_payload = {"request_id": open_id, "path": "project", "mode": "rw"}
+        self.worker.rfs_responses = [self._workspace_open_result(workspace_id, "rw")]
+        status, body = self._request_json("POST", "/api/v1/workspace/open", open_payload, token=token)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.security.get_workspace_owner(workspace_id)["status"], "active")
+
         close_id = str(uuid.uuid4())
         close_payload = {"request_id": close_id, "workspace_id": workspace_id}
-        self.worker.rfs_responses = [{"request_state": "completed", "success": True, "result": {"already_closed": False}}]
+        self.worker.rfs_responses = [
+            {"request_id": close_id, "request_state": "unknown", "success": False, "error": {"code": "RFS_OUTCOME_UNKNOWN"}},
+            {"request_id": close_id, "request_state": "completed", "success": True, "result": {"already_closed": True}},
+        ]
+        status, body = self._request_json("POST", "/api/v1/workspace/close", close_payload, token=token)
+        self.assertEqual(status, 503, body)
+        self.assertEqual(self.security.get_workspace_owner(workspace_id)["status"], "active")
         status, body = self._request_json("POST", "/api/v1/workspace/close", close_payload, token=token)
         self.assertEqual(status, 200, body)
+        self.assertTrue(body["result"]["already_closed"])
         self.assertEqual(self.security.get_workspace_owner(workspace_id)["status"], "closed")
+
         for path, fields in (
             ("/api/v1/workspace/stat", {}),
             ("/api/v1/workspace/read", {}),
@@ -1984,15 +1998,13 @@ class CorrelatedRequestHTTPTests(unittest.TestCase):
             status, body = self._request_json("POST", path, {"request_id": str(uuid.uuid4()), "workspace_id": workspace_id, **fields}, token=token)
             self.assertEqual(status, 404, (path, body))
             self.assertEqual(len(self.worker.rfs_requests), before)
+
+        # Same-owner close replay remains accepted after the local tombstone is closed.
         status, body = self._request_json("POST", "/api/v1/workspace/close", close_payload, token=token)
         self.assertEqual(status, 200, body)
         self.assertEqual(self.security.get_workspace_owner(workspace_id)["status"], "closed")
-        open_id = str(uuid.uuid4())
-        open_payload = {"request_id": open_id, "path": "project", "mode": "rw"}
-        self.worker.rfs_responses = [self._workspace_open_result(workspace_id, "rw")]
-        status, body = self._request_json("POST", "/api/v1/workspace/open", open_payload, token=token)
-        self.assertEqual(status, 200, body)
-        self.assertEqual(self.security.get_workspace_owner(workspace_id)["status"], "closed")
+
+        # Replaying the original successful open request must not reactivate the tombstone.
         status, body = self._request_json("POST", "/api/v1/workspace/open", open_payload, token=token)
         self.assertEqual(status, 200, body)
         self.assertEqual(self.security.get_workspace_owner(workspace_id)["status"], "closed")
