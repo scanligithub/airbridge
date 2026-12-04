@@ -11,10 +11,14 @@ import base64
 import ctypes
 import hashlib
 import json
+import math
 import ntpath
 import os
 import re
 import stat as stat_module
+import sys
+import threading
+import time
 import uuid
 import hmac
 from contextlib import contextmanager
@@ -1334,8 +1338,13 @@ class _WindowsPathAccess:
 class RFSService:
     """Root-aware RFS primitives. No remote Root Registry mutation is provided."""
 
-    def __init__(self, registry: Optional[RootRegistry] = None):
+    def __init__(
+        self,
+        registry: Optional[RootRegistry] = None,
+        forbidden_final_roots: Sequence[str] = (),
+    ):
         self.registry = registry if registry is not None else RootRegistry.from_machine_registry()
+        self.forbidden_final_roots = tuple(forbidden_final_roots)
 
     def _root_and_access(self, root_id: Any, operation: str) -> RootConfig:
         root = self.registry.get(root_id)
@@ -1353,7 +1362,7 @@ class RFSService:
             if operation not in RFS_OPERATIONS:
                 raise RFSException("UNSUPPORTED_OPERATION", f"unsupported RFS operation: {operation}")
             root = self._root_and_access(arguments.get("root_id"), operation)
-            access = _WindowsPathAccess(root)
+            access = _WindowsPathAccess(root, forbidden_final_roots=self.forbidden_final_roots)
             relative_path = arguments.get("relative_path", "")
             if operation == "stat":
                 return access.stat(relative_path)
@@ -1511,6 +1520,706 @@ def dispatch_brokered_rfs_request(
         return response("unknown", False, error={
             "code": "BROKER_STORAGE_ERROR",
             "message": "durable request status could not be confirmed; operation outcome is unknown",
+        })
+
+    disposition = outcome.get("disposition")
+    if disposition == "conflict":
+        return response("failed", False, error=outcome.get("error") or {
+            "code": "REQUEST_ID_CONFLICT", "message": "request_id payload conflict"
+        })
+    if disposition == "capacity_rejected":
+        return response("failed", False, error=outcome.get("error"))
+    if disposition == "in_progress":
+        return response("running", True, result=None)
+
+    state = outcome.get("state")
+    result = outcome.get("result") or {}
+    if state == "unknown" or result.get("request_state") == "unknown":
+        request_state = "unknown"
+    elif state == "failed" or result.get("success") is False:
+        request_state = "failed"
+    else:
+        request_state = "completed"
+    return response(
+        request_state,
+        result.get("success", request_state == "completed"),
+        result=result,
+        **({"error": result["error"]} if result.get("error") else {}),
+    )
+
+
+# Dynamic Agent-Selected Workspace support.
+WORKSPACE_OPERATIONS = frozenset({
+    "workspace_open", "workspace_close",
+    "workspace_stat", "workspace_list", "workspace_read",
+    "workspace_write", "workspace_mkdir", "workspace_move",
+    "workspace_delete",
+})
+WORKSPACE_MAX_PER_AGENT = 16
+WORKSPACE_IDLE_TTL_SECONDS = 8 * 60 * 60
+WORKSPACE_CLOSED_TOMBSTONE_SECONDS = 10 * 60
+WORKSPACE_OWNER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,63}$")
+_WORKSPACE_READ_OPS = ("stat", "list", "read")
+_WORKSPACE_WRITE_OPS = tuple(sorted(RFS_OPERATIONS))
+
+
+def _canonical_workspace_protected_roots(paths: Iterable[str]) -> Tuple[str, ...]:
+    """Resolve existing protected directories to handle-derived final paths.
+
+    Non-existent protected children are retained as normalized lexical paths so
+    their future creation cannot silently make the protection list disappear.
+    Existing reparse-point protected directories fail closed because their
+    redirection cannot be safely represented by a simple path comparison.
+    """
+    if os.name != "nt":
+        raise RFSException(
+            "PLATFORM_UNSUPPORTED",
+            "dynamic Workspace path protection requires Windows",
+        )
+    resolved = set()
+    for raw_path in paths:
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            continue
+        path = ntpath.normpath(os.path.expandvars(raw_path.strip()))
+        drive, _tail = ntpath.splitdrive(path)
+        if not ntpath.isabs(path) or not re.fullmatch(r"[A-Za-z]:", drive):
+            # Workspace roots are local-drive-only. A non-local protected
+            # profile path cannot overlap a permitted local fixed-drive root.
+            continue
+        if os.path.exists(path):
+            handle = None
+            try:
+                handle = _WindowsPathAccess._open_handle(
+                    path, FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS
+                )
+                info = _WindowsPathAccess._info(handle)
+                if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise RFSException(
+                        "WORKSPACE_PROTECTION_UNAVAILABLE",
+                        "a protected directory resolves through a reparse point",
+                    )
+                if not info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY:
+                    path = ntpath.dirname(path)
+                    if not path:
+                        raise RFSException(
+                            "WORKSPACE_PROTECTION_UNAVAILABLE",
+                            "a protected path has no verifiable parent directory",
+                        )
+                    _WindowsPathAccess._close(handle)
+                    handle = _WindowsPathAccess._open_handle(
+                        path, FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS
+                    )
+                    info = _WindowsPathAccess._info(handle)
+                    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT:
+                        raise RFSException(
+                            "WORKSPACE_PROTECTION_UNAVAILABLE",
+                            "a protected parent directory is a reparse point",
+                        )
+                final_path = _WindowsPathAccess._final_path(handle)
+            except RFSException as exc:
+                # Some protected Windows profile/system directories deny
+                # enumeration to a non-elevated AirBridge process. Retain the
+                # canonical lexical boundary; a target traversing a reparse
+                # point is independently rejected by _root_chain().
+                if exc.code == "ACCESS_DENIED":
+                    resolved.add(ntpath.normcase(ntpath.normpath(path)))
+                    continue
+                raise
+            except Exception as exc:
+                raise RFSException(
+                    "WORKSPACE_PROTECTION_UNAVAILABLE",
+                    "a protected directory could not be canonicalized",
+                ) from exc
+            finally:
+                if handle is not None:
+                    _WindowsPathAccess._close(handle)
+            resolved.add(ntpath.normcase(ntpath.normpath(final_path)))
+        else:
+            resolved.add(ntpath.normcase(path))
+    return tuple(sorted(resolved))
+
+
+def get_workspace_protected_roots() -> Tuple[str, ...]:
+    """Discover machine-wide Windows directories that dynamic Workspaces must deny.
+
+    The ProfileList is read so sensitive subdirectories belonging to other local
+    users are protected too. If that security inventory cannot be read, opening
+    a dynamic Workspace fails closed.
+    """
+    if os.name != "nt":
+        raise RFSException(
+            "PLATFORM_UNSUPPORTED",
+            "dynamic Workspace path protection requires Windows",
+        )
+
+    candidates: set[str] = set()
+
+    def add(path: Optional[str]) -> None:
+        if isinstance(path, str) and path.strip():
+            candidates.add(ntpath.normpath(os.path.expandvars(path.strip())))
+
+    def query_directory(api_name: str) -> str:
+        api = getattr(_KERNEL32, api_name, None)
+        if api is None:
+            raise RFSException(
+                "WORKSPACE_PROTECTION_UNAVAILABLE",
+                f"Windows API {api_name} is unavailable",
+            )
+        buffer = ctypes.create_unicode_buffer(32768)
+        length = api(buffer, len(buffer))
+        if not length or length >= len(buffer):
+            raise RFSException(
+                "WORKSPACE_PROTECTION_UNAVAILABLE",
+                f"Windows API {api_name} could not identify a protected directory",
+            )
+        return buffer.value
+
+    add(query_directory("GetWindowsDirectoryW"))
+    add(query_directory("GetSystemDirectoryW"))
+    for variable in ("WINDIR", "SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData"):
+        add(os.environ.get(variable))
+
+    # Include each local profile, not only the account running AirBridge.
+    profile_paths = set()
+    try:
+        import winreg
+        access = winreg.KEY_READ | getattr(winreg, "KEY_WOW64_64KEY", 0)
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList",
+            0,
+            access,
+        ) as profile_list:
+            profile_count = winreg.QueryInfoKey(profile_list)[0]
+            for index in range(profile_count):
+                sid = winreg.EnumKey(profile_list, index)
+                try:
+                    with winreg.OpenKey(profile_list, sid, 0, access) as profile_key:
+                        profile_path, _value_type = winreg.QueryValueEx(
+                            profile_key, "ProfileImagePath"
+                        )
+                except FileNotFoundError:
+                    continue
+                if not isinstance(profile_path, str) or not profile_path.strip():
+                    continue
+                profile = ntpath.normpath(os.path.expandvars(profile_path.strip()))
+                profile_drive, _profile_tail = ntpath.splitdrive(profile)
+                if not ntpath.isabs(profile) or not re.fullmatch(r"[A-Za-z]:", profile_drive):
+                    # Roaming/UNC profiles are not candidates for a local fixed
+                    # drive Workspace, but the current local profile is added
+                    # separately below.
+                    continue
+                profile_paths.add(profile)
+    except Exception as exc:
+        raise RFSException(
+            "WORKSPACE_PROTECTION_UNAVAILABLE",
+            "the Windows local-user ProfileList could not be read",
+        ) from exc
+
+    current_profile = os.environ.get("USERPROFILE")
+    if current_profile:
+        profile_paths.add(ntpath.normpath(os.path.expandvars(current_profile)))
+    public_profile = os.environ.get("PUBLIC")
+    if public_profile:
+        profile_paths.add(ntpath.normpath(os.path.expandvars(public_profile)))
+
+    for profile in profile_paths:
+        add(ntpath.join(profile, "AppData"))
+        for name in (".gemini", ".ssh", ".aws", ".kube", ".gnupg", ".config"):
+            add(ntpath.join(profile, name))
+
+    # Explicitly protect the current user's application data even when its
+    # ProfileList entry is incomplete or redirected.
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    roaming_app_data = os.environ.get("APPDATA")
+    user_profile = os.environ.get("USERPROFILE")
+    if local_app_data:
+        add(ntpath.join(local_app_data, "AirBridge"))
+    if roaming_app_data:
+        add(ntpath.join(roaming_app_data, "AirBridge"))
+    if user_profile:
+        add(ntpath.join(user_profile, "AppData"))
+
+    # Protect the running executable and source installation directory.
+    executable_dir = ntpath.dirname(os.path.abspath(sys.executable))
+    source_dir = ntpath.dirname(os.path.abspath(__file__))
+    add(executable_dir)
+    add(source_dir)
+    frozen_root = getattr(sys, "_MEIPASS", None)
+    if isinstance(frozen_root, str):
+        add(frozen_root)
+
+    # Recycle Bin and volume metadata are reserved on every mounted volume.
+    get_logical_drives = getattr(_KERNEL32, "GetLogicalDrives", None)
+    if get_logical_drives is None:
+        raise RFSException(
+            "WORKSPACE_PROTECTION_UNAVAILABLE",
+            "Windows logical drive inventory is unavailable",
+        )
+    get_logical_drives.restype = ctypes.c_uint32
+    drive_mask = int(get_logical_drives())
+    for index, letter in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
+        if drive_mask & (1 << index):
+            drive_root = f"{letter}:\\"
+            add(ntpath.join(drive_root, "$Recycle.Bin"))
+            add(ntpath.join(drive_root, "System Volume Information"))
+
+    return _canonical_workspace_protected_roots(candidates)
+
+
+@dataclass
+class _WorkspaceRecord:
+    workspace_id: str
+    owner_agent_id: str
+    root: RootConfig
+    mode: str
+    forbidden_final_roots: Tuple[str, ...]
+    created_at: float
+    last_accessed_at: float
+    active_operations: int = 0
+    closing: bool = False
+    closed: bool = False
+
+
+class WorkspaceRegistry:
+    """Thread-safe, in-memory registry for Agent-owned dynamic Workspaces."""
+
+    def __init__(
+        self,
+        *,
+        protected_roots_provider=None,
+        path_access_factory=None,
+        max_workspaces_per_agent: int = WORKSPACE_MAX_PER_AGENT,
+        idle_ttl_seconds: float = WORKSPACE_IDLE_TTL_SECONDS,
+        clock=None,
+    ):
+        if (
+            isinstance(max_workspaces_per_agent, bool)
+            or not isinstance(max_workspaces_per_agent, int)
+            or max_workspaces_per_agent < 1
+        ):
+            raise ValueError("max_workspaces_per_agent must be a positive integer")
+        if (
+            isinstance(idle_ttl_seconds, bool)
+            or not isinstance(idle_ttl_seconds, (int, float))
+            or not math.isfinite(float(idle_ttl_seconds))
+            or idle_ttl_seconds <= 0
+        ):
+            raise ValueError("idle_ttl_seconds must be a finite positive number")
+        self._condition = threading.Condition(threading.RLock())
+        self._records: Dict[str, _WorkspaceRecord] = {}
+        self._closed_owners: Dict[str, Tuple[str, float]] = {}
+        self._protected_roots_provider = protected_roots_provider or get_workspace_protected_roots
+        self._path_access_factory = path_access_factory or _WindowsPathAccess
+        self.max_workspaces_per_agent = max_workspaces_per_agent
+        self.idle_ttl_seconds = float(idle_ttl_seconds)
+        self._clock = clock or time.monotonic
+
+    @staticmethod
+    def _owner_id(value: Any) -> str:
+        if not isinstance(value, str):
+            raise RFSException("INVALID_OWNER", "owner_agent_id must be a string")
+        normalized = value.strip().lower()
+        if not WORKSPACE_OWNER_RE.fullmatch(normalized):
+            raise RFSException("INVALID_OWNER", "owner_agent_id has an invalid Agent ID format")
+        return normalized
+
+    def _mark_closed_locked(self, record: _WorkspaceRecord, now: float) -> None:
+        record.closed = True
+        record.closing = True
+        self._records.pop(record.workspace_id, None)
+        self._closed_owners[record.workspace_id] = (
+            record.owner_agent_id, now + WORKSPACE_CLOSED_TOMBSTONE_SECONDS
+        )
+
+    def _purge_expired_locked(self, now: float) -> None:
+        expired = [
+            record for record in self._records.values()
+            if record.active_operations == 0
+            and (record.closing or now - record.last_accessed_at >= self.idle_ttl_seconds)
+        ]
+        for record in expired:
+            self._mark_closed_locked(record, now)
+        for workspace_id, (_owner, expires_at) in list(self._closed_owners.items()):
+            if expires_at <= now:
+                self._closed_owners.pop(workspace_id, None)
+
+    def open(self, *, owner_agent_id: Any, path: Any, mode: Any = "rw") -> Dict[str, Any]:
+        owner = self._owner_id(owner_agent_id)
+        if mode not in ("ro", "rw"):
+            raise RFSException("INVALID_MODE", "mode must be 'ro' or 'rw'")
+        if not isinstance(path, str) or not path or path != path.strip():
+            raise RFSException(
+                "WORKSPACE_PATH_INVALID",
+                "path must be a non-empty canonical path without surrounding whitespace",
+            )
+
+        now = self._clock()
+        with self._condition:
+            self._purge_expired_locked(now)
+            current_count = sum(
+                1 for item in self._records.values() if item.owner_agent_id == owner
+            )
+            if current_count >= self.max_workspaces_per_agent:
+                raise RFSException(
+                    "WORKSPACE_LIMIT_REACHED",
+                    f"Agent {owner!r} already has the maximum active Workspace count",
+                )
+
+        allowed_ops = list(_WORKSPACE_READ_OPS if mode == "ro" else _WORKSPACE_WRITE_OPS)
+        workspace_id = str(uuid.uuid4())
+        try:
+            candidate = RootConfig.from_mapping({
+                "root_id": workspace_id,
+                "path": path,
+                "enabled": True,
+                "allowed_ops": allowed_ops,
+                "max_read_bytes": MAX_RFS_IO_BYTES,
+                "max_write_bytes": MAX_RFS_IO_BYTES,
+            })
+        except RFSException as exc:
+            if exc.code in ("ROOT_PATH_INVALID", "ROOT_REGISTRY_INVALID"):
+                raise RFSException(
+                    "WORKSPACE_PATH_INVALID",
+                    "requested Workspace path is not a valid canonical local directory path",
+                ) from exc
+            raise
+        try:
+            protected_roots = tuple(self._protected_roots_provider())
+            path_access = self._path_access_factory(
+                candidate, forbidden_final_roots=protected_roots
+            )
+            with path_access._root_chain() as (
+                _handles, _root_path, _root_handle, root_final, _root_volume
+            ):
+                canonical_path = root_final
+        except RFSException as exc:
+            if exc.code in ("RESERVED_PATH_DENIED",):
+                raise RFSException(
+                    "WORKSPACE_PATH_PROTECTED",
+                    "requested Workspace overlaps a protected system or security directory",
+                ) from exc
+            if exc.code in ("ROOT_PATH_INVALID", "ROOT_DRIVE_DENIED", "NOT_FOUND", "NOT_DIRECTORY"):
+                raise RFSException(
+                    "WORKSPACE_PATH_INVALID",
+                    "requested Workspace must be an existing local fixed-drive directory",
+                ) from exc
+            raise
+        except Exception as exc:
+            raise RFSException(
+                "WORKSPACE_PATH_INVALID",
+                "requested Workspace could not be safely validated",
+            ) from exc
+
+        root = RootConfig.from_mapping({
+            "root_id": workspace_id,
+            "path": canonical_path,
+            "enabled": True,
+            "allowed_ops": allowed_ops,
+            "max_read_bytes": MAX_RFS_IO_BYTES,
+            "max_write_bytes": MAX_RFS_IO_BYTES,
+        })
+        created = self._clock()
+        record = _WorkspaceRecord(
+            workspace_id=workspace_id,
+            owner_agent_id=owner,
+            root=root,
+            mode=mode,
+            forbidden_final_roots=protected_roots,
+            created_at=created,
+            last_accessed_at=created,
+        )
+        with self._condition:
+            self._purge_expired_locked(created)
+            current_count = sum(
+                1 for item in self._records.values() if item.owner_agent_id == owner
+            )
+            if current_count >= self.max_workspaces_per_agent:
+                raise RFSException(
+                    "WORKSPACE_LIMIT_REACHED",
+                    f"Agent {owner!r} already has the maximum active Workspace count",
+                )
+            self._records[workspace_id] = record
+            self._condition.notify_all()
+        return {
+            "success": True,
+            "workspace_id": workspace_id,
+            "mode": mode,
+            "allowed_ops": list(root.allowed_ops),
+            "max_read_bytes": root.max_read_bytes,
+            "max_write_bytes": root.max_write_bytes,
+        }
+
+    def _lookup_locked(self, workspace_id: Any) -> _WorkspaceRecord:
+        if not isinstance(workspace_id, str):
+            raise RFSException("WORKSPACE_NOT_FOUND", "Workspace was not found")
+        try:
+            normalized_id = str(uuid.UUID(workspace_id))
+        except (TypeError, ValueError, AttributeError) as exc:
+            raise RFSException("WORKSPACE_NOT_FOUND", "Workspace was not found") from exc
+        record = self._records.get(normalized_id)
+        if record is None or record.closed:
+            raise RFSException("WORKSPACE_NOT_FOUND", "Workspace was not found or has expired")
+        if self._clock() - record.last_accessed_at >= self.idle_ttl_seconds and record.active_operations == 0:
+            self._mark_closed_locked(record, self._clock())
+            raise RFSException("WORKSPACE_NOT_FOUND", "Workspace was not found or has expired")
+        return record
+
+    @contextmanager
+    def lease(self, workspace_id: Any, owner_agent_id: Any):
+        owner = self._owner_id(owner_agent_id)
+        with self._condition:
+            self._purge_expired_locked(self._clock())
+            record = self._lookup_locked(workspace_id)
+            if record.owner_agent_id != owner:
+                raise RFSException(
+                    "WORKSPACE_OWNERSHIP_DENIED",
+                    "Workspace belongs to a different Agent",
+                )
+            if record.closing:
+                raise RFSException("WORKSPACE_CLOSED", "Workspace is closing or closed")
+            record.active_operations += 1
+            record.last_accessed_at = self._clock()
+        try:
+            yield record
+        finally:
+            with self._condition:
+                record.active_operations = max(0, record.active_operations - 1)
+                record.last_accessed_at = self._clock()
+                self._condition.notify_all()
+
+    def close(self, *, workspace_id: Any, owner_agent_id: Any, timeout: float = 5.0) -> Dict[str, Any]:
+        owner = self._owner_id(owner_agent_id)
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(float(timeout))
+            or timeout < 0
+        ):
+            raise RFSException(
+                "INVALID_ARGUMENT",
+                "close timeout must be a finite non-negative number",
+            )
+        deadline = time.monotonic() + float(timeout)
+        try:
+            normalized_workspace_id = str(uuid.UUID(workspace_id))
+        except (TypeError, ValueError, AttributeError) as exc:
+            raise RFSException("WORKSPACE_NOT_FOUND", "Workspace was not found") from exc
+        with self._condition:
+            self._purge_expired_locked(self._clock())
+            record = self._records.get(normalized_workspace_id)
+            if record is None:
+                tombstone = self._closed_owners.get(normalized_workspace_id)
+                if tombstone and tombstone[0] == owner:
+                    return {
+                        "success": True,
+                        "workspace_id": normalized_workspace_id,
+                        "closed": True,
+                        "already_closed": True,
+                    }
+                if tombstone and tombstone[0] != owner:
+                    raise RFSException("WORKSPACE_OWNERSHIP_DENIED", "Workspace belongs to a different Agent")
+                raise RFSException("WORKSPACE_NOT_FOUND", "Workspace was not found")
+            if record.owner_agent_id != owner:
+                raise RFSException(
+                    "WORKSPACE_OWNERSHIP_DENIED",
+                    "Workspace belongs to a different Agent",
+                )
+            record.closing = True
+            while record.active_operations:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RFSException(
+                        "WORKSPACE_BUSY",
+                        "Workspace operations did not drain before close timeout",
+                    )
+                self._condition.wait(timeout=remaining)
+            self._mark_closed_locked(record, self._clock())
+            self._condition.notify_all()
+            return {"success": True, "workspace_id": record.workspace_id, "closed": True}
+
+    def clear_after_drain(self) -> bool:
+        """Drop all in-memory handles only after Worker/Broker execution has drained."""
+        with self._condition:
+            if any(record.active_operations for record in self._records.values()):
+                return False
+            for record in self._records.values():
+                record.closed = True
+                record.closing = True
+            self._records.clear()
+            self._closed_owners.clear()
+            self._condition.notify_all()
+            return True
+
+    def active_count(self, owner_agent_id: Optional[str] = None) -> int:
+        with self._condition:
+            self._purge_expired_locked(self._clock())
+            owner = self._owner_id(owner_agent_id) if owner_agent_id is not None else None
+            return sum(
+                1 for record in self._records.values()
+                if owner is None or record.owner_agent_id == owner
+            )
+
+
+class _WorkspaceSingleRootRegistry:
+    """Minimal RFS registry view exposing exactly one already-owned Workspace root."""
+
+    def __init__(self, root: RootConfig):
+        self._root = root
+
+    def get(self, root_id: Any) -> RootConfig:
+        if root_id != self._root.root_id:
+            raise RFSException("WORKSPACE_NOT_FOUND", "Workspace was not found")
+        return self._root
+
+
+class WorkspaceService:
+    """Owner-checked Workspace lifecycle and RFS operations."""
+
+    _RFS_OPERATION_MAP = {
+        "workspace_stat": "stat",
+        "workspace_list": "list",
+        "workspace_read": "read",
+        "workspace_write": "write",
+        "workspace_mkdir": "mkdir",
+        "workspace_move": "move",
+        "workspace_delete": "delete",
+    }
+
+    def __init__(self, registry: Optional[WorkspaceRegistry] = None):
+        self.registry = registry if registry is not None else WorkspaceRegistry()
+
+    def execute(self, operation: str, arguments: Mapping[str, Any]) -> Dict[str, Any]:
+        try:
+            if not isinstance(arguments, Mapping):
+                raise RFSException("INVALID_ARGUMENT", "Workspace arguments must be an object")
+            if operation == "workspace_open":
+                return self.registry.open(
+                    owner_agent_id=arguments.get("owner_agent_id"),
+                    path=arguments.get("path"),
+                    mode=arguments.get("mode", "rw"),
+                )
+            if operation == "workspace_close":
+                return self.registry.close(
+                    owner_agent_id=arguments.get("owner_agent_id"),
+                    workspace_id=arguments.get("workspace_id"),
+                )
+            mapped_operation = self._RFS_OPERATION_MAP.get(operation)
+            if mapped_operation is None:
+                raise RFSException("UNSUPPORTED_OPERATION", f"unsupported Workspace operation: {operation}")
+            workspace_id = arguments.get("workspace_id")
+            owner_agent_id = arguments.get("owner_agent_id")
+            with self.registry.lease(workspace_id, owner_agent_id) as record:
+                rfs_arguments = {
+                    key: value for key, value in arguments.items()
+                    if key not in ("workspace_id", "owner_agent_id")
+                }
+                rfs_arguments["root_id"] = record.root.root_id
+                if mapped_operation == "delete":
+                    # P2-03C Workspace deletion is intentionally non-recursive,
+                    # even though the lower-level legacy RFS primitive supports it.
+                    rfs_arguments["recursive"] = False
+                service = RFSService(
+                    _WorkspaceSingleRootRegistry(record.root),
+                    forbidden_final_roots=record.forbidden_final_roots,
+                )
+                result = service.execute(mapped_operation, rfs_arguments)
+                if result.get("success") is True:
+                    result["workspace_id"] = record.workspace_id
+                return result
+        except RFSException as exc:
+            return {"success": False, "error": exc.as_error()}
+        except Exception:
+            return {
+                "success": False,
+                "request_state": "unknown",
+                "error": {
+                    "code": "WORKSPACE_INTERNAL_ERROR",
+                    "message": "unexpected Workspace failure; operation outcome is unknown",
+                },
+            }
+
+
+def dispatch_brokered_workspace_request(
+    request: Mapping[str, Any], service: WorkspaceService, broker: Any
+) -> Dict[str, Any]:
+    """Broker one logical Workspace operation using the existing durable UUID contract."""
+    transport_id = request.get("req_id", 0)
+    operation = request.get("rfs_action")
+    request_id = request.get("request_id")
+
+    def response(state: str, success: bool, **fields: Any) -> Dict[str, Any]:
+        result = {
+            "req_id": transport_id,
+            "action": "rfs",
+            "rfs_action": operation,
+            "request_id": request_id,
+            "request_state": state,
+            "success": success,
+        }
+        result.update(fields)
+        return result
+
+    if not isinstance(operation, str) or operation not in WORKSPACE_OPERATIONS:
+        return response("failed", False, error={
+            "code": "UNSUPPORTED_OPERATION",
+            "message": "rfs_action must be a supported workspace operation",
+        })
+    try:
+        normalized_id = str(uuid.UUID(request_id))
+    except (ValueError, TypeError, AttributeError):
+        return response("failed", False, error={
+            "code": "INVALID_REQUEST_ID",
+            "message": "request_id must be a UUID string",
+        })
+
+    allowed_arguments = {
+        "workspace_open": {"owner_agent_id", "path", "mode"},
+        "workspace_close": {"owner_agent_id", "workspace_id"},
+        "workspace_stat": {"owner_agent_id", "workspace_id", "relative_path"},
+        "workspace_list": {"owner_agent_id", "workspace_id", "relative_path", "cursor", "limit"},
+        "workspace_read": {"owner_agent_id", "workspace_id", "relative_path", "offset", "length"},
+        "workspace_write": {
+            "owner_agent_id", "workspace_id", "relative_path",
+            "content_base64", "mode", "expected_version",
+        },
+        "workspace_mkdir": {"owner_agent_id", "workspace_id", "relative_path", "parents"},
+        "workspace_move": {
+            "owner_agent_id", "workspace_id", "source_relative_path",
+            "destination_relative_path", "expected_version",
+        },
+        "workspace_delete": {"owner_agent_id", "workspace_id", "relative_path"},
+    }[operation]
+    envelope_fields = {"action", "req_id", "request_id", "rfs_action", "timeout"}
+    unexpected = set(request.keys()) - allowed_arguments - envelope_fields
+    if unexpected:
+        return response("failed", False, error={
+            "code": "UNEXPECTED_ARGUMENT",
+            "message": "unexpected Workspace request fields: " + ", ".join(sorted(map(str, unexpected))),
+        })
+    payload = {key: request[key] for key in sorted(allowed_arguments) if key in request}
+    defaults = {
+        "workspace_open": {"mode": "rw"},
+        "workspace_stat": {"relative_path": ""},
+        "workspace_list": {"relative_path": "", "cursor": None, "limit": DEFAULT_PAGE_SIZE},
+        "workspace_read": {"relative_path": "", "offset": 0, "length": None},
+        "workspace_write": {"mode": "create", "expected_version": None},
+        "workspace_mkdir": {"parents": False},
+        "workspace_move": {"expected_version": None},
+    }.get(operation, {})
+    for key, value in defaults.items():
+        payload.setdefault(key, value)
+    try:
+        outcome = broker.execute(
+            normalized_id,
+            f"workspace.{operation}",
+            payload,
+            lambda: service.execute(operation, payload),
+        )
+    except Exception:
+        return response("unknown", False, error={
+            "code": "BROKER_STORAGE_ERROR",
+            "message": "durable Workspace request status could not be confirmed",
         })
 
     disposition = outcome.get("disposition")

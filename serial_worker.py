@@ -24,7 +24,15 @@ from eda_engine import CadenceVersionManager, EDAExecutor
 from fs_engine import FSEngine
 from protocol import ABFPFrame, FrameParser, FrameType, MAX_PAYLOAD_LEN
 from request_broker import RequestBroker
-from rfs_engine import RFSException, RFSService, dispatch_brokered_rfs_request
+from rfs_engine import (
+    RFSException,
+    RFSService,
+    WorkspaceRegistry,
+    WorkspaceService,
+    WORKSPACE_OPERATIONS,
+    dispatch_brokered_rfs_request,
+    dispatch_brokered_workspace_request,
+)
 from request_tracker import (
     RequestTracker,
     RequestTrackerError,
@@ -148,6 +156,12 @@ class SerialWorker(threading.Thread):
     # B-side durable request admission / deduplication. The Broker remains
     # engine-agnostic; actual execution is resolved through runtime profiles.
     self.request_broker = RequestBroker()
+
+    # Dynamic Agent-Selected Workspaces are process-local Host B state.
+    # The protected-path inventory is collected on workspace_open, not at
+    # startup, so a missing/invalid security inventory fails closed per request.
+    self.workspace_registry = WorkspaceRegistry()
+    self.workspace_service = WorkspaceService(self.workspace_registry)
 
     # Runtime Session protocol negotiation state. This is transport-level
     # capability discovery only; it does not create or manage Runtime Sessions.
@@ -455,10 +469,14 @@ class SerialWorker(threading.Thread):
     if not (started_event and started_event.is_set()):
       # Safe fallback for tests/callers that constructed but never started Thread.
       self._finalize_worker_resources()
-      return (
+      worker_stopped = (
           getattr(self, "ser", None) is None
           and getattr(self, "_resource_finalize_error", None) is None
       )
+      if not worker_stopped:
+        return False
+      remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+      return self._clear_workspace_registry_after_broker_drain(remaining)
     if threading.current_thread() is self:
       return False
     # Only retry here when the thread had already exited before this stop()
@@ -472,11 +490,34 @@ class SerialWorker(threading.Thread):
         or getattr(self, "_resource_finalize_error", None) is not None
     ):
       self._finalize_worker_resources()
-    return (
+    worker_stopped = (
         not self.is_alive()
         and getattr(self, "ser", None) is None
         and getattr(self, "_resource_finalize_error", None) is None
     )
+    if not worker_stopped:
+      return False
+    remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+    return self._clear_workspace_registry_after_broker_drain(remaining)
+
+  def _clear_workspace_registry_after_broker_drain(self, timeout: Optional[float]) -> bool:
+    """Clear ephemeral Workspaces after Worker work and Broker executions drain."""
+    broker = getattr(self, "request_broker", None)
+    wait_for_idle = getattr(broker, "wait_for_idle", None)
+    if callable(wait_for_idle):
+      try:
+        if wait_for_idle(timeout=timeout) is not True:
+          return False
+      except Exception:
+        return False
+    registry = getattr(self, "workspace_registry", None)
+    clear = getattr(registry, "clear_after_drain", None)
+    if callable(clear):
+      try:
+        return clear() is True
+      except Exception:
+        return False
+    return True
 
   def _finalize_worker_resources(self) -> None:
     """Release resources from run() finally, or locally if the Thread never started."""
@@ -2505,13 +2546,27 @@ class SerialWorker(threading.Thread):
     # The root-aware RFS path is isolated from legacy absolute-path FSEngine.
     if req_obj.get("action") == "rfs":
       try:
-        service = getattr(self, "rfs_service", None)
-        if service is None:
-          service = RFSService()
-          self.rfs_service = service
-        result = dispatch_brokered_rfs_request(
-            req_obj, service, self.request_broker
-        )
+        rfs_action = req_obj.get("rfs_action")
+        if rfs_action in WORKSPACE_OPERATIONS:
+          service = getattr(self, "workspace_service", None)
+          if service is None:
+            registry = getattr(self, "workspace_registry", None)
+            if registry is None:
+              registry = WorkspaceRegistry()
+              self.workspace_registry = registry
+            service = WorkspaceService(registry)
+            self.workspace_service = service
+          result = dispatch_brokered_workspace_request(
+              req_obj, service, self.request_broker
+          )
+        else:
+          service = getattr(self, "rfs_service", None)
+          if service is None:
+            service = RFSService()
+            self.rfs_service = service
+          result = dispatch_brokered_rfs_request(
+              req_obj, service, self.request_broker
+          )
       except RFSException as exc:
         result = {
             "req_id": req_obj.get("req_id", 0),
