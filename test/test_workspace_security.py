@@ -81,6 +81,27 @@ class WorkspaceRegistryTests(unittest.TestCase):
             registry.open(owner_agent_id="antigravity", path=r"E:\workspace", mode="admin")
         self.assertEqual(mode_error.exception.code, "INVALID_MODE")
 
+    def test_ambiguous_outer_whitespace_path_is_rejected(self):
+        registry = self.make_registry()
+        with self.assertRaises(RFSException) as error:
+            registry.open(
+                owner_agent_id="antigravity",
+                path=r" E:\\workspace",
+            )
+        self.assertEqual(error.exception.code, "WORKSPACE_PATH_INVALID")
+
+    def test_close_rejects_non_finite_timeout(self):
+        registry = self.make_registry()
+        opened = registry.open(owner_agent_id="antigravity", path=r"E:\\workspace")
+        with self.assertRaises(RFSException) as error:
+            registry.close(
+                workspace_id=opened["workspace_id"],
+                owner_agent_id="antigravity",
+                timeout=float("nan"),
+            )
+        self.assertEqual(error.exception.code, "INVALID_ARGUMENT")
+        self.assertEqual(registry.active_count("antigravity"), 1)
+
     def test_protected_directory_and_its_parent_are_both_rejected(self):
         registry = self.make_registry(
             protected_roots_provider=lambda: (
@@ -274,10 +295,16 @@ class WindowsWorkspaceSecurityTests(unittest.TestCase):
             self.temp = tempfile.TemporaryDirectory(prefix="airbridge-workspace-", dir=base)
         except OSError as exc:
             self.skipTest(f"no writable non-profile test directory is available: {exc}")
+        try:
+            self.outside = tempfile.TemporaryDirectory(prefix="airbridge-workspace-outside-", dir=base)
+        except OSError as exc:
+            self.temp.cleanup()
+            self.skipTest(f"no writable outside test directory is available: {exc}")
         self.registry = WorkspaceRegistry()
 
     def tearDown(self):
         self.temp.cleanup()
+        self.outside.cleanup()
 
     def test_real_workspace_read_write_roundtrip_and_ro_mode_denial(self):
         opened = self.registry.open(
@@ -333,16 +360,19 @@ class WindowsWorkspaceSecurityTests(unittest.TestCase):
     def test_real_junction_workspace_root_is_denied(self):
         junction = os.path.join(self.temp.name, "junction")
         created = subprocess.run(
-            ["cmd.exe", "/c", "mklink", "/J", junction, self.temp.name],
+            ["cmd.exe", "/c", "mklink", "/J", junction, self.outside.name],
             capture_output=True,
             text=True,
             check=False,
         )
         if created.returncode != 0:
             self.skipTest("Junction creation is unavailable: " + created.stdout + created.stderr)
-        with self.assertRaises(RFSException) as error:
-            self.registry.open(owner_agent_id="antigravity", path=junction)
-        self.assertEqual(error.exception.code, "REPARSE_POINT_DENIED")
+        try:
+            with self.assertRaises(RFSException) as error:
+                self.registry.open(owner_agent_id="antigravity", path=junction)
+            self.assertEqual(error.exception.code, "REPARSE_POINT_DENIED")
+        finally:
+            os.rmdir(junction)
 
 
 class SerialWorkerWorkspaceIntegrationTests(unittest.TestCase):
