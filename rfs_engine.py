@@ -1797,7 +1797,11 @@ class WorkspaceRegistry:
         idle_ttl_seconds: float = WORKSPACE_IDLE_TTL_SECONDS,
         clock=None,
     ):
-        if isinstance(max_workspaces_per_agent, bool) or not isinstance(max_workspaces_per_agent, int) or max_workspaces_per_agent < 1:
+        if (
+            isinstance(max_workspaces_per_agent, bool)
+            or not isinstance(max_workspaces_per_agent, int)
+            or max_workspaces_per_agent < 1
+        ):
             raise ValueError("max_workspaces_per_agent must be a positive integer")
         if (
             isinstance(idle_ttl_seconds, bool)
@@ -2011,7 +2015,12 @@ class WorkspaceRegistry:
             if record is None:
                 tombstone = self._closed_owners.get(normalized_workspace_id)
                 if tombstone and tombstone[0] == owner:
-                    return {"success": True, "workspace_id": normalized_workspace_id, "closed": True, "already_closed": True}
+                    return {
+                        "success": True,
+                        "workspace_id": normalized_workspace_id,
+                        "closed": True,
+                        "already_closed": True,
+                    }
                 if tombstone and tombstone[0] != owner:
                     raise RFSException("WORKSPACE_OWNERSHIP_DENIED", "Workspace belongs to a different Agent")
                 raise RFSException("WORKSPACE_NOT_FOUND", "Workspace was not found")
@@ -2170,9 +2179,15 @@ def dispatch_brokered_workspace_request(
         "workspace_stat": {"owner_agent_id", "workspace_id", "relative_path"},
         "workspace_list": {"owner_agent_id", "workspace_id", "relative_path", "cursor", "limit"},
         "workspace_read": {"owner_agent_id", "workspace_id", "relative_path", "offset", "length"},
-        "workspace_write": {"owner_agent_id", "workspace_id", "relative_path", "content_base64", "mode", "expected_version"},
+        "workspace_write": {
+            "owner_agent_id", "workspace_id", "relative_path",
+            "content_base64", "mode", "expected_version",
+        },
         "workspace_mkdir": {"owner_agent_id", "workspace_id", "relative_path", "parents"},
-        "workspace_move": {"owner_agent_id", "workspace_id", "source_relative_path", "destination_relative_path", "expected_version"},
+        "workspace_move": {
+            "owner_agent_id", "workspace_id", "source_relative_path",
+            "destination_relative_path", "expected_version",
+        },
         "workspace_delete": {"owner_agent_id", "workspace_id", "relative_path", "recursive"},
     }[operation]
     envelope_fields = {"action", "req_id", "request_id", "rfs_action", "timeout"}
