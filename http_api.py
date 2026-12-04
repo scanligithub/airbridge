@@ -1104,9 +1104,10 @@ class AntigravityIPCServer:
             if mode == "rw" and not self._principal.allows("fs.write"):
               self._reply_json(403, {"success": False, "request_state": "not_submitted", "error": {"code": "AGENT_SCOPE_DENIED", "message": "rw Workspace requires fs.write"}}); return
           if operation == "workspace_read":
-            n = body.get("length")
-            if n is not None and (isinstance(n, bool) or not isinstance(n, int) or n < 0 or n > 40960):
-              self._reply_json(400, {"success": False, "request_state": "not_submitted", "error": {"code": "WORKSPACE_READ_LIMIT", "message": "length must be 0..40960"}}); return
+            n = body.get("length", 40960)
+            offset = body.get("offset", 0)
+            if isinstance(n, bool) or not isinstance(n, int) or n < 0 or n > 40960 or isinstance(offset, bool) or not isinstance(offset, int) or offset < 0 or offset > (2**63 - 1):
+              self._reply_json(400, {"success": False, "request_state": "not_submitted", "error": {"code": "WORKSPACE_READ_LIMIT", "message": "length must be 0..40960 and offset a non-negative integer"}}); return
           if operation == "workspace_write":
             import base64, binascii
             encoded = body.get("content_base64")
@@ -1120,7 +1121,7 @@ class AntigravityIPCServer:
               self._reply_json(400, {"success": False, "request_state": "not_submitted", "error": {"code": "WORKSPACE_WRITE_LIMIT", "message": "decoded content exceeds 40960 bytes"}}); return
           args = {k:v for k,v in body.items() if k != "request_id"}
           if operation == "workspace_open": args["mode"] = body.get("mode", "rw")
-          defaults = {"workspace_list":{"relative_path":"","cursor":None,"limit":100}, "workspace_read":{"relative_path":"","offset":0,"length":None}, "workspace_write":{"mode":"create","expected_version":None}, "workspace_mkdir":{"parents":False}, "workspace_move":{"expected_version":None}}
+          defaults = {"workspace_stat":{"relative_path":""}, "workspace_list":{"relative_path":"","cursor":None,"limit":100}, "workspace_read":{"relative_path":"","offset":0,"length":40960}, "workspace_write":{"mode":"create","expected_version":None}, "workspace_mkdir":{"parents":False}, "workspace_move":{"expected_version":None}}
           for k,v in defaults.get(operation, {}).items(): args.setdefault(k,v)
           canonical = json.dumps({"rfs_action":operation,"arguments":args},ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False).encode("utf-8")
           try:
