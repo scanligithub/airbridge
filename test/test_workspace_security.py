@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import unittest
 import uuid
+from unittest.mock import patch
 
 from request_broker import RequestBroker
 from rfs_engine import (
@@ -262,6 +263,60 @@ class WorkspaceRegistryTests(unittest.TestCase):
                 self.assertEqual(service.calls, 1)
             finally:
                 broker.close(timeout=3)
+
+    def test_workspace_delete_rejects_recursive_argument(self):
+        class NeverCalledService:
+            def execute(self, operation, arguments):
+                raise AssertionError("recursive deletion flag reached the dispatcher service")
+
+        with tempfile.TemporaryDirectory() as temp:
+            broker = RequestBroker(os.path.join(temp, "workspace-delete-broker.sqlite3"))
+            try:
+                result = dispatch_brokered_workspace_request({
+                    "action": "rfs",
+                    "rfs_action": "workspace_delete",
+                    "request_id": str(uuid.uuid4()),
+                    "req_id": 1,
+                    "owner_agent_id": "antigravity",
+                    "workspace_id": str(uuid.uuid4()),
+                    "relative_path": "folder",
+                    "recursive": True,
+                }, NeverCalledService(), broker)
+                self.assertEqual(result["request_state"], "failed")
+                self.assertEqual(result["error"]["code"], "UNEXPECTED_ARGUMENT")
+            finally:
+                broker.close(timeout=3)
+
+    def test_workspace_service_forces_delete_to_be_non_recursive(self):
+        registry = self.make_registry()
+        opened = registry.open(
+            owner_agent_id="antigravity",
+            path=r"E:\engineering\board",
+            mode="rw",
+        )
+        captured = {}
+
+        class CapturingRFSService:
+            def __init__(self, registry, forbidden_final_roots=()):
+                self.registry = registry
+                self.forbidden_final_roots = forbidden_final_roots
+
+            def execute(self, operation, arguments):
+                captured["operation"] = operation
+                captured["arguments"] = dict(arguments)
+                return {"success": True, "deleted": True}
+
+        service = WorkspaceService(registry)
+        with patch("rfs_engine.RFSService", CapturingRFSService):
+            result = service.execute("workspace_delete", {
+                "owner_agent_id": "antigravity",
+                "workspace_id": opened["workspace_id"],
+                "relative_path": "empty-folder",
+                "recursive": True,
+            })
+        self.assertTrue(result["success"])
+        self.assertEqual(captured["operation"], "delete")
+        self.assertIs(captured["arguments"]["recursive"], False)
 
     def test_dispatch_rejects_unexpected_absolute_path_fields(self):
         class NeverCalledService:
