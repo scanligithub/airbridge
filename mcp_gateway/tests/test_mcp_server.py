@@ -330,9 +330,10 @@ class McpServerRegistrationTests(unittest.TestCase):
         server = create_server(gateway)
         async def exercise():
             async with Client(server) as client:
-                await client.call_tool("airbridge_workspace_open", {"path": r"D:\\workspace", "mode": "ro"})
+                open_id = "33333333-3333-4333-8333-333333333333"
+                await client.call_tool("airbridge_workspace_open", {"path": r"D:\\workspace", "mode": "ro", "request_id": open_id})
                 opened = gateway.workspace_calls[-1][1]
-                self.assertRegex(opened["request_id"], r"^[0-9a-f-]{36}$")
+                self.assertEqual(opened["request_id"], open_id)
                 self.assertNotIn("owner_agent_id", opened)
                 self.assertNotIn("allowed_ops", opened)
                 replay_id = "22222222-2222-4222-8222-222222222222"
