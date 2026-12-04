@@ -345,10 +345,6 @@ class WindowsWorkspaceSecurityTests(unittest.TestCase):
         self.assertEqual(error.exception.code, "REPARSE_POINT_DENIED")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class SerialWorkerWorkspaceIntegrationTests(unittest.TestCase):
     def test_serial_worker_routes_workspace_operations_to_workspace_service(self):
         from serial_worker import SerialWorker
@@ -430,3 +426,7 @@ class SerialWorkerWorkspaceIntegrationTests(unittest.TestCase):
             events,
             [("broker.wait", 0.5), ("registry.clear", None)],
         )
+
+
+if __name__ == "__main__":
+    unittest.main()
