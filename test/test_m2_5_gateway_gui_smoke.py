@@ -618,7 +618,6 @@ class GatewayGuiSmokeTests(unittest.TestCase):
             credential_store.present_agents.add("codex")
             events = []
             registry = _ScopeRegistryProbe("codex", "d" * 32, list(airbridge_ui._GATEWAY_READ_SCOPES))
-            base_policy_type = type(airbridge_ui.AirBridgeMainWindow.__init__.__globals__["Path"])
             with (
                 patch.dict(os.environ, env, clear=False),
                 patch(
