@@ -1191,7 +1191,7 @@ class AirBridgeMainWindow(QMainWindow):
         "color: #F0AD4E; font-weight: bold;" if dirty else "color: #6FBF73;"
     )
     self.btn_gateway_save.setEnabled(dirty or self._gateway_policy_invalid)
-    self.btn_gateway_agent_enabled.setEnabled(bool(self._selected_gateway_agent_id()))
+    self.chk_gateway_agent_enabled.setEnabled(bool(self._selected_gateway_agent_id()))
     self._update_selected_agent_summary()
 
   def _update_selected_agent_summary(self):
