@@ -1215,6 +1215,8 @@ class AirBridgeMainWindow(QMainWindow):
       return
     if bool(state):
       self._gateway_draft_agents[agent_id] = True
+    elif agent_id in self._gateway_persisted_agents:
+      self._gateway_draft_agents[agent_id] = False
     else:
       self._gateway_draft_agents.pop(agent_id, None)
     self._update_gateway_dirty_state()
