@@ -1760,7 +1760,10 @@ class AirBridgeMainWindow(QMainWindow):
       QMessageBox.warning(self, f"{display} Revoke 部分完成", detail + "\nAgent 保持 OFF；请检查清理状态。")
     else:
       QMessageBox.information(self, f"{display} Revoke 完成", detail)
-    self.refresh_gateway_settings(discard_drafts=True)
+    self._refresh_selected_agent_controls()
+    self.refresh_gateway_adapter_statuses()
+    self.refresh_local_workspace_status()
+    self._update_gateway_dirty_state()
 
   def _gateway_adapter_details(self, agent_id: str):
     if agent_id == "antigravity":
@@ -1991,7 +1994,10 @@ class AirBridgeMainWindow(QMainWindow):
     self.lbl_gateway_policy_status.setText(
         f"{agent_id} 的策略已设为 OFF；自有 Adapter 条目已移除。Credential 保留。{detail}"
     )
-    self.refresh_gateway_settings(discard_drafts=True)
+    self._refresh_selected_agent_controls()
+    self.refresh_gateway_adapter_statuses()
+    self.refresh_local_workspace_status()
+    self._update_gateway_dirty_state()
 
   def _sync_installed_gateway_adapters(
       self, gateway_enabled: bool, agents: Dict[str, bool], only_agent: str | None = None
