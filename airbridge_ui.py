@@ -901,6 +901,7 @@ class AirBridgeMainWindow(QMainWindow):
     gateway_tab_shell_layout.addLayout(gateway_agent_row)
 
     gateway_scroll = QScrollArea(gateway_tab)
+    self.gateway_scroll = gateway_scroll
     gateway_scroll.setWidgetResizable(True)
     gateway_content = QWidget()
     gateway_layout = QVBoxLayout(gateway_content)
