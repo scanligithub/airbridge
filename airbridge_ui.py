@@ -1090,39 +1090,22 @@ class AirBridgeMainWindow(QMainWindow):
     self.btn_send_chat.clicked.connect(self.send_chat_msg)
     self.ipt_chat.returnPressed.connect(self.send_chat_msg)
     self.btn_clear_console.clicked.connect(self.txt_console.clear)
-    self.btn_gateway_refresh.clicked.connect(self.refresh_gateway_settings)
+    self.btn_gateway_refresh.clicked.connect(self._confirm_refresh_gateway_settings)
     self.btn_gateway_save.clicked.connect(self.save_gateway_settings)
-    self.btn_gateway_refresh.clicked.connect(self.refresh_local_workspace_status)
+    self.chk_gateway_enabled.stateChanged.connect(self._on_gateway_global_enabled_changed)
+    self.chk_gateway_agent_enabled.stateChanged.connect(self._on_gateway_agent_enabled_changed)
     self.cmb_gateway_agent.currentIndexChanged.connect(self._on_gateway_agent_selection_changed)
-    self.ipt_gateway_custom_agent_id.editingFinished.connect(self.refresh_gateway_authorization_controls)
+    self.ipt_gateway_custom_agent_id.textChanged.connect(self._on_gateway_custom_agent_id_changed)
     self.cmb_gateway_scope_token.currentIndexChanged.connect(self._on_gateway_scope_token_changed)
     self.cmb_gateway_scope_profile.currentIndexChanged.connect(self._on_gateway_scope_profile_changed)
     self.btn_gateway_authorization_refresh.clicked.connect(self.refresh_gateway_authorization_controls)
     self.btn_gateway_apply_scope_profile.clicked.connect(self.apply_gateway_scope_profile)
-    self.btn_gateway_antigravity_provision.clicked.connect(
-        lambda: self.provision_gateway_agent("antigravity")
-    )
-    self.btn_gateway_antigravity_revoke.clicked.connect(
-        lambda: self.revoke_gateway_agent("antigravity")
-    )
-    self.btn_gateway_opencode_provision.clicked.connect(
-        lambda: self.provision_gateway_agent("opencode")
-    )
-    self.btn_gateway_opencode_revoke.clicked.connect(
-        lambda: self.revoke_gateway_agent("opencode")
-    )
-    self.btn_gateway_antigravity_install.clicked.connect(
-        lambda: self.install_gateway_adapter("antigravity")
-    )
-    self.btn_gateway_antigravity_remove.clicked.connect(
-        lambda: self.remove_gateway_adapter("antigravity")
-    )
-    self.btn_gateway_opencode_install.clicked.connect(
-        lambda: self.install_gateway_adapter("opencode")
-    )
-    self.btn_gateway_opencode_remove.clicked.connect(
-        lambda: self.remove_gateway_adapter("opencode")
-    )
+    self.btn_gateway_provision.clicked.connect(lambda: self.provision_gateway_agent(self._selected_gateway_agent_id()))
+    self.btn_gateway_revoke.clicked.connect(lambda: self.revoke_gateway_agent(self._selected_gateway_agent_id()))
+    self.btn_gateway_antigravity_install.clicked.connect(lambda: self.install_gateway_adapter("antigravity"))
+    self.btn_gateway_antigravity_remove.clicked.connect(lambda: self.remove_gateway_adapter("antigravity"))
+    self.btn_gateway_opencode_install.clicked.connect(lambda: self.install_gateway_adapter("opencode"))
+    self.btn_gateway_opencode_remove.clicked.connect(lambda: self.remove_gateway_adapter("opencode"))
 
     self.btn_detect_eda_vers.clicked.connect(self.detect_remote_eda_versions)
     self.btn_test_orcad.clicked.connect(self.trigger_builtin_orcad_test)
