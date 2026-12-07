@@ -1299,7 +1299,7 @@ class AirBridgeMainWindow(QMainWindow):
       self.lbl_gateway_agent_credential.setText("Agent ID 无效；凭据管理已 fail-closed。")
       self.lbl_gateway_token_summary.setText("活动 Token：不可用")
       self.lbl_gateway_authorization_status.setText(
-          "Agent ID 必须为 2–64 位小写字母、数字、点、下划线或连字符。"
+          "Agent ID 无效：必须为 2–64 位小写字母、数字、点、下划线或连字符。"
       )
       self.lbl_gateway_current_scopes.setText("当前生效 Scopes：不可用")
       self.lbl_gateway_scope_preview.setText("权限差异：Agent ID 无效")
