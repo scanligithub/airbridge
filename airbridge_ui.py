@@ -502,6 +502,10 @@ class AirBridgeMainWindow(QMainWindow):
     self.gateway_policy_store = GatewayPolicyStore.for_current_user()
     self._gateway_policy_agents: Dict[str, bool] = {}
     self._gateway_policy_invalid = False
+    self._gateway_persisted_enabled = False
+    self._gateway_persisted_agents: Dict[str, bool] = {}
+    self._gateway_draft_enabled = False
+    self._gateway_draft_agents: Dict[str, bool] = {}
 
     # Adapter edits are enabled only in the installed/frozen AirBridge.exe.
     # Source-run development sessions must never write "python.exe mcp stdio".
