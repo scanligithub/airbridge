@@ -695,6 +695,16 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                     warning.assert_called_once()
                     self.assertIn("未保存", warning.call_args.args[1])
                     self.assertFalse(window.gateway_policy_store.read_snapshot()[0])
+
+                    # A draft edit for this Agent is also a hard stop, even when
+                    # the global switch itself has returned to its persisted value.
+                    window.chk_gateway_enabled.setChecked(False)
+                    window.chk_gateway_agent_enabled.setChecked(True)
+                    self.assertTrue(window._gateway_target_has_unsaved_policy("antigravity"))
+                    with patch.object(airbridge_ui.QMessageBox, "warning") as warning_agent:
+                        window.install_gateway_adapter("antigravity")
+                    warning_agent.assert_called_once()
+                    self.assertIn("未保存", warning_agent.call_args.args[1])
                 finally:
                     window.close()
                     deadline = __import__("time").monotonic() + 2.0
@@ -718,6 +728,11 @@ class GatewayGuiSmokeTests(unittest.TestCase):
             ):
                 window = airbridge_ui.AirBridgeMainWindow()
                 try:
+                    window.cmb_gateway_agent.setCurrentIndex(window.cmb_gateway_agent.findData("__custom__"))
+                    window.ipt_gateway_custom_agent_id.setText("temporary-agent")
+                    window.cmb_gateway_agent.setCurrentIndex(window.cmb_gateway_agent.findData("codex"))
+                    window.cmb_gateway_agent.setCurrentIndex(window.cmb_gateway_agent.findData("__custom__"))
+                    self.assertEqual(window.ipt_gateway_custom_agent_id.text(), "temporary-agent")
                     window.cmb_gateway_agent.setCurrentIndex(window.cmb_gateway_agent.findData("codex"))
                     self.assertEqual(window.gateway_client_stack.currentIndex(), 1)
                     manual = window.gateway_client_stack.widget(1)
