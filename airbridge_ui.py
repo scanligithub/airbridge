@@ -1804,7 +1804,7 @@ class AirBridgeMainWindow(QMainWindow):
         "通用 JSON MCP 配置示例：\n"
         "{\n"
         '  "mcpServers": { "airbridge": {\n'
-        '    "command": "C:\\Program Files\\AirBridge\\AirBridge.exe",\n'
+        '    "command": "C:\\\\Program Files\\\\AirBridge\\\\AirBridge.exe",\n'
         '    "args": ["mcp", "stdio"],\n'
         f'    "env": {{ "AIRBRIDGE_AGENT_ID": "{agent_id}" }}\n'
         "  }}\n"
