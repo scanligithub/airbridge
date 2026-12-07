@@ -1163,9 +1163,16 @@ class AirBridgeMainWindow(QMainWindow):
     return next((name for name, value in GATEWAY_AGENT_PRESETS if value == agent_id), agent_id)
 
   def _gateway_policy_is_dirty(self) -> bool:
+    draft_ids = set(self._gateway_draft_agents)
+    persisted_ids = set(self._gateway_persisted_agents)
+    agents_equal = all(
+        bool(self._gateway_draft_agents.get(agent_id, False))
+        == bool(self._gateway_persisted_agents.get(agent_id, False))
+        for agent_id in draft_ids | persisted_ids
+    )
     return (
         bool(self._gateway_draft_enabled) != bool(self._gateway_persisted_enabled)
-        or dict(self._gateway_draft_agents) != dict(self._gateway_persisted_agents)
+        or not agents_equal
     )
 
   def _gateway_target_has_unsaved_policy(self, agent_id: str) -> bool:
@@ -1221,8 +1228,6 @@ class AirBridgeMainWindow(QMainWindow):
     self.ipt_gateway_custom_agent_id.setVisible(custom)
     if custom:
       self.ipt_gateway_custom_agent_id.setFocus()
-    else:
-      self.ipt_gateway_custom_agent_id.clear()
     self._refresh_selected_agent_controls()
 
   @staticmethod
