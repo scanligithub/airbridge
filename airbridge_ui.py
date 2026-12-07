@@ -1623,7 +1623,7 @@ class AirBridgeMainWindow(QMainWindow):
       label.setText("本机 Worker Workspace：状态未知（只读状态查询失败）")
       return
     state = "ACTIVE" if count else "IDLE"
-    label.setText(f"{state} · {count}")
+    label.setText(f"{state} / {count}（只读）")
 
   def provision_gateway_agent(self, agent_id: str):
     agent_id = (agent_id or "").strip().lower()
