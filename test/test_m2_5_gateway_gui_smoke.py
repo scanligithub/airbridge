@@ -51,10 +51,24 @@ class _AgentRegistryProbe:
 
     def list_tokens(self, agent_id: str | None = None):
         agents = [agent_id] if agent_id else sorted(self.active_agents)
-        return [
-            {"agent_id": current, "enabled": current in self.active_agents}
-            for current in agents
-        ]
+        result = []
+        for current in agents:
+            if current not in self.active_agents:
+                continue
+            token_char = "a" if current == "antigravity" else "b"
+            result.append({
+                "agent_id": current,
+                "token_id": token_char * 32,
+                "scopes": [
+                    "runtime.read", "eda.versions.read", "request.read",
+                    "fs.roots.read", "fs.workspace.open", "fs.read",
+                ],
+                "enabled": True,
+                "created_at": "2026-12-07T00:00:00Z",
+                "expires_at": None,
+                "label": "Agent registry probe",
+            })
+        return result
 
 
 class _ScopeRegistryProbe:
@@ -475,6 +489,336 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                     self.assertEqual(
                         window.gateway_opencode_config_path,
                         config_path,
+                    )
+                finally:
+                    window.close()
+                    deadline = __import__("time").monotonic() + 2.0
+                    while not window._shutdown_completed and __import__("time").monotonic() < deadline:
+                        self.qt_app.processEvents()
+                        __import__("time").sleep(0.01)
+                    self.assertTrue(window._shutdown_completed)
+
+
+    def test_provision_uses_exact_six_read_only_scopes(self):
+        with tempfile.TemporaryDirectory(prefix="airbridge-gateway-provision-six-") as temp:
+            env = _isolated_user_environment(temp)
+            credential_store = _CredentialStoreProbe()
+            calls = []
+            registry = _ScopeRegistryProbe("codex", "c" * 32, [])
+            registry.tokens.clear()
+
+            def provision(store, args):
+                calls.append((args.agent_id, list(args.scope), args.expires_days))
+                store.tokens.append({
+                    "agent_id": args.agent_id,
+                    "token_id": "c" * 32,
+                    "scopes": list(args.scope),
+                    "enabled": True,
+                    "created_at": "2026-12-07T00:00:00Z",
+                    "expires_at": None,
+                    "label": args.label,
+                })
+                credential_store.present_agents.add(args.agent_id)
+                return {"agent_id": args.agent_id, "token_id": "c" * 32, "scopes": list(args.scope)}
+
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch(
+                    "airbridge_mcp_gateway.credential_store.default_credential_store",
+                    return_value=credential_store,
+                ),
+                patch.object(serial_worker.SerialWorker, "start", lambda _self: None),
+                patch.object(serial_worker, "RequestBroker", _NoopRequestBroker),
+                patch.object(airbridge_ui, "AntigravityIPCServer", _NoopAntigravityIPCServer),
+            ):
+                window = airbridge_ui.AirBridgeMainWindow()
+                try:
+                    window.gateway_security_store = registry
+                    from types import SimpleNamespace
+                    window.gateway_agent_admin = SimpleNamespace(_provision_agent=provision)
+                    window.cmb_gateway_agent.setCurrentIndex(window.cmb_gateway_agent.findData("codex"))
+                    with (
+                        patch.object(airbridge_ui.QMessageBox, "question", return_value=airbridge_ui.QMessageBox.StandardButton.Yes),
+                        patch.object(airbridge_ui.QMessageBox, "information"),
+                    ):
+                        window.provision_gateway_agent("codex")
+
+                    expected = [
+                        "runtime.read", "eda.versions.read", "request.read",
+                        "fs.roots.read", "fs.workspace.open", "fs.read",
+                    ]
+                    self.assertEqual(calls, [("codex", expected, 90)])
+                    self.assertEqual(set(registry.tokens[0]["scopes"]), set(expected))
+                    self.assertEqual(window.cmb_gateway_scope_profile.currentData(), "read_only")
+                    self.assertIn("完全一致", window.lbl_gateway_scope_preview.text())
+                    self.assertIn("fs.workspace.open", window.lbl_gateway_current_scopes.text())
+                finally:
+                    window.close()
+                    deadline = __import__("time").monotonic() + 2.0
+                    while not window._shutdown_completed and __import__("time").monotonic() < deadline:
+                        self.qt_app.processEvents()
+                        __import__("time").sleep(0.01)
+                    self.assertTrue(window._shutdown_completed)
+
+    def test_custom_agent_policy_draft_persists_and_reloads(self):
+        with tempfile.TemporaryDirectory(prefix="airbridge-gateway-custom-policy-") as temp:
+            env = _isolated_user_environment(temp)
+            credential_store = _CredentialStoreProbe()
+            credential_store.present_agents.add("my-custom-agent")
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch(
+                    "airbridge_mcp_gateway.credential_store.default_credential_store",
+                    return_value=credential_store,
+                ),
+                patch.object(serial_worker.SerialWorker, "start", lambda _self: None),
+                patch.object(serial_worker, "RequestBroker", _NoopRequestBroker),
+                patch.object(airbridge_ui, "AntigravityIPCServer", _NoopAntigravityIPCServer),
+            ):
+                first = airbridge_ui.AirBridgeMainWindow()
+                try:
+                    first.cmb_gateway_agent.setCurrentIndex(first.cmb_gateway_agent.findData("__custom__"))
+                    first.ipt_gateway_custom_agent_id.setText(" My-Custom-Agent ")
+                    first.chk_gateway_agent_enabled.setChecked(True)
+                    first.chk_gateway_enabled.setChecked(True)
+                    self.assertIn("未保存", first.lbl_gateway_unsaved_status.text())
+                    first.save_gateway_settings()
+                    enabled, agents = first.gateway_policy_store.read_snapshot()
+                    self.assertTrue(enabled)
+                    self.assertTrue(agents["my-custom-agent"])
+                    self.assertFalse(first._gateway_policy_is_dirty())
+                finally:
+                    first.close()
+                    deadline = __import__("time").monotonic() + 2.0
+                    while not first._shutdown_completed and __import__("time").monotonic() < deadline:
+                        self.qt_app.processEvents()
+                        __import__("time").sleep(0.01)
+                    self.assertTrue(first._shutdown_completed)
+
+                second = airbridge_ui.AirBridgeMainWindow()
+                try:
+                    second.cmb_gateway_agent.setCurrentIndex(second.cmb_gateway_agent.findData("__custom__"))
+                    second.ipt_gateway_custom_agent_id.setText("my-custom-agent")
+                    self.assertTrue(second.chk_gateway_agent_enabled.isChecked())
+                    self.assertTrue(second._gateway_persisted_enabled)
+                    self.assertTrue(second._gateway_persisted_agents["my-custom-agent"])
+                    self.assertFalse(second._gateway_policy_is_dirty())
+                finally:
+                    second.close()
+                    deadline = __import__("time").monotonic() + 2.0
+                    while not second._shutdown_completed and __import__("time").monotonic() < deadline:
+                        self.qt_app.processEvents()
+                        __import__("time").sleep(0.01)
+                    self.assertTrue(second._shutdown_completed)
+
+    def test_revoke_persists_agent_off_before_revoking_token(self):
+        with tempfile.TemporaryDirectory(prefix="airbridge-gateway-revoke-order-") as temp:
+            env = _isolated_user_environment(temp)
+            credential_store = _CredentialStoreProbe()
+            credential_store.present_agents.add("codex")
+            events = []
+            registry = _ScopeRegistryProbe("codex", "d" * 32, list(airbridge_ui._GATEWAY_READ_SCOPES))
+            base_policy_type = type(airbridge_ui.AirBridgeMainWindow.__init__.__globals__["Path"])
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch(
+                    "airbridge_mcp_gateway.credential_store.default_credential_store",
+                    return_value=credential_store,
+                ),
+                patch.object(serial_worker.SerialWorker, "start", lambda _self: None),
+                patch.object(serial_worker, "RequestBroker", _NoopRequestBroker),
+                patch.object(airbridge_ui, "AntigravityIPCServer", _NoopAntigravityIPCServer),
+            ):
+                window = airbridge_ui.AirBridgeMainWindow()
+                try:
+                    window.gateway_policy_store.write(enabled=True, agents={"codex": True})
+                    real_store = window.gateway_policy_store
+
+                    class PolicyOrderProbe:
+                        def read_snapshot(self):
+                            return real_store.read_snapshot()
+
+                        def write(self, *, enabled, agents):
+                            events.append(("policy_write", bool(agents.get("codex", False))))
+                            return real_store.write(enabled=enabled, agents=agents)
+
+                    def revoke(_store, agent_id):
+                        events.append(("revoke", agent_id))
+                        registry.tokens.clear()
+                        credential_store.present_agents.discard(agent_id)
+                        return ({"revoked": True, "credential_cleanup": "deleted"}, 0)
+
+                    window.gateway_policy_store = PolicyOrderProbe()
+                    window.gateway_security_store = registry
+                    from types import SimpleNamespace
+                    window.gateway_agent_admin = SimpleNamespace(_revoke_agent=revoke)
+                    window.cmb_gateway_agent.setCurrentIndex(window.cmb_gateway_agent.findData("codex"))
+                    with (
+                        patch.object(airbridge_ui.QMessageBox, "question", return_value=airbridge_ui.QMessageBox.StandardButton.Yes),
+                        patch.object(airbridge_ui.QMessageBox, "information"),
+                        patch.object(airbridge_ui.QMessageBox, "warning"),
+                        patch.object(airbridge_ui.QMessageBox, "critical"),
+                    ):
+                        window.revoke_gateway_agent("codex")
+                    self.assertEqual(events[0], ("policy_write", False))
+                    self.assertEqual(events[1], ("revoke", "codex"))
+                    enabled, agents = real_store.read_snapshot()
+                    self.assertFalse(agents["codex"])
+                    self.assertFalse(credential_store.exists("codex"))
+                finally:
+                    window.close()
+                    deadline = __import__("time").monotonic() + 2.0
+                    while not window._shutdown_completed and __import__("time").monotonic() < deadline:
+                        self.qt_app.processEvents()
+                        __import__("time").sleep(0.01)
+                    self.assertTrue(window._shutdown_completed)
+
+    def test_unsaved_global_or_selected_agent_state_blocks_adapter_install(self):
+        with tempfile.TemporaryDirectory(prefix="airbridge-gateway-adapter-dirty-") as temp:
+            env = _isolated_user_environment(temp)
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch(
+                    "airbridge_mcp_gateway.credential_store.default_credential_store",
+                    return_value=_CredentialStoreProbe(),
+                ),
+                patch.object(serial_worker.SerialWorker, "start", lambda _self: None),
+                patch.object(serial_worker, "RequestBroker", _NoopRequestBroker),
+                patch.object(airbridge_ui, "AntigravityIPCServer", _NoopAntigravityIPCServer),
+            ):
+                window = airbridge_ui.AirBridgeMainWindow()
+                try:
+                    window.gateway_adapter_actions_enabled = True
+                    window.chk_gateway_enabled.setChecked(True)
+                    self.assertTrue(window._gateway_policy_is_dirty())
+                    with patch.object(airbridge_ui.QMessageBox, "warning") as warning:
+                        window.install_gateway_adapter("antigravity")
+                    warning.assert_called_once()
+                    self.assertIn("未保存", warning.call_args.args[1])
+                    self.assertFalse(window.gateway_policy_store.read_snapshot()[0])
+                finally:
+                    window.close()
+                    deadline = __import__("time").monotonic() + 2.0
+                    while not window._shutdown_completed and __import__("time").monotonic() < deadline:
+                        self.qt_app.processEvents()
+                        __import__("time").sleep(0.01)
+                    self.assertTrue(window._shutdown_completed)
+
+    def test_generic_agents_show_manual_stdio_and_builtin_clients_show_adapter(self):
+        with tempfile.TemporaryDirectory(prefix="airbridge-gateway-client-stack-") as temp:
+            env = _isolated_user_environment(temp)
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch(
+                    "airbridge_mcp_gateway.credential_store.default_credential_store",
+                    return_value=_CredentialStoreProbe(),
+                ),
+                patch.object(serial_worker.SerialWorker, "start", lambda _self: None),
+                patch.object(serial_worker, "RequestBroker", _NoopRequestBroker),
+                patch.object(airbridge_ui, "AntigravityIPCServer", _NoopAntigravityIPCServer),
+            ):
+                window = airbridge_ui.AirBridgeMainWindow()
+                try:
+                    window.cmb_gateway_agent.setCurrentIndex(window.cmb_gateway_agent.findData("codex"))
+                    self.assertEqual(window.gateway_client_stack.currentIndex(), 1)
+                    manual = window.gateway_client_stack.widget(1)
+                    guide = window.lbl_gateway_manual_client_instructions.text()
+                    self.assertIn("AirBridge.exe mcp stdio", guide)
+                    self.assertIn("AIRBRIDGE_AGENT_ID=codex", guide)
+                    self.assertIn("mcp_servers.airbridge", guide)
+                    self.assertEqual(manual.findChildren(airbridge_ui.QPushButton), [])
+
+                    window.cmb_gateway_agent.setCurrentIndex(window.cmb_gateway_agent.findData("claude-code"))
+                    self.assertEqual(window.gateway_client_stack.currentIndex(), 1)
+                    self.assertIn("AIRBRIDGE_AGENT_ID=claude-code", window.lbl_gateway_manual_client_instructions.text())
+
+                    window.cmb_gateway_agent.setCurrentIndex(window.cmb_gateway_agent.findData("antigravity"))
+                    self.assertEqual(window.gateway_client_stack.currentIndex(), 0)
+                    self.assertEqual(window.gateway_builtin_adapter_stack.currentIndex(), 0)
+                    window.cmb_gateway_agent.setCurrentIndex(window.cmb_gateway_agent.findData("opencode"))
+                    self.assertEqual(window.gateway_builtin_adapter_stack.currentIndex(), 1)
+                finally:
+                    window.close()
+                    deadline = __import__("time").monotonic() + 2.0
+                    while not window._shutdown_completed and __import__("time").monotonic() < deadline:
+                        self.qt_app.processEvents()
+                        __import__("time").sleep(0.01)
+                    self.assertTrue(window._shutdown_completed)
+
+    def test_scope_difference_reports_missing_and_extra_scopes(self):
+        with tempfile.TemporaryDirectory(prefix="airbridge-gateway-scope-diff-") as temp:
+            env = _isolated_user_environment(temp)
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch(
+                    "airbridge_mcp_gateway.credential_store.default_credential_store",
+                    return_value=_CredentialStoreProbe(),
+                ),
+                patch.object(serial_worker.SerialWorker, "start", lambda _self: None),
+                patch.object(serial_worker, "RequestBroker", _NoopRequestBroker),
+                patch.object(airbridge_ui, "AntigravityIPCServer", _NoopAntigravityIPCServer),
+            ):
+                window = airbridge_ui.AirBridgeMainWindow()
+                registry = _ScopeRegistryProbe(
+                    "codex", "e" * 32,
+                    ["runtime.read", "eda.versions.read", "request.read", "shell.execute"],
+                )
+                try:
+                    window.gateway_security_store = registry
+                    window.cmb_gateway_agent.setCurrentIndex(window.cmb_gateway_agent.findData("codex"))
+                    self.assertEqual(window.cmb_gateway_scope_profile.currentData(), "__current__")
+                    window.cmb_gateway_scope_profile.setCurrentIndex(
+                        window.cmb_gateway_scope_profile.findData("read_only")
+                    )
+                    diff = window.lbl_gateway_scope_preview.text()
+                    self.assertIn("fs.workspace.open", diff)
+                    self.assertIn("shell.execute", diff)
+                    with (
+                        patch.object(airbridge_ui.QMessageBox, "question", return_value=airbridge_ui.QMessageBox.StandardButton.Yes),
+                    ):
+                        window.apply_gateway_scope_profile()
+                    self.assertEqual(registry.tokens[0]["token_id"], "e" * 32)
+                    self.assertEqual(set(registry.tokens[0]["scopes"]), set(airbridge_ui._GATEWAY_READ_SCOPES))
+                    self.assertEqual(registry.audit_events[0]["reason_code"], "AGENT_TOKEN_SCOPES_UPDATED")
+                finally:
+                    window.close()
+                    deadline = __import__("time").monotonic() + 2.0
+                    while not window._shutdown_completed and __import__("time").monotonic() < deadline:
+                        self.qt_app.processEvents()
+                        __import__("time").sleep(0.01)
+                    self.assertTrue(window._shutdown_completed)
+
+    def test_fixed_gateway_controls_and_workspace_observation_are_not_scrolled(self):
+        with tempfile.TemporaryDirectory(prefix="airbridge-gateway-fixed-bar-") as temp:
+            env = _isolated_user_environment(temp)
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch(
+                    "airbridge_mcp_gateway.credential_store.default_credential_store",
+                    return_value=_CredentialStoreProbe(),
+                ),
+                patch.object(serial_worker.SerialWorker, "start", lambda _self: None),
+                patch.object(serial_worker, "RequestBroker", _NoopRequestBroker),
+                patch.object(airbridge_ui, "AntigravityIPCServer", _NoopAntigravityIPCServer),
+            ):
+                window = airbridge_ui.AirBridgeMainWindow()
+                try:
+                    window.resize(1160, 820)
+                    self.assertNotIn(
+                        window.chk_gateway_enabled,
+                        window.gateway_scroll.widget().findChildren(airbridge_ui.QCheckBox),
+                    )
+                    self.assertNotIn(
+                        window.btn_gateway_save,
+                        window.gateway_scroll.widget().findChildren(airbridge_ui.QPushButton),
+                    )
+                    self.assertEqual(
+                        window.gateway_workspace_status_group.findChildren(airbridge_ui.QPushButton),
+                        [],
+                    )
+                    self.assertEqual(window._gateway_workspace_status_timer.interval(), 2000)
+                    window.gateway_workspace_status_group.setToolTip(
+                        "Read-only active count; no paths or Agent identity."
                     )
                 finally:
                     window.close()
