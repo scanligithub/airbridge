@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -20,6 +21,8 @@ from PySide6.QtWidgets import QApplication
 import airbridge_app
 import airbridge_ui
 import serial_worker
+
+from airbridge_mcp_gateway.gateway_policy import GatewayPolicyStore
 
 
 def _isolated_user_environment(root: str) -> dict[str, str]:
@@ -841,6 +844,101 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                         self.qt_app.processEvents()
                         __import__("time").sleep(0.01)
                     self.assertTrue(window._shutdown_completed)
+
+
+    def test_disabling_persisted_agent_keeps_false_and_policy_reports_agent_disabled(self):
+        with tempfile.TemporaryDirectory(prefix="airbridge-gateway-agent-disabled-") as temp:
+            env = _isolated_user_environment(temp)
+            credential_store = _CredentialStoreProbe()
+            credential_store.present_agents.add("codex")
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch(
+                    "airbridge_mcp_gateway.credential_store.default_credential_store",
+                    return_value=credential_store,
+                ),
+                patch.object(serial_worker.SerialWorker, "start", lambda _self: None),
+                patch.object(serial_worker, "RequestBroker", _NoopRequestBroker),
+                patch.object(airbridge_ui, "AntigravityIPCServer", _NoopAntigravityIPCServer),
+            ):
+                window = airbridge_ui.AirBridgeMainWindow()
+                try:
+                    window.gateway_policy_store.write(
+                        enabled=True,
+                        agents={"codex": True},
+                    )
+                    window.refresh_gateway_settings()
+                    window.cmb_gateway_agent.setCurrentIndex(
+                        window.cmb_gateway_agent.findData("codex")
+                    )
+                    self.assertTrue(window._gateway_persisted_agents["codex"])
+                    self.assertTrue(window.chk_gateway_agent_enabled.isChecked())
+
+                    window.chk_gateway_agent_enabled.setChecked(False)
+                    self.assertIn("codex", window._gateway_draft_agents)
+                    self.assertIs(window._gateway_draft_agents["codex"], False)
+                    self.assertTrue(window._gateway_policy_is_dirty())
+
+                    with patch.object(airbridge_ui.QMessageBox, "information"):
+                        window.save_gateway_settings()
+
+                    policy_path = window.gateway_policy_store.path
+                    payload = json.loads(policy_path.read_text(encoding="utf-8"))
+                    self.assertIn("codex", payload["agents"])
+                    self.assertIs(payload["agents"]["codex"]["enabled"], False)
+                    self.assertEqual(
+                        window.gateway_policy_store.check("codex").code,
+                        "AGENT_DISABLED",
+                    )
+                    self.assertFalse(window._gateway_policy_is_dirty())
+                finally:
+                    window.close()
+                    deadline = __import__("time").monotonic() + 2.0
+                    while not window._shutdown_completed and __import__("time").monotonic() < deadline:
+                        self.qt_app.processEvents()
+                        __import__("time").sleep(0.01)
+                    self.assertTrue(window._shutdown_completed)
+
+    def test_unpersisted_agent_toggle_on_then_off_leaves_no_false_policy_entry(self):
+        with tempfile.TemporaryDirectory(prefix="airbridge-gateway-agent-draft-off-") as temp:
+            env = _isolated_user_environment(temp)
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch(
+                    "airbridge_mcp_gateway.credential_store.default_credential_store",
+                    return_value=_CredentialStoreProbe(),
+                ),
+                patch.object(serial_worker.SerialWorker, "start", lambda _self: None),
+                patch.object(serial_worker, "RequestBroker", _NoopRequestBroker),
+                patch.object(airbridge_ui, "AntigravityIPCServer", _NoopAntigravityIPCServer),
+            ):
+                window = airbridge_ui.AirBridgeMainWindow()
+                try:
+                    window.cmb_gateway_agent.setCurrentIndex(
+                        window.cmb_gateway_agent.findData("codex")
+                    )
+                    self.assertNotIn("codex", window._gateway_persisted_agents)
+
+                    window.chk_gateway_agent_enabled.setChecked(True)
+                    self.assertTrue(window._gateway_policy_is_dirty())
+                    window.chk_gateway_agent_enabled.setChecked(False)
+
+                    self.assertNotIn("codex", window._gateway_draft_agents)
+                    self.assertFalse(window._gateway_policy_is_dirty())
+                    self.assertFalse(window.btn_gateway_save.isEnabled())
+                    self.assertEqual(
+                        window.gateway_policy_store.read_snapshot(),
+                        (False, {}),
+                    )
+                    self.assertFalse(window.gateway_policy_store.path.exists())
+                finally:
+                    window.close()
+                    deadline = __import__("time").monotonic() + 2.0
+                    while not window._shutdown_completed and __import__("time").monotonic() < deadline:
+                        self.qt_app.processEvents()
+                        __import__("time").sleep(0.01)
+                    self.assertTrue(window._shutdown_completed)
+
 
 
 if __name__ == "__main__":
