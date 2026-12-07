@@ -9,10 +9,12 @@ behavior is moved into the AirBridge Core.
 import json
 import ntpath
 import os
+import re
 from pathlib import Path
 import sys
 import threading
 import time
+from datetime import datetime, timezone
 from typing import Dict, List
 
 import serial
@@ -35,6 +37,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QTabWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -419,6 +422,50 @@ QHeaderView::section { background-color: #2D2D30; color: white; padding: 4px; bo
 """
 
 
+GATEWAY_AGENT_PRESETS = (
+    ("Antigravity", "antigravity"),
+    ("OpenCode", "opencode"),
+    ("Claude Code", "claude-code"),
+    ("Codex", "codex"),
+    ("Cursor", "cursor"),
+    ("Gemini CLI", "gemini-cli"),
+    ("WorkBuddy", "workbuddy"),
+    ("DSH", "dsh"),
+)
+
+_GATEWAY_READ_SCOPES = (
+    "runtime.read",
+    "eda.versions.read",
+    "request.read",
+    "fs.roots.read",
+    "fs.workspace.open",
+    "fs.read",
+)
+
+GATEWAY_SCOPE_PROFILES = (
+    ("基础只读", "read_only", _GATEWAY_READ_SCOPES),
+    (
+        "Workspace 读写",
+        "workspace_rw",
+        _GATEWAY_READ_SCOPES + ("fs.write", "fs.move", "fs.delete"),
+    ),
+    (
+        "Shell 执行",
+        "shell_execute",
+        _GATEWAY_READ_SCOPES + ("fs.write", "fs.move", "fs.delete", "shell.execute"),
+    ),
+    (
+        "Shell + EDA 执行",
+        "automation",
+        _GATEWAY_READ_SCOPES + (
+            "fs.write", "fs.move", "fs.delete", "shell.execute", "eda.execute"
+        ),
+    ),
+)
+
+_GATEWAY_AGENT_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]{1,63}$")
+
+
 class AirBridgeMainWindow(QMainWindow):
 
   def __init__(self):
@@ -800,7 +847,13 @@ class AirBridgeMainWindow(QMainWindow):
 
     # Tab 5: 本机 MCP STDIO Gateway settings
     gateway_tab = QWidget()
-    gateway_layout = QVBoxLayout(gateway_tab)
+    gateway_tab_shell_layout = QVBoxLayout(gateway_tab)
+    gateway_scroll = QScrollArea(gateway_tab)
+    gateway_scroll.setWidgetResizable(True)
+    gateway_content = QWidget()
+    gateway_layout = QVBoxLayout(gateway_content)
+    gateway_scroll.setWidget(gateway_content)
+    gateway_tab_shell_layout.addWidget(gateway_scroll)
     gateway_intro = QLabel(
         "本设置只控制当前 Windows 用户的本机 MCP STDIO 接入。"
         "Antigravity / OpenCode 负责启动和关闭 AirBridge.exe 子进程；"
@@ -844,6 +897,82 @@ class AirBridgeMainWindow(QMainWindow):
     gateway_credential_note.setWordWrap(True)
     gateway_agents_layout.addWidget(gateway_credential_note)
     gateway_layout.addWidget(gateway_agents)
+
+    gateway_authorization = QGroupBox("多 Agent Scope 授权档位")
+    authorization_layout = QVBoxLayout(gateway_authorization)
+
+    agent_row = QHBoxLayout()
+    agent_row.addWidget(QLabel("Agent:"))
+    self.cmb_gateway_agent = QComboBox()
+    for display_name, agent_id in GATEWAY_AGENT_PRESETS:
+      self.cmb_gateway_agent.addItem(f"{display_name} ({agent_id})", agent_id)
+    self.cmb_gateway_agent.addItem("自定义 Agent ID...", "__custom__")
+    agent_row.addWidget(self.cmb_gateway_agent, stretch=1)
+    self.ipt_gateway_custom_agent_id = QLineEdit()
+    self.ipt_gateway_custom_agent_id.setPlaceholderText("输入自定义 Agent ID（2–64 位）")
+    self.ipt_gateway_custom_agent_id.setVisible(False)
+    agent_row.addWidget(self.ipt_gateway_custom_agent_id, stretch=1)
+    authorization_layout.addLayout(agent_row)
+
+    token_row = QHBoxLayout()
+    token_row.addWidget(QLabel("活动 Token ID:"))
+    self.cmb_gateway_scope_token = QComboBox()
+    self.cmb_gateway_scope_token.setMinimumContentsLength(24)
+    self.cmb_gateway_scope_token.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+    token_row.addWidget(self.cmb_gateway_scope_token, stretch=1)
+    self.btn_gateway_authorization_refresh = QPushButton("刷新 Agent / Token")
+    token_row.addWidget(self.btn_gateway_authorization_refresh)
+    authorization_layout.addLayout(token_row)
+
+    profile_row = QHBoxLayout()
+    profile_row.addWidget(QLabel("能力档位:"))
+    self.cmb_gateway_scope_profile = QComboBox()
+    self.cmb_gateway_scope_profile.addItem("当前为自定义权限组合", "__current__")
+    for display_name, profile_id, _scopes in GATEWAY_SCOPE_PROFILES:
+      self.cmb_gateway_scope_profile.addItem(display_name, profile_id)
+    profile_row.addWidget(self.cmb_gateway_scope_profile, stretch=1)
+    self.btn_gateway_apply_scope_profile = QPushButton("应用授权档位")
+    profile_row.addWidget(self.btn_gateway_apply_scope_profile)
+    authorization_layout.addLayout(profile_row)
+
+    self.lbl_gateway_current_scopes = QLabel("当前 Scopes：尚未读取")
+    self.lbl_gateway_current_scopes.setWordWrap(True)
+    authorization_layout.addWidget(self.lbl_gateway_current_scopes)
+    self.lbl_gateway_scope_preview = QLabel("档位 Scopes：请选择能力档位")
+    self.lbl_gateway_scope_preview.setWordWrap(True)
+    authorization_layout.addWidget(self.lbl_gateway_scope_preview)
+    self.lbl_gateway_authorization_status = QLabel(
+        "只更新选中活动 Token 的 scopes_json；不轮换 Token、不读取或显示 Secret。"
+    )
+    self.lbl_gateway_authorization_status.setWordWrap(True)
+    authorization_layout.addWidget(self.lbl_gateway_authorization_status)
+    authorization_note = QLabel(
+        "档位为累积权限：Shell 执行包含 Workspace 读写；Shell + EDA 执行额外授予 eda.execute；实际 EDA Tool 仍受 AIRBRIDGE_ENABLE_EDA_EXECUTE 功能开关控制。"
+        "不提供 api.admin、通配符或递归删除权限。权限变更在该 Token 下一次 HTTP 请求时生效，"
+        "无需重启或重新连接 MCP STDIO 会话。"
+    )
+    authorization_note.setWordWrap(True)
+    authorization_layout.addWidget(authorization_note)
+    gateway_layout.addWidget(gateway_authorization)
+
+    workspace_status_group = QGroupBox("本机 Workspace 状态（只读观测）")
+    self.gateway_workspace_status_group = workspace_status_group
+    workspace_status_layout = QVBoxLayout(workspace_status_group)
+    self.lbl_gateway_workspace_status = QLabel("本机 Worker Workspace：检查中")
+    self.lbl_gateway_workspace_status.setWordWrap(True)
+    workspace_status_layout.addWidget(self.lbl_gateway_workspace_status)
+    workspace_status_note = QLabel(
+        "仅显示本机 Worker 中仍处于活动状态的 Workspace 数量；不显示路径或 Agent 身份，"
+        "也不提供手工放行、关闭或清理入口。"
+    )
+    workspace_status_note.setWordWrap(True)
+    workspace_status_layout.addWidget(workspace_status_note)
+    self._gateway_workspace_status_timer = QTimer(self)
+    self._gateway_workspace_status_timer.setInterval(2000)
+    self._gateway_workspace_status_timer.timeout.connect(self.refresh_local_workspace_status)
+    self._gateway_workspace_status_timer.start()
+    gateway_layout.addWidget(workspace_status_group)
+
 
     antigravity_adapter_group = QGroupBox("Antigravity App / IDE")
     antigravity_adapter_layout = QVBoxLayout(antigravity_adapter_group)
@@ -927,6 +1056,13 @@ class AirBridgeMainWindow(QMainWindow):
     self.btn_clear_console.clicked.connect(self.txt_console.clear)
     self.btn_gateway_refresh.clicked.connect(self.refresh_gateway_settings)
     self.btn_gateway_save.clicked.connect(self.save_gateway_settings)
+    self.btn_gateway_refresh.clicked.connect(self.refresh_local_workspace_status)
+    self.cmb_gateway_agent.currentIndexChanged.connect(self._on_gateway_agent_selection_changed)
+    self.ipt_gateway_custom_agent_id.editingFinished.connect(self.refresh_gateway_authorization_controls)
+    self.cmb_gateway_scope_token.currentIndexChanged.connect(self._on_gateway_scope_token_changed)
+    self.cmb_gateway_scope_profile.currentIndexChanged.connect(self._on_gateway_scope_profile_changed)
+    self.btn_gateway_authorization_refresh.clicked.connect(self.refresh_gateway_authorization_controls)
+    self.btn_gateway_apply_scope_profile.clicked.connect(self.apply_gateway_scope_profile)
     self.btn_gateway_antigravity_provision.clicked.connect(
         lambda: self.provision_gateway_agent("antigravity")
     )
@@ -990,6 +1126,253 @@ class AirBridgeMainWindow(QMainWindow):
     self.signals.sig_file_aborted.connect(self.on_file_aborted)
     self.signals.sig_fs_response.connect(self.on_rfs_response_arrived)
 
+  def _selected_gateway_agent_id(self) -> str:
+    selected = self.cmb_gateway_agent.currentData()
+    if selected == "__custom__":
+      candidate = self.ipt_gateway_custom_agent_id.text().strip().lower()
+    else:
+      candidate = str(selected or "").strip().lower()
+    if not _GATEWAY_AGENT_ID_PATTERN.fullmatch(candidate):
+      return ""
+    return candidate
+
+  def _on_gateway_agent_selection_changed(self, *_args):
+    custom = self.cmb_gateway_agent.currentData() == "__custom__"
+    self.ipt_gateway_custom_agent_id.setVisible(custom)
+    if custom:
+      self.ipt_gateway_custom_agent_id.setFocus()
+    else:
+      self.ipt_gateway_custom_agent_id.clear()
+    self.refresh_gateway_authorization_controls()
+
+  @staticmethod
+  def _gateway_token_is_active(token: dict) -> bool:
+    if not isinstance(token, dict) or not token.get("enabled"):
+      return False
+    expires_at = token.get("expires_at")
+    if not expires_at:
+      return True
+    try:
+      expires = datetime.fromisoformat(str(expires_at).replace("Z", "+00:00"))
+      if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=timezone.utc)
+      return expires > datetime.now(timezone.utc)
+    except (TypeError, ValueError):
+      return False
+
+  def _gateway_selected_token(self):
+    token_id = self.cmb_gateway_scope_token.currentData()
+    if not isinstance(token_id, str) or not re.fullmatch(r"[0-9a-f]{32}", token_id):
+      return None
+    agent_id = self._selected_gateway_agent_id()
+    if not agent_id or self.gateway_security_store is None:
+      return None
+    try:
+      return next(
+          (
+              item for item in self.gateway_security_store.list_tokens(agent_id)
+              if item.get("token_id") == token_id
+              and item.get("agent_id") == agent_id
+              and self._gateway_token_is_active(item)
+          ),
+          None,
+      )
+    except Exception:
+      return None
+
+  def refresh_gateway_authorization_controls(self):
+    if not hasattr(self, "cmb_gateway_scope_token"):
+      return
+    agent_id = self._selected_gateway_agent_id()
+    self.cmb_gateway_scope_token.blockSignals(True)
+    self.cmb_gateway_scope_token.clear()
+    self.lbl_gateway_current_scopes.setText("当前 Scopes：尚未读取")
+    self.btn_gateway_apply_scope_profile.setEnabled(False)
+
+    if not agent_id:
+      self.lbl_gateway_authorization_status.setText(
+          "Agent ID 无效。必须为 2–64 位小写字母、数字、点、下划线或连字符。"
+      )
+      self.cmb_gateway_scope_token.blockSignals(False)
+      return
+    if self.gateway_security_store is None:
+      self.lbl_gateway_authorization_status.setText(
+          "Agent Security Registry 不可用；授权档位管理已 fail-closed。"
+      )
+      self.cmb_gateway_scope_token.blockSignals(False)
+      return
+
+    try:
+      all_tokens = self.gateway_security_store.list_tokens(agent_id)
+      active_tokens = [
+          item for item in all_tokens
+          if item.get("agent_id") == agent_id and self._gateway_token_is_active(item)
+          and isinstance(item.get("token_id"), str)
+          and re.fullmatch(r"[0-9a-f]{32}", item.get("token_id"))
+      ]
+    except Exception as exc:
+      self.lbl_gateway_authorization_status.setText(
+          f"无法读取 {agent_id} 的凭据元数据：{exc}。未执行任何权限变更。"
+      )
+      self.cmb_gateway_scope_token.blockSignals(False)
+      return
+
+    active_tokens.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
+    for token in active_tokens:
+      token_id = token["token_id"]
+      expiry = str(token.get("expires_at") or "永不过期")
+      display = f"{token_id[:12]}… | 到期 {expiry}"
+      self.cmb_gateway_scope_token.addItem(display, token_id)
+    self.cmb_gateway_scope_token.blockSignals(False)
+
+    if not active_tokens:
+      self.lbl_gateway_authorization_status.setText(
+          f"{agent_id} 当前没有未过期的活动 Token。档位应用不可用；不会自动创建或轮换凭据。"
+      )
+      self.lbl_gateway_scope_preview.setText("档位 Scopes：请选择能力档位")
+      return
+
+    selected_id = self.cmb_gateway_scope_token.currentData()
+    token = next(
+        (item for item in active_tokens if item.get("token_id") == selected_id),
+        active_tokens[0],
+    )
+    if selected_id != token.get("token_id"):
+      index = self.cmb_gateway_scope_token.findData(token.get("token_id"))
+      if index >= 0:
+        self.cmb_gateway_scope_token.setCurrentIndex(index)
+    self._display_gateway_token_scopes(token)
+
+  def _display_gateway_token_scopes(self, token: dict):
+    scopes = tuple(sorted(set(token.get("scopes") or [])))
+    current_text = "、".join(scopes) if scopes else "（无有效 Scope）"
+    self.lbl_gateway_current_scopes.setText(
+        f"当前 Scopes（Token ID {token['token_id'][:12]}…）：{current_text}"
+    )
+    selected_profile = next(
+        (profile_id for _name, profile_id, profile_scopes in GATEWAY_SCOPE_PROFILES
+         if tuple(sorted(profile_scopes)) == scopes),
+        "__current__",
+    )
+    self.cmb_gateway_scope_profile.blockSignals(True)
+    self.cmb_gateway_scope_profile.setCurrentIndex(
+        max(0, self.cmb_gateway_scope_profile.findData(selected_profile))
+    )
+    self.cmb_gateway_scope_profile.blockSignals(False)
+    self._update_gateway_scope_preview()
+    self.btn_gateway_apply_scope_profile.setEnabled(True)
+    agent_id = self._selected_gateway_agent_id()
+    self.lbl_gateway_authorization_status.setText(
+        f"已读取 {agent_id} 当前选中活动 Token 的 Scope 元数据。"
+        "仅显示 Token ID 元数据，不读取 Credential Manager 中的 Secret。"
+    )
+
+  def _on_gateway_scope_token_changed(self, *_args):
+    token = self._gateway_selected_token()
+    if token is None:
+      self.lbl_gateway_current_scopes.setText("当前 Scopes：所选 Token 已失效或不可读取")
+      self.btn_gateway_apply_scope_profile.setEnabled(False)
+      self.lbl_gateway_authorization_status.setText(
+          "所选 Token 当前不可用。请刷新 Agent / Token 列表后再操作。"
+      )
+      return
+    self._display_gateway_token_scopes(token)
+
+  def _on_gateway_scope_profile_changed(self, *_args):
+    self._update_gateway_scope_preview()
+
+  def _update_gateway_scope_preview(self):
+    profile_id = self.cmb_gateway_scope_profile.currentData()
+    profile = next(
+        ((name, scopes) for name, key, scopes in GATEWAY_SCOPE_PROFILES if key == profile_id),
+        None,
+    )
+    if profile is None:
+      self.lbl_gateway_scope_preview.setText(
+          "档位 Scopes：保留当前自定义权限组合；选择一个档位后才会替换。"
+      )
+      return
+    name, scopes = profile
+    self.lbl_gateway_scope_preview.setText(
+        f"档位 Scopes（{name}）：{'、'.join(scopes)}"
+    )
+
+  def apply_gateway_scope_profile(self):
+    agent_id = self._selected_gateway_agent_id()
+    token = self._gateway_selected_token()
+    profile_id = self.cmb_gateway_scope_profile.currentData()
+    profile = next(
+        ((name, tuple(scopes)) for name, key, scopes in GATEWAY_SCOPE_PROFILES if key == profile_id),
+        None,
+    )
+    if not agent_id or token is None or profile is None:
+      self.lbl_gateway_authorization_status.setText(
+          "未应用授权：请先选择有效 Agent、未过期活动 Token 和明确的能力档位。"
+      )
+      return
+    if self.gateway_security_store is None:
+      self.lbl_gateway_authorization_status.setText(
+          "Agent Security Registry 不可用；未执行任何权限变更。"
+      )
+      return
+    profile_name, scopes = profile
+    token_id = token["token_id"]
+    answer = QMessageBox.question(
+        self,
+        "确认原地更新 Agent Scope",
+        f"Agent：{agent_id}\nToken ID：{token_id}\n档位：{profile_name}\n"
+        f"将把该活动 Token 的 Scope 原地替换为：\n"
+        + "、".join(scopes)
+        + "\n\n不创建新 Token、不轮换 Secret。是否继续？",
+        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        QMessageBox.StandardButton.No,
+    )
+    if answer != QMessageBox.StandardButton.Yes:
+      return
+    try:
+      result = self.gateway_security_store.update_token_scopes(token_id, list(scopes))
+      if result.get("token_id") != token_id or result.get("agent_id") != agent_id:
+        raise RuntimeError("Agent Security Registry returned a mismatched token identity")
+    except Exception as exc:
+      self.append_log("ERROR", f"Agent {agent_id} Scope update failed for token_id={token_id[:12]}…")
+      self.refresh_gateway_authorization_controls()
+      self.lbl_gateway_authorization_status.setText(
+          f"Scope 更新失败，凭据保持原状态：{exc}"
+      )
+      return
+
+    scope_text = "、".join(result.get("scopes", scopes))
+    self.append_log(
+        "INFO",
+        f"Agent {agent_id} token_id={token_id[:12]}… scopes updated in place: {scope_text}",
+    )
+    self.refresh_gateway_authorization_controls()
+    self.lbl_gateway_authorization_status.setText(
+        f"{agent_id} 的 Token {token_id[:12]}… 已原地更新为 {profile_name}。"
+        "审计事件已由 AgentSecurityStore 写入；下一次 HTTP 请求即时采用新 Scope，"
+        "无需重启或重新连接 MCP STDIO。"
+    )
+
+  def refresh_local_workspace_status(self):
+    label = getattr(self, "lbl_gateway_workspace_status", None)
+    if label is None:
+      return
+    registry = getattr(getattr(self, "worker", None), "workspace_registry", None)
+    if registry is None or not callable(getattr(registry, "active_count", None)):
+      label.setText("本机 Worker Workspace：状态未知（Registry 不可用）")
+      return
+    try:
+      count = registry.active_count()
+      if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        raise ValueError("invalid active Workspace count")
+    except Exception:
+      label.setText("本机 Worker Workspace：状态未知（只读状态查询失败）")
+      return
+    state = "ACTIVE" if count else "IDLE"
+    label.setText(
+        f"本机 Worker Workspace：{state}；活动数量：{count}（只读）"
+    )
+
   def _gateway_agent_credential_present(self, agent_id: str) -> bool:
     if self.gateway_credential_store is None:
       return False
@@ -1048,6 +1431,8 @@ class AirBridgeMainWindow(QMainWindow):
           + " Agent Security Registry 不可用；Provision / Revoke 已禁用。"
       )
     self.refresh_gateway_adapter_statuses()
+    self.refresh_gateway_authorization_controls()
+    self.refresh_local_workspace_status()
 
   def _refresh_gateway_credential_status(self, agent_id: str):
     label = (
