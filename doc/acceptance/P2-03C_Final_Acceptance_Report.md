@@ -71,9 +71,9 @@ Final verified scope set:
 - `fs.write`
 - `fs.move`
 
-The final set does **not** include `fs.delete`. The token ID remained `2a2cdf1d4e764d42a52d6da80c155821`; the token secret was not rotated, and no process restart was reported.
+The final set does **not** include `fs.delete`. The existing token was retained, its secret was not rotated, and no process restart was reported.
 
-The stored database digest was `60fe6e07fe03c117a8b97bc8b59756af417d00adfa7e792e100f00b27e660f94`. Re-hashing that stored digest string produced `fb558bcc00163a17d760aa32534a049469bef124188f66a4e95a554d4675f325`, consistent with the previously observed secondary fingerprint. This verifies stability of the stored digest record; it is not a verification against plaintext token secret.
+For security, this public repository report intentionally omits the Agent token identifier and credential-digest fingerprints. The acceptance-session record contains the detailed administrative verification.
 
 ### 4.2 D4 — CAS evidence
 
@@ -124,18 +124,7 @@ The result establishes Host A's 40,960-byte decoded-content limit and that this 
 
 ### 4.5 D7 — Move end-to-end evidence
 
-Workspace ID:
-
-```text
-8c0d2578-ff98-4128-9fbd-604ebf009ba0
-```
-
-Source and destination:
-
-```text
-__airbridge_p2_03c_d3_test/move_source.txt
-__airbridge_p2_03c_d3_test/move_target.txt
-```
+The tested Workspace ID and paths are retained in the private acceptance-session record. This public report records the operation and its evidence without publishing the workspace identifier.
 
 The source contained the UTF-8 text `AirBridge P2-03C D7 Move source probe` (37 bytes).
 
@@ -143,15 +132,13 @@ Before Move:
 - Source Stat: exists, 37 bytes, SHA256/Version `f9158c2a773f897e808e5cdf2581b35163a4eb0ad3e94f43c9c269a83dfbc334`.
 - Destination Stat: `exists=false`.
 
-Move request ID: `ab4f7db5-b0fc-4361-934d-e5ef31da3a12`.
-
-The Move returned HTTP 200, `request_state=completed`, `success=true`. It reported the expected source and destination paths and the same workspace ID.
+The Move returned HTTP 200, `request_state=completed`, `success=true`. It reported the expected source and destination paths and the same workspace.
 
 After Move:
-- Source Stat request `48199860-3f53-4c2d-bd3f-c1fa8425933e`: `exists=false`.
-- Destination Stat request `85d0bd5b-60cf-4e4f-aa7b-555da97c6f4a`: `exists=true`, `is_dir=false`, 37 bytes.
+- Source Stat: `exists=false`.
+- Destination Stat: `exists=true`, `is_dir=false`, 37 bytes.
 - Destination SHA256/Version remained `f9158c2a773f897e808e5cdf2581b35163a4eb0ad3e94f43c9c269a83dfbc334`.
-- Destination mtime matched the pre-Move source mtime (`1796708777.7783432`).
+- Destination mtime matched the pre-Move source mtime.
 
 The source disappearance, destination appearance, and matching size/hash/version establish the Move result. The matching mtime is additional metadata-preservation evidence; by itself it is not treated as proof of the underlying filesystem implementation.
 
@@ -159,13 +146,7 @@ The Move was invoked once, without retry. No Delete, Write, Read, List, or addit
 
 ## 5. Test workspace and retained state
 
-The D3/D4/D7 test directory used during acceptance was:
-
-```text
-__airbridge_p2_03c_d3_test/
-```
-
-The D7 source was moved to the destination path listed above. The acceptance session did not authorize or perform workspace closure or cleanup. The workspace and remaining test artifacts were intentionally left in place.
+The D3/D4/D7 test directory and remaining artifact paths are retained in the private acceptance-session record. The D7 source was moved to its destination path. The acceptance session did not authorize or perform workspace closure or cleanup. The workspace and remaining test artifacts were intentionally left in place.
 
 ## 6. Operational boundaries and non-actions
 
