@@ -22,6 +22,7 @@ import serial.tools.list_ports
 from PySide6.QtCore import QObject, QTimer, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -488,6 +489,10 @@ class AirBridgeMainWindow(QMainWindow):
       from airbridge_mcp_gateway.gateway_policy import GatewayPolicyStore
       from airbridge_mcp_gateway.credential_store import default_credential_store
       from airbridge_mcp_gateway.client_adapters import AntigravityAdapter, OpenCodeAdapter
+      from airbridge_mcp_gateway.client_discovery import (
+          build_manual_stdio_snippets,
+          detect_installed_clients,
+      )
       from tools import airbridge_agent_admin
     except ModuleNotFoundError:
       gateway_package_dir = os.path.join(os.path.dirname(__file__), "mcp_gateway")
@@ -496,7 +501,16 @@ class AirBridgeMainWindow(QMainWindow):
       from airbridge_mcp_gateway.gateway_policy import GatewayPolicyStore
       from airbridge_mcp_gateway.credential_store import default_credential_store
       from airbridge_mcp_gateway.client_adapters import AntigravityAdapter, OpenCodeAdapter
+      from airbridge_mcp_gateway.client_discovery import (
+          build_manual_stdio_snippets,
+          detect_installed_clients,
+      )
       from tools import airbridge_agent_admin
+
+    self._detect_installed_clients_fn = detect_installed_clients
+    self._build_manual_stdio_snippets_fn = build_manual_stdio_snippets
+    self._gateway_client_detections = {}
+    self._gateway_known_registry_agents: set[str] = set()
 
     self.gateway_agent_admin = airbridge_agent_admin
     self.gateway_policy_store = GatewayPolicyStore.for_current_user()
@@ -886,11 +900,13 @@ class AirBridgeMainWindow(QMainWindow):
     gateway_agent_row = QHBoxLayout()
     gateway_agent_row.addWidget(QLabel("当前 Agent:"))
     self.cmb_gateway_agent = QComboBox()
-    for display_name, agent_id in GATEWAY_AGENT_PRESETS:
-      self.cmb_gateway_agent.addItem(f"{display_name} ({agent_id})", agent_id)
-    self.cmb_gateway_agent.addItem("自定义 Agent ID…", "__custom__")
-    self.cmb_gateway_agent.setMinimumWidth(230)
+    self.cmb_gateway_agent.setMinimumWidth(260)
     gateway_agent_row.addWidget(self.cmb_gateway_agent)
+    self.chk_gateway_only_ready = QCheckBox("仅显示已安装/已配置")
+    self.chk_gateway_only_ready.setToolTip(
+        "勾选后隐藏未安装且未配置的预设；已配置策略或存在凭据的 Agent（含自定义）始终保留显示。"
+    )
+    gateway_agent_row.addWidget(self.chk_gateway_only_ready)
     self.ipt_gateway_custom_agent_id = QLineEdit()
     self.ipt_gateway_custom_agent_id.setPlaceholderText("输入自定义 Agent ID（2–64 位）")
     self.ipt_gateway_custom_agent_id.setMaximumWidth(250)
@@ -899,6 +915,7 @@ class AirBridgeMainWindow(QMainWindow):
     self.lbl_gateway_selected_agent_summary = QLabel("")
     gateway_agent_row.addWidget(self.lbl_gateway_selected_agent_summary, stretch=1)
     gateway_tab_shell_layout.addLayout(gateway_agent_row)
+    self._rebuild_gateway_agent_combo()
 
     gateway_scroll = QScrollArea(gateway_tab)
     self.gateway_scroll = gateway_scroll
@@ -1032,6 +1049,17 @@ class AirBridgeMainWindow(QMainWindow):
     self.lbl_gateway_manual_client_instructions.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
     manual_layout.addWidget(self.lbl_gateway_manual_client_title)
     manual_layout.addWidget(self.lbl_gateway_manual_client_instructions)
+    manual_buttons = QHBoxLayout()
+    self.btn_gateway_copy_json = QPushButton("复制 JSON 配置")
+    self.btn_gateway_copy_toml = QPushButton("复制 TOML 配置")
+    self.btn_gateway_copy_cli = QPushButton("复制 CLI 命令")
+    self.btn_gateway_ai_prompt = QPushButton("AI 自配置提示词…")
+    manual_buttons.addWidget(self.btn_gateway_copy_json)
+    manual_buttons.addWidget(self.btn_gateway_copy_toml)
+    manual_buttons.addWidget(self.btn_gateway_copy_cli)
+    manual_buttons.addWidget(self.btn_gateway_ai_prompt)
+    manual_buttons.addStretch()
+    manual_layout.addLayout(manual_buttons)
     self.gateway_client_stack.addWidget(manual_client_panel)
 
     if not self.gateway_adapter_actions_enabled:
@@ -1100,7 +1128,12 @@ class AirBridgeMainWindow(QMainWindow):
     self.chk_gateway_enabled.stateChanged.connect(self._on_gateway_global_enabled_changed)
     self.chk_gateway_agent_enabled.stateChanged.connect(self._on_gateway_agent_enabled_changed)
     self.cmb_gateway_agent.currentIndexChanged.connect(self._on_gateway_agent_selection_changed)
+    self.chk_gateway_only_ready.toggled.connect(lambda _checked: self._rebuild_gateway_agent_combo())
     self.ipt_gateway_custom_agent_id.textChanged.connect(self._on_gateway_custom_agent_id_changed)
+    self.btn_gateway_copy_json.clicked.connect(lambda: self._copy_manual_stdio_snippet("json"))
+    self.btn_gateway_copy_toml.clicked.connect(lambda: self._copy_manual_stdio_snippet("toml"))
+    self.btn_gateway_copy_cli.clicked.connect(lambda: self._copy_manual_stdio_snippet("cli"))
+    self.btn_gateway_ai_prompt.clicked.connect(self._show_gateway_ai_prompt_dialog)
     self.cmb_gateway_scope_token.currentIndexChanged.connect(self._on_gateway_scope_token_changed)
     self.cmb_gateway_scope_profile.currentIndexChanged.connect(self._on_gateway_scope_profile_changed)
     self.btn_gateway_authorization_refresh.clicked.connect(self.refresh_gateway_authorization_controls)
@@ -1409,6 +1442,8 @@ class AirBridgeMainWindow(QMainWindow):
     self.chk_gateway_enabled.blockSignals(True)
     self.chk_gateway_enabled.setChecked(self._gateway_draft_enabled)
     self.chk_gateway_enabled.blockSignals(False)
+    self._refresh_gateway_agent_discovery()
+    self._rebuild_gateway_agent_combo()
     self._refresh_gateway_credential_status_for_selected()
     self._update_gateway_dirty_state()
     self.refresh_gateway_adapter_statuses()
@@ -1788,6 +1823,143 @@ class AirBridgeMainWindow(QMainWindow):
       )
     raise ValueError(f"Unsupported built-in Adapter Agent ID: {agent_id}")
 
+  def _refresh_gateway_agent_discovery(self):
+    try:
+      self._gateway_client_detections = self._detect_installed_clients_fn()
+    except Exception:
+      self._gateway_client_detections = {}
+    registry_agents: set[str] = set()
+    store = getattr(self, "gateway_security_store", None)
+    if store is not None:
+      try:
+        for token in store.list_tokens():
+          if self._gateway_token_is_active(token):
+            aid = str(token.get("agent_id") or "").strip().lower()
+            if aid:
+              registry_agents.add(aid)
+      except Exception:
+        pass
+    self._gateway_known_registry_agents = registry_agents
+
+  def _gateway_agent_status_badge(self, agent_id: str) -> tuple[bool, str]:
+    persisted = getattr(self, "_gateway_persisted_agents", {})
+    has_policy = agent_id in persisted
+    policy_on = bool(persisted.get(agent_id, False))
+    has_token = agent_id in getattr(self, "_gateway_known_registry_agents", set())
+    has_vault = self._gateway_agent_credential_present(agent_id)
+    detection = getattr(self, "_gateway_client_detections", {}).get(agent_id)
+    installed = bool(detection and detection.installed)
+
+    if policy_on and has_token and has_vault:
+      return True, " [已启用]"
+    if has_policy or has_token or has_vault:
+      return True, " [已配置·未启用]"
+    if installed:
+      return True, " [已安装]"
+    return False, ""
+
+  def _rebuild_gateway_agent_combo(self):
+    if not hasattr(self, "cmb_gateway_agent"):
+      return
+    previous_data = self.cmb_gateway_agent.currentData()
+    only_ready = bool(
+        hasattr(self, "chk_gateway_only_ready") and self.chk_gateway_only_ready.isChecked()
+    )
+    preset_ids = [aid for _name, aid in GATEWAY_AGENT_PRESETS]
+    extra_configured = sorted(
+        (
+            set(getattr(self, "_gateway_persisted_agents", {}).keys())
+            | set(getattr(self, "_gateway_known_registry_agents", set()))
+        )
+        - set(preset_ids)
+    )
+
+    ready_items: list[tuple[str, str]] = []
+    other_items: list[tuple[str, str]] = []
+    for display_name, agent_id in GATEWAY_AGENT_PRESETS:
+      is_ready, badge = self._gateway_agent_status_badge(agent_id)
+      label = f"{display_name} ({agent_id}){badge}"
+      if is_ready:
+        ready_items.append((label, agent_id))
+      else:
+        other_items.append((label, agent_id))
+    for agent_id in extra_configured:
+      _is_ready, badge = self._gateway_agent_status_badge(agent_id)
+      ready_items.append((f"{agent_id}{badge}", agent_id))
+
+    self.cmb_gateway_agent.blockSignals(True)
+    self.cmb_gateway_agent.clear()
+    for label, agent_id in ready_items:
+      self.cmb_gateway_agent.addItem(label, agent_id)
+    if not only_ready and other_items:
+      if ready_items:
+        self.cmb_gateway_agent.insertSeparator(self.cmb_gateway_agent.count())
+      for label, agent_id in other_items:
+        self.cmb_gateway_agent.addItem(label, agent_id)
+    self.cmb_gateway_agent.addItem("自定义 Agent ID…", "__custom__")
+
+    if previous_data is not None:
+      idx = self.cmb_gateway_agent.findData(previous_data)
+      if idx >= 0:
+        self.cmb_gateway_agent.setCurrentIndex(idx)
+    self.cmb_gateway_agent.blockSignals(False)
+
+  def _current_manual_stdio_snippets(self):
+    agent_id = self._selected_gateway_agent_id()
+    if not agent_id:
+      return None
+    exe_path = (
+        str(self.gateway_adapter_executable)
+        if getattr(self, "gateway_adapter_executable", None) is not None
+        else None
+    )
+    return self._build_manual_stdio_snippets_fn(
+        agent_id,
+        exe_path,
+        display_name=self._gateway_agent_display_name(agent_id),
+    )
+
+  def _copy_gateway_text(self, text: str, label: str):
+    clipboard = QApplication.clipboard()
+    if clipboard is not None:
+      clipboard.setText(text)
+    self.lbl_gateway_policy_status.setText(f"已将{label}复制到剪贴板。")
+
+  def _copy_manual_stdio_snippet(self, kind: str):
+    snippets = self._current_manual_stdio_snippets()
+    if snippets is None:
+      return
+    if kind == "json":
+      self._copy_gateway_text(snippets.json_snippet, "通用 JSON MCP 配置")
+    elif kind == "toml":
+      self._copy_gateway_text(snippets.toml_snippet, "Codex TOML 配置")
+    elif kind == "cli" and snippets.cli_command:
+      self._copy_gateway_text(snippets.cli_command, "CLI 添加命令")
+
+  def _show_gateway_ai_prompt_dialog(self):
+    snippets = self._current_manual_stdio_snippets()
+    if snippets is None:
+      return
+    dialog = QDialog(self)
+    dialog.setWindowTitle("AI 自配置提示词")
+    dialog.resize(620, 360)
+    layout = QVBoxLayout(dialog)
+    hint = QLabel("复制下方提示词粘贴到目标 AI 客户端对话中，由客户端自动完成 MCP STDIO 配置：")
+    hint.setWordWrap(True)
+    layout.addWidget(hint)
+    editor = QTextEdit(dialog)
+    editor.setReadOnly(True)
+    editor.setPlainText(snippets.ai_prompt)
+    layout.addWidget(editor)
+    buttons = QDialogButtonBox(dialog)
+    copy_btn = buttons.addButton("复制到剪贴板", QDialogButtonBox.ButtonRole.AcceptRole)
+    close_btn = buttons.addButton("关闭", QDialogButtonBox.ButtonRole.RejectRole)
+    copy_btn.clicked.connect(lambda: self._copy_gateway_text(snippets.ai_prompt, "AI 自配置提示词"))
+    copy_btn.clicked.connect(dialog.accept)
+    close_btn.clicked.connect(dialog.reject)
+    layout.addWidget(buttons)
+    dialog.exec()
+
   def _refresh_gateway_client_panel(self):
     agent_id = self._selected_gateway_agent_id()
     if agent_id in ("antigravity", "opencode"):
@@ -1795,29 +1967,21 @@ class AirBridgeMainWindow(QMainWindow):
       self.gateway_builtin_adapter_stack.setCurrentIndex(0 if agent_id == "antigravity" else 1)
       return
     self.gateway_client_stack.setCurrentIndex(1)
-    if not agent_id:
+    snippets = self._current_manual_stdio_snippets()
+    if snippets is None:
       self.lbl_gateway_manual_client_title.setText("通用 STDIO 接入 · Agent ID 无效")
       self.lbl_gateway_manual_client_instructions.setText("请输入合法 Agent ID 后查看接入指引。")
+      self.btn_gateway_copy_json.setEnabled(False)
+      self.btn_gateway_copy_toml.setEnabled(False)
+      self.btn_gateway_copy_cli.setEnabled(False)
+      self.btn_gateway_ai_prompt.setEnabled(False)
       return
     self.lbl_gateway_manual_client_title.setText(f"{self._gateway_agent_display_name(agent_id)} · 手动 STDIO 接入")
-    self.lbl_gateway_manual_client_instructions.setText(
-        "启动命令：AirBridge.exe mcp stdio\n"
-        f"环境变量：AIRBRIDGE_AGENT_ID={agent_id}\n\n"
-        "通用 JSON MCP 配置示例：\n"
-        "{\n"
-        '  "mcpServers": { "airbridge": {\n'
-        '    "command": "C:\\\\Program Files\\\\AirBridge\\\\AirBridge.exe",\n'
-        '    "args": ["mcp", "stdio"],\n'
-        f'    "env": {{ "AIRBRIDGE_AGENT_ID": "{agent_id}" }}\n'
-        "  }}\n"
-        "}\n\n"
-        "Codex TOML 示例：\n"
-        "[mcp_servers.airbridge]\n"
-        'command = "C:\\\\Program Files\\\\AirBridge\\\\AirBridge.exe"\n'
-        'args = ["mcp", "stdio"]\n'
-        f'env = {{ AIRBRIDGE_AGENT_ID = "{agent_id}" }}\n\n'
-        "将 command 替换为本机 AirBridge.exe 的实际完整路径；客户端配置由用户自行保存。"
-    )
+    self.lbl_gateway_manual_client_instructions.setText(snippets.display_text)
+    self.btn_gateway_copy_json.setEnabled(True)
+    self.btn_gateway_copy_toml.setEnabled(True)
+    self.btn_gateway_copy_cli.setEnabled(bool(snippets.cli_command))
+    self.btn_gateway_ai_prompt.setEnabled(True)
 
   def refresh_gateway_adapter_statuses(self):
     """Inspect only the two supported current-user global client configurations."""

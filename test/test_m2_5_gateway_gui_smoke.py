@@ -743,7 +743,11 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                     self.assertIn("AirBridge.exe mcp stdio", guide)
                     self.assertIn("AIRBRIDGE_AGENT_ID=codex", guide)
                     self.assertIn("mcp_servers.airbridge", guide)
-                    self.assertEqual(manual.findChildren(airbridge_ui.QPushButton), [])
+                    button_texts = [btn.text() for btn in manual.findChildren(airbridge_ui.QPushButton)]
+                    self.assertEqual(
+                        button_texts,
+                        ["复制 JSON 配置", "复制 TOML 配置", "复制 CLI 命令", "AI 自配置提示词…"],
+                    )
 
                     window.cmb_gateway_agent.setCurrentIndex(window.cmb_gateway_agent.findData("claude-code"))
                     self.assertEqual(window.gateway_client_stack.currentIndex(), 1)
@@ -931,6 +935,94 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                         (False, {}),
                     )
                     self.assertFalse(window.gateway_policy_store.path.exists())
+                finally:
+                    window.close()
+                    deadline = __import__("time").monotonic() + 2.0
+                    while not window._shutdown_completed and __import__("time").monotonic() < deadline:
+                        self.qt_app.processEvents()
+                        __import__("time").sleep(0.01)
+                    self.assertTrue(window._shutdown_completed)
+
+    def test_agent_discovery_grouping_and_ready_filter_keep_configured_custom_agent(self):
+        with tempfile.TemporaryDirectory(prefix="airbridge-gateway-discovery-") as temp:
+            env = _isolated_user_environment(temp)
+            home = Path(env["USERPROFILE"])
+            home.mkdir(parents=True, exist_ok=True)
+            (home / ".cursor").mkdir(parents=True, exist_ok=True)
+            policy_store = GatewayPolicyStore(Path(env["LOCALAPPDATA"]) / "AirBridge" / "gateway.json")
+            policy_store.write(enabled=True, agents={"custom-lab": False})
+
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch(
+                    "airbridge_mcp_gateway.credential_store.default_credential_store",
+                    return_value=_CredentialStoreProbe(),
+                ),
+                patch.object(serial_worker.SerialWorker, "start", lambda _self: None),
+                patch.object(serial_worker, "RequestBroker", _NoopRequestBroker),
+                patch.object(airbridge_ui, "AntigravityIPCServer", _NoopAntigravityIPCServer),
+            ):
+                window = airbridge_ui.AirBridgeMainWindow()
+                try:
+                    cursor_idx = window.cmb_gateway_agent.findData("cursor")
+                    custom_idx = window.cmb_gateway_agent.findData("custom-lab")
+                    dsh_idx = window.cmb_gateway_agent.findData("dsh")
+                    self.assertGreaterEqual(cursor_idx, 0)
+                    self.assertGreaterEqual(custom_idx, 0)
+                    self.assertGreater(dsh_idx, cursor_idx)
+                    self.assertIn("[已安装]", window.cmb_gateway_agent.itemText(cursor_idx))
+                    self.assertIn("[已配置·未启用]", window.cmb_gateway_agent.itemText(custom_idx))
+
+                    window.chk_gateway_only_ready.setChecked(True)
+                    self.assertGreaterEqual(window.cmb_gateway_agent.findData("cursor"), 0)
+                    self.assertGreaterEqual(window.cmb_gateway_agent.findData("custom-lab"), 0)
+                    self.assertEqual(window.cmb_gateway_agent.findData("dsh"), -1)
+                    self.assertGreaterEqual(window.cmb_gateway_agent.findData("__custom__"), 0)
+                finally:
+                    window.close()
+                    deadline = __import__("time").monotonic() + 2.0
+                    while not window._shutdown_completed and __import__("time").monotonic() < deadline:
+                        self.qt_app.processEvents()
+                        __import__("time").sleep(0.01)
+                    self.assertTrue(window._shutdown_completed)
+
+    def test_manual_stdio_uses_real_exe_path_and_copies_snippets_without_secret(self):
+        with tempfile.TemporaryDirectory(prefix="airbridge-gateway-copy-") as temp:
+            env = _isolated_user_environment(temp)
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch(
+                    "airbridge_mcp_gateway.credential_store.default_credential_store",
+                    return_value=_CredentialStoreProbe(),
+                ),
+                patch.object(serial_worker.SerialWorker, "start", lambda _self: None),
+                patch.object(serial_worker, "RequestBroker", _NoopRequestBroker),
+                patch.object(airbridge_ui, "AntigravityIPCServer", _NoopAntigravityIPCServer),
+            ):
+                window = airbridge_ui.AirBridgeMainWindow()
+                try:
+                    real_exe = Path(r"D:\Apps\AirBridge\AirBridge.exe")
+                    window.gateway_adapter_executable = real_exe
+                    window.cmb_gateway_agent.setCurrentIndex(window.cmb_gateway_agent.findData("codex"))
+
+                    guide = window.lbl_gateway_manual_client_instructions.text()
+                    self.assertIn(str(real_exe), guide)
+                    self.assertNotIn("C:\\\\Program Files", guide)
+
+                    window.btn_gateway_copy_json.click()
+                    copied_json = json.loads(QApplication.clipboard().text())
+                    self.assertEqual(copied_json["mcpServers"]["airbridge"]["command"], str(real_exe))
+                    self.assertEqual(copied_json["mcpServers"]["airbridge"]["env"], {"AIRBRIDGE_AGENT_ID": "codex"})
+
+                    window.btn_gateway_copy_toml.click()
+                    copied_toml = QApplication.clipboard().text()
+                    self.assertIn('AIRBRIDGE_AGENT_ID = "codex"', copied_toml)
+                    self.assertNotIn("Bearer", copied_toml)
+
+                    window.btn_gateway_copy_cli.click()
+                    copied_cli = QApplication.clipboard().text()
+                    self.assertIn("codex mcp add airbridge", copied_cli)
+                    self.assertIn(str(real_exe), copied_cli)
                 finally:
                     window.close()
                     deadline = __import__("time").monotonic() + 2.0
