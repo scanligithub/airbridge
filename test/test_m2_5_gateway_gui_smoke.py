@@ -1087,6 +1087,21 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                     section_sizes = window.gateway_sections_splitter.sizes()
                     self.assertGreater(section_sizes[1], section_sizes[0])
                     self.assertGreater(section_sizes[1], section_sizes[2])
+
+                    # Line spacing inside 01/02 must remain fixed when dragged taller.
+                    window.gateway_sections_splitter.setSizes([280, 120, 120])
+                    self.qt_app.processEvents()
+                    cred_gap_tall = (
+                        window.lbl_gateway_token_summary.y()
+                        - window.chk_gateway_agent_enabled.geometry().bottom()
+                    )
+                    window.gateway_sections_splitter.setSizes([120, 280, 120])
+                    self.qt_app.processEvents()
+                    cred_gap_short = (
+                        window.lbl_gateway_token_summary.y()
+                        - window.chk_gateway_agent_enabled.geometry().bottom()
+                    )
+                    self.assertEqual(cred_gap_tall, cred_gap_short)
                 finally:
                     window.close()
                     deadline = __import__("time").monotonic() + 2.0
