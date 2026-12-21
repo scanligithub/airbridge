@@ -68,6 +68,7 @@ def test_build_manual_stdio_snippets_with_real_executable():
 
     assert 'command = "D:\\\\Tools\\\\AirBridge\\\\AirBridge.exe"' in snippets.toml_snippet
     assert 'AIRBRIDGE_AGENT_ID = "codex"' in snippets.toml_snippet
+    assert "Codex TOML 配置：" in snippets.display_text
     assert snippets.cli_command is not None
     assert "codex mcp add airbridge" in snippets.cli_command
     assert exe_path in snippets.ai_prompt
@@ -75,11 +76,22 @@ def test_build_manual_stdio_snippets_with_real_executable():
     assert "Bearer" not in snippets.ai_prompt
 
 
+def test_build_manual_stdio_snippets_omits_toml_for_json_only_presets():
+    exe_path = r"D:\Tools\AirBridge\AirBridge.exe"
+    for agent_id in ("dsh", "cursor", "claude-code", "gemini-cli", "workbuddy"):
+        snippets = build_manual_stdio_snippets(agent_id, exe_path)
+        assert snippets.toml_snippet is None
+        assert "TOML" not in snippets.display_text
+        assert "Codex" not in snippets.display_text
+
+
 def test_build_manual_stdio_snippets_placeholder_when_none():
     snippets = build_manual_stdio_snippets("my-custom-agent", None)
 
     assert snippets.is_placeholder is True
     assert "python.exe" not in snippets.command_path.lower()
+    assert snippets.toml_snippet is not None
+    assert "通用 TOML 配置（如 Codex）：" in snippets.display_text
     assert snippets.cli_command is None
     assert "源码" in snippets.display_text
     assert "my-custom-agent" in snippets.ai_prompt
