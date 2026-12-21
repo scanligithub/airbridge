@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFileDialog,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -951,15 +952,19 @@ class AirBridgeMainWindow(QMainWindow):
     gateway_tab_shell_layout.addLayout(gateway_agent_row)
     self._rebuild_gateway_agent_combo()
 
-    gateway_scroll = QScrollArea(gateway_tab)
-    self.gateway_scroll = gateway_scroll
-    gateway_scroll.setWidgetResizable(True)
-    gateway_content = QWidget()
-    gateway_layout = QVBoxLayout(gateway_content)
-    gateway_layout.setContentsMargins(2, 2, 2, 2)
-    gateway_layout.setSpacing(8)
-    gateway_scroll.setWidget(gateway_content)
-    gateway_tab_shell_layout.addWidget(gateway_scroll, stretch=1)
+    self.gateway_sections_splitter = QSplitter(Qt.Orientation.Vertical, gateway_tab)
+    self.gateway_sections_splitter.setChildrenCollapsible(False)
+    self.gateway_sections_splitter.setHandleWidth(6)
+
+    def _wrap_gateway_section(widget: QWidget) -> QScrollArea:
+      pane = QScrollArea()
+      pane.setWidgetResizable(True)
+      pane.setFrameShape(QFrame.Shape.NoFrame)
+      pane.setMinimumHeight(60)
+      pane.setWidget(widget)
+      return pane
+
+    gateway_tab_shell_layout.addWidget(self.gateway_sections_splitter, stretch=1)
 
     # 01 · One Agent's access policy and credential lifecycle.
     self.gateway_credential_group = QGroupBox("01 · Agent 接入与凭据")
@@ -986,7 +991,9 @@ class AirBridgeMainWindow(QMainWindow):
     )
     self.lbl_gateway_credential_note.setWordWrap(True)
     credential_layout.addWidget(self.lbl_gateway_credential_note)
-    gateway_layout.addWidget(self.gateway_credential_group)
+    credential_scroll = _wrap_gateway_section(self.gateway_credential_group)
+    self.gateway_scroll = credential_scroll
+    self.gateway_sections_splitter.addWidget(credential_scroll)
 
     # 02 · Scope profiles update the selected existing token in place.
     self.gateway_authorization_group = QGroupBox("02 · Scope 权限管理")
@@ -1033,7 +1040,7 @@ class AirBridgeMainWindow(QMainWindow):
     authorization_note.setWordWrap(True)
     authorization_note.setStyleSheet("color: #A8A8A8;")
     authorization_layout.addWidget(authorization_note)
-    gateway_layout.addWidget(self.gateway_authorization_group)
+    self.gateway_sections_splitter.addWidget(_wrap_gateway_section(self.gateway_authorization_group))
 
     # 03 · Built-in adapters are available only for the two implemented clients.
     self.gateway_client_group = QGroupBox("03 · MCP 客户端接入")
@@ -1105,14 +1112,23 @@ class AirBridgeMainWindow(QMainWindow):
       adapter_note.setWordWrap(True)
       client_layout.addWidget(adapter_note)
     client_layout.addWidget(self.gateway_client_stack)
-    gateway_layout.addWidget(self.gateway_client_group)
-    gateway_layout.addWidget(QLabel(
+    client_section_container = QWidget()
+    client_section_layout = QVBoxLayout(client_section_container)
+    client_section_layout.setContentsMargins(0, 0, 0, 0)
+    client_section_layout.setSpacing(6)
+    client_section_layout.addWidget(self.gateway_client_group)
+    client_section_layout.addWidget(QLabel(
         "Gateway 策略仅保存当前 Windows 用户的本机 MCP STDIO 接入状态；不创建网络监听器，也不影响 A/B 串口通信。"
     ))
     self.lbl_gateway_policy_status = QLabel("")
     self.lbl_gateway_policy_status.setWordWrap(True)
-    gateway_layout.addWidget(self.lbl_gateway_policy_status)
-    gateway_layout.addStretch()
+    client_section_layout.addWidget(self.lbl_gateway_policy_status)
+    client_section_layout.addStretch()
+    self.gateway_sections_splitter.addWidget(_wrap_gateway_section(client_section_container))
+    self.gateway_sections_splitter.setStretchFactor(0, 1)
+    self.gateway_sections_splitter.setStretchFactor(1, 2)
+    self.gateway_sections_splitter.setStretchFactor(2, 2)
+    self.gateway_sections_splitter.setSizes([145, 220, 180])
 
     # Compatibility aliases for existing in-module callers/tests; these point
     # at the current selected-Agent controls, not separate hard-coded agents.

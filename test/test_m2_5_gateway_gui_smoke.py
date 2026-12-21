@@ -827,11 +827,11 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                     window.resize(1160, 820)
                     self.assertNotIn(
                         window.chk_gateway_enabled,
-                        window.gateway_scroll.widget().findChildren(airbridge_ui.QCheckBox),
+                        window.gateway_sections_splitter.findChildren(airbridge_ui.QCheckBox),
                     )
                     self.assertNotIn(
                         window.btn_gateway_save,
-                        window.gateway_scroll.widget().findChildren(airbridge_ui.QPushButton),
+                        window.gateway_sections_splitter.findChildren(airbridge_ui.QPushButton),
                     )
                     self.assertEqual(
                         window.gateway_workspace_status_group.findChildren(airbridge_ui.QPushButton),
@@ -1072,6 +1072,21 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                     self.qt_app.processEvents()
                     sizes = window.main_splitter.sizes()
                     self.assertGreater(sizes[0], sizes[1])
+
+                    window.show()
+                    window.tabs.setCurrentIndex(window.tabs.count() - 1)
+                    self.qt_app.processEvents()
+                    self.assertEqual(
+                        window.gateway_sections_splitter.orientation(),
+                        airbridge_ui.Qt.Orientation.Vertical,
+                    )
+                    self.assertEqual(window.gateway_sections_splitter.count(), 3)
+                    self.assertFalse(window.gateway_sections_splitter.childrenCollapsible())
+                    window.gateway_sections_splitter.setSizes([80, 320, 120])
+                    self.qt_app.processEvents()
+                    section_sizes = window.gateway_sections_splitter.sizes()
+                    self.assertGreater(section_sizes[1], section_sizes[0])
+                    self.assertGreater(section_sizes[1], section_sizes[2])
                 finally:
                     window.close()
                     deadline = __import__("time").monotonic() + 2.0
