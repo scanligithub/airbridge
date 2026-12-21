@@ -991,6 +991,7 @@ class AirBridgeMainWindow(QMainWindow):
     )
     self.lbl_gateway_credential_note.setWordWrap(True)
     credential_layout.addWidget(self.lbl_gateway_credential_note)
+    credential_layout.addStretch()
     credential_scroll = _wrap_gateway_section(self.gateway_credential_group)
     self.gateway_scroll = credential_scroll
     self.gateway_sections_splitter.addWidget(credential_scroll)
@@ -1040,6 +1041,7 @@ class AirBridgeMainWindow(QMainWindow):
     authorization_note.setWordWrap(True)
     authorization_note.setStyleSheet("color: #A8A8A8;")
     authorization_layout.addWidget(authorization_note)
+    authorization_layout.addStretch()
     self.gateway_sections_splitter.addWidget(_wrap_gateway_section(self.gateway_authorization_group))
 
     # 03 · Built-in adapters are available only for the two implemented clients.
@@ -1103,6 +1105,7 @@ class AirBridgeMainWindow(QMainWindow):
     manual_buttons.addWidget(self.btn_gateway_ai_prompt)
     manual_buttons.addStretch()
     manual_layout.addLayout(manual_buttons)
+    manual_layout.addStretch()
     self.gateway_client_stack.addWidget(manual_client_panel)
 
     if not self.gateway_adapter_actions_enabled:
@@ -1112,6 +1115,7 @@ class AirBridgeMainWindow(QMainWindow):
       adapter_note.setWordWrap(True)
       client_layout.addWidget(adapter_note)
     client_layout.addWidget(self.gateway_client_stack)
+    client_layout.addStretch()
     client_section_container = QWidget()
     client_section_layout = QVBoxLayout(client_section_container)
     client_section_layout.setContentsMargins(0, 0, 0, 0)
