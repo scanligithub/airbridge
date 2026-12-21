@@ -1931,8 +1931,8 @@ class AirBridgeMainWindow(QMainWindow):
       return
     if kind == "json":
       self._copy_gateway_text(snippets.json_snippet, "通用 JSON MCP 配置")
-    elif kind == "toml":
-      self._copy_gateway_text(snippets.toml_snippet, "Codex TOML 配置")
+    elif kind == "toml" and snippets.toml_snippet:
+      self._copy_gateway_text(snippets.toml_snippet, "TOML 配置")
     elif kind == "cli" and snippets.cli_command:
       self._copy_gateway_text(snippets.cli_command, "CLI 添加命令")
 
@@ -1979,7 +1979,7 @@ class AirBridgeMainWindow(QMainWindow):
     self.lbl_gateway_manual_client_title.setText(f"{self._gateway_agent_display_name(agent_id)} · 手动 STDIO 接入")
     self.lbl_gateway_manual_client_instructions.setText(snippets.display_text)
     self.btn_gateway_copy_json.setEnabled(True)
-    self.btn_gateway_copy_toml.setEnabled(True)
+    self.btn_gateway_copy_toml.setEnabled(bool(snippets.toml_snippet))
     self.btn_gateway_copy_cli.setEnabled(bool(snippets.cli_command))
     self.btn_gateway_ai_prompt.setEnabled(True)
 

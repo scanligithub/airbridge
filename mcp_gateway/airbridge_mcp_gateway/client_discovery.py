@@ -26,13 +26,14 @@ class ManualStdioSnippets:
     command_path: str
     is_placeholder: bool
     json_snippet: str
-    toml_snippet: str
+    toml_snippet: str | None
     cli_command: str | None
     ai_prompt: str
     display_text: str
 
 
 _PLACEHOLDER_EXECUTABLE = r"C:\Program Files\AirBridge\AirBridge.exe"
+_JSON_ONLY_PRESET_AGENTS = frozenset({"claude-code", "cursor", "gemini-cli", "workbuddy", "dsh"})
 
 
 def _candidate_paths(
@@ -134,12 +135,27 @@ def _cli_command_for_agent(agent_id: str, command_path: str) -> str | None:
     return None
 
 
+def _toml_snippet_for_agent(agent_id: str, command_path: str) -> tuple[str | None, str | None]:
+    if agent_id in _JSON_ONLY_PRESET_AGENTS:
+        return None, None
+    toml_cmd = json.dumps(command_path, ensure_ascii=False)
+    toml_agent = json.dumps(agent_id, ensure_ascii=False)
+    snippet = (
+        "[mcp_servers.airbridge]\n"
+        f"command = {toml_cmd}\n"
+        'args = ["mcp", "stdio"]\n'
+        f"env = {{ AIRBRIDGE_AGENT_ID = {toml_agent} }}"
+    )
+    heading = "Codex TOML 配置：" if agent_id == "codex" else "通用 TOML 配置（如 Codex）："
+    return heading, snippet
+
+
 def build_manual_stdio_snippets(
     agent_id: str,
     executable_path: str | os.PathLike[str] | None,
     display_name: str | None = None,
 ) -> ManualStdioSnippets:
-    """Build JSON, TOML, optional CLI command, and AI self-setup prompt for manual STDIO."""
+    """Build JSON, optional TOML, optional CLI command, and AI self-setup prompt for manual STDIO."""
     raw_exe = str(executable_path).strip() if executable_path is not None else ""
     is_placeholder = not bool(raw_exe)
     command_path = raw_exe or _PLACEHOLDER_EXECUTABLE
@@ -155,14 +171,7 @@ def build_manual_stdio_snippets(
     }
     json_snippet = json.dumps(json_payload, indent=2, ensure_ascii=False)
 
-    toml_cmd = json.dumps(command_path, ensure_ascii=False)
-    toml_agent = json.dumps(agent_id, ensure_ascii=False)
-    toml_snippet = (
-        "[mcp_servers.airbridge]\n"
-        f"command = {toml_cmd}\n"
-        'args = ["mcp", "stdio"]\n'
-        f"env = {{ AIRBRIDGE_AGENT_ID = {toml_agent} }}"
-    )
+    toml_heading, toml_snippet = _toml_snippet_for_agent(agent_id, command_path)
 
     cli_command = _cli_command_for_agent(agent_id, command_path)
     target_label = display_name or agent_id
@@ -183,6 +192,7 @@ def build_manual_stdio_snippets(
         "4. 修改完成后，告诉我实际修改的配置文件路径，并提醒我重启或重载 MCP 客户端使其生效。"
     )
 
+    toml_block = f"\n\n{toml_heading}\n{toml_snippet}" if (toml_heading and toml_snippet) else ""
     cli_block = f"\n\nCLI 一键添加命令参考：\n{cli_command}" if cli_command else ""
     path_hint = (
         "当前为源码运行模式，示例路径为占位符；请替换为正式安装的 AirBridge.exe 路径。"
@@ -195,9 +205,8 @@ def build_manual_stdio_snippets(
         f"环境变量：AIRBRIDGE_AGENT_ID={agent_id}\n"
         f"{path_hint}\n\n"
         "通用 JSON MCP 配置：\n"
-        f"{json_snippet}\n\n"
-        "Codex TOML 配置：\n"
-        f"{toml_snippet}"
+        f"{json_snippet}"
+        f"{toml_block}"
         f"{cli_block}"
         f"{placeholder_note}"
     )

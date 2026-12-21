@@ -1023,6 +1023,15 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                     copied_cli = QApplication.clipboard().text()
                     self.assertIn("codex mcp add airbridge", copied_cli)
                     self.assertIn(str(real_exe), copied_cli)
+                    self.assertTrue(window.btn_gateway_copy_toml.isEnabled())
+
+                    window.cmb_gateway_agent.setCurrentIndex(window.cmb_gateway_agent.findData("dsh"))
+                    dsh_guide = window.lbl_gateway_manual_client_instructions.text()
+                    self.assertIn("AIRBRIDGE_AGENT_ID=dsh", dsh_guide)
+                    self.assertNotIn("Codex", dsh_guide)
+                    self.assertNotIn("TOML", dsh_guide)
+                    self.assertFalse(window.btn_gateway_copy_toml.isEnabled())
+                    self.assertFalse(window.btn_gateway_copy_cli.isEnabled())
                 finally:
                     window.close()
                     deadline = __import__("time").monotonic() + 2.0
