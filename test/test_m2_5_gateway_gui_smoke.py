@@ -1040,6 +1040,46 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                         __import__("time").sleep(0.01)
                     self.assertTrue(window._shutdown_completed)
 
+    def test_builtin_adapter_panel_tracks_active_page_height_and_splitter_resizes(self):
+        with tempfile.TemporaryDirectory(prefix="airbridge-gateway-layout-") as temp:
+            env = _isolated_user_environment(temp)
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch(
+                    "airbridge_mcp_gateway.credential_store.default_credential_store",
+                    return_value=_CredentialStoreProbe(),
+                ),
+                patch.object(serial_worker.SerialWorker, "start", lambda _self: None),
+                patch.object(serial_worker, "RequestBroker", _NoopRequestBroker),
+                patch.object(airbridge_ui, "AntigravityIPCServer", _NoopAntigravityIPCServer),
+            ):
+                window = airbridge_ui.AirBridgeMainWindow()
+                try:
+                    self.assertEqual(window.main_splitter.orientation(), airbridge_ui.Qt.Orientation.Vertical)
+                    self.assertEqual(window.main_splitter.count(), 2)
+                    self.assertFalse(window.main_splitter.childrenCollapsible())
+
+                    window.cmb_gateway_agent.setCurrentIndex(window.cmb_gateway_agent.findData("codex"))
+                    self.qt_app.processEvents()
+                    manual_hint_height = window.gateway_client_stack.sizeHint().height()
+
+                    window.cmb_gateway_agent.setCurrentIndex(window.cmb_gateway_agent.findData("opencode"))
+                    self.qt_app.processEvents()
+                    opencode_hint_height = window.gateway_client_stack.sizeHint().height()
+                    self.assertLess(opencode_hint_height, manual_hint_height)
+
+                    window.main_splitter.setSizes([620, 100])
+                    self.qt_app.processEvents()
+                    sizes = window.main_splitter.sizes()
+                    self.assertGreater(sizes[0], sizes[1])
+                finally:
+                    window.close()
+                    deadline = __import__("time").monotonic() + 2.0
+                    while not window._shutdown_completed and __import__("time").monotonic() < deadline:
+                        self.qt_app.processEvents()
+                        __import__("time").sleep(0.01)
+                    self.assertTrue(window._shutdown_completed)
+
 
 
 if __name__ == "__main__":

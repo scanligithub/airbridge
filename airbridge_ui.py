@@ -39,6 +39,8 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
+    QSplitter,
     QStackedWidget,
     QTabWidget,
     QTableWidget,
@@ -421,7 +423,39 @@ QProgressBar { border: 1px solid #3E3E42; text-align: center; background-color: 
 QProgressBar::chunk { background-color: #388A34; }
 QTableWidget { background-color: #252526; gridline-color: #3E3E42; border: 1px solid #3E3E42; color: #D4D4D4; }
 QHeaderView::section { background-color: #2D2D30; color: white; padding: 4px; border: 1px solid #3E3E42; font-weight: bold; }
+QSplitter::handle:vertical { background-color: #2D2D30; border-top: 1px solid #3E3E42; border-bottom: 1px solid #3E3E42; }
+QSplitter::handle:vertical:hover { background-color: #0E639C; }
 """
+
+
+class _AutoHeightStackedWidget(QStackedWidget):
+  """QStackedWidget whose preferred height tracks only the active page."""
+
+  def __init__(self, parent=None):
+    super().__init__(parent)
+    self.currentChanged.connect(self._sync_page_policies)
+
+  def addWidget(self, widget: QWidget) -> int:
+    idx = super().addWidget(widget)
+    self._sync_page_policies(self.currentIndex())
+    return idx
+
+  def _sync_page_policies(self, current_index: int) -> None:
+    for i in range(self.count()):
+      page = self.widget(i)
+      if page is None:
+        continue
+      policy = QSizePolicy.Policy.Preferred if i == current_index else QSizePolicy.Policy.Ignored
+      page.setSizePolicy(QSizePolicy.Policy.Preferred, policy)
+    self.updateGeometry()
+
+  def sizeHint(self):
+    current = self.currentWidget()
+    return current.sizeHint() if current is not None else super().sizeHint()
+
+  def minimumSizeHint(self):
+    current = self.currentWidget()
+    return current.minimumSizeHint() if current is not None else super().minimumSizeHint()
 
 
 GATEWAY_AGENT_PRESETS = (
@@ -1004,9 +1038,9 @@ class AirBridgeMainWindow(QMainWindow):
     # 03 · Built-in adapters are available only for the two implemented clients.
     self.gateway_client_group = QGroupBox("03 · MCP 客户端接入")
     client_layout = QVBoxLayout(self.gateway_client_group)
-    self.gateway_client_stack = QStackedWidget()
+    self.gateway_client_stack = _AutoHeightStackedWidget()
 
-    self.gateway_builtin_adapter_stack = QStackedWidget()
+    self.gateway_builtin_adapter_stack = _AutoHeightStackedWidget()
     antigravity_adapter_group = QGroupBox("Antigravity App / IDE · 内置 Adapter")
     antigravity_adapter_layout = QVBoxLayout(antigravity_adapter_group)
     self.lbl_gateway_antigravity_adapter_path = QLabel("")
@@ -1021,6 +1055,7 @@ class AirBridgeMainWindow(QMainWindow):
     antigravity_adapter_layout.addWidget(self.lbl_gateway_antigravity_adapter_path)
     antigravity_adapter_layout.addWidget(self.lbl_gateway_antigravity_adapter_status)
     antigravity_adapter_layout.addLayout(antigravity_adapter_buttons)
+    antigravity_adapter_layout.addStretch()
     self.gateway_builtin_adapter_stack.addWidget(antigravity_adapter_group)
 
     opencode_adapter_group = QGroupBox("OpenCode Desktop / CLI · 内置 Adapter")
@@ -1037,6 +1072,7 @@ class AirBridgeMainWindow(QMainWindow):
     opencode_adapter_layout.addWidget(self.lbl_gateway_opencode_adapter_path)
     opencode_adapter_layout.addWidget(self.lbl_gateway_opencode_adapter_status)
     opencode_adapter_layout.addLayout(opencode_adapter_buttons)
+    opencode_adapter_layout.addStretch()
     self.gateway_builtin_adapter_stack.addWidget(opencode_adapter_group)
     self.gateway_client_stack.addWidget(self.gateway_builtin_adapter_stack)
 
@@ -1097,9 +1133,7 @@ class AirBridgeMainWindow(QMainWindow):
     self.tabs.addTab(gateway_tab, "MCP Gateway")
     self.refresh_gateway_settings(discard_drafts=True)
 
-    main_layout.addWidget(self.tabs, stretch=2)
-
-    # 3. 底部控制台
+    # 3. 底部控制台（支持通过垂直分隔条由鼠标拖动调整上下区域大小）
     console_group = QGroupBox("控制台输出")
     console_layout = QVBoxLayout(console_group)
     console_top_bar = QHBoxLayout()
@@ -1115,7 +1149,18 @@ class AirBridgeMainWindow(QMainWindow):
     self.txt_console = QTextEdit()
     self.txt_console.setReadOnly(True)
     console_layout.addWidget(self.txt_console)
-    main_layout.addWidget(console_group, stretch=1)
+
+    self.tabs.setMinimumHeight(180)
+    console_group.setMinimumHeight(70)
+    self.main_splitter = QSplitter(Qt.Orientation.Vertical)
+    self.main_splitter.setChildrenCollapsible(False)
+    self.main_splitter.setHandleWidth(6)
+    self.main_splitter.addWidget(self.tabs)
+    self.main_splitter.addWidget(console_group)
+    self.main_splitter.setStretchFactor(0, 2)
+    self.main_splitter.setStretchFactor(1, 1)
+    self.main_splitter.setSizes([520, 220])
+    main_layout.addWidget(self.main_splitter, stretch=1)
 
   def bind_events(self):
     self.btn_refresh.clicked.connect(self.scan_ports)
