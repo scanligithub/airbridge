@@ -339,6 +339,9 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                     )
                     token_id = registry.tokens[0]["token_id"]
                     self.assertEqual(window.cmb_gateway_scope_token.currentData(), token_id)
+                    self.assertTrue(window.cmb_gateway_scope_token.isHidden())
+                    self.assertFalse(window.lbl_gateway_scope_token_single.isHidden())
+                    self.assertIn(token_id[:12], window.lbl_gateway_scope_token_single.text())
                     window.cmb_gateway_scope_profile.setCurrentIndex(
                         window.cmb_gateway_scope_profile.findData("workspace_rw")
                     )
@@ -555,6 +558,9 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                     self.assertEqual(window.cmb_gateway_scope_profile.currentData(), "read_only")
                     self.assertIn("完全一致", window.lbl_gateway_scope_preview.text())
                     self.assertIn("fs.workspace.open", window.lbl_gateway_current_scopes.text())
+                    codex_idx = window.cmb_gateway_agent.findData("codex")
+                    self.assertGreaterEqual(codex_idx, 0)
+                    self.assertIn("[已配置·未启用]", window.cmb_gateway_agent.itemText(codex_idx))
                 finally:
                     window.close()
                     deadline = __import__("time").monotonic() + 2.0
@@ -667,6 +673,9 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                     enabled, agents = real_store.read_snapshot()
                     self.assertFalse(agents["codex"])
                     self.assertFalse(credential_store.exists("codex"))
+                    codex_idx = window.cmb_gateway_agent.findData("codex")
+                    self.assertGreaterEqual(codex_idx, 0)
+                    self.assertNotIn("[已启用]", window.cmb_gateway_agent.itemText(codex_idx))
                 finally:
                     window.close()
                     deadline = __import__("time").monotonic() + 2.0
@@ -895,6 +904,9 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                         "AGENT_DISABLED",
                     )
                     self.assertFalse(window._gateway_policy_is_dirty())
+                    codex_idx = window.cmb_gateway_agent.findData("codex")
+                    self.assertGreaterEqual(codex_idx, 0)
+                    self.assertIn("[已配置·未启用]", window.cmb_gateway_agent.itemText(codex_idx))
                 finally:
                     window.close()
                     deadline = __import__("time").monotonic() + 2.0
@@ -972,6 +984,26 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                     self.assertGreater(dsh_idx, cursor_idx)
                     self.assertIn("[已安装]", window.cmb_gateway_agent.itemText(cursor_idx))
                     self.assertIn("[已配置·未启用]", window.cmb_gateway_agent.itemText(custom_idx))
+                    # Saving an enabled agent with active token+vault refreshes badge immediately.
+                    credential_store = window.gateway_credential_store
+                    credential_store.present_agents.add("cursor")
+                    window.gateway_security_store = _AgentRegistryProbe({"cursor"})
+                    window.cmb_gateway_agent.setCurrentIndex(window.cmb_gateway_agent.findData("cursor"))
+                    window.chk_gateway_enabled.setChecked(True)
+                    window.chk_gateway_agent_enabled.setChecked(True)
+                    with patch.object(airbridge_ui.QMessageBox, "information"):
+                        window.save_gateway_settings()
+                    self.assertIn(
+                        "[已启用]",
+                        window.cmb_gateway_agent.itemText(window.cmb_gateway_agent.findData("cursor")),
+                    )
+                    window.chk_gateway_agent_enabled.setChecked(False)
+                    with patch.object(airbridge_ui.QMessageBox, "information"):
+                        window.save_gateway_settings()
+                    self.assertIn(
+                        "[已配置·未启用]",
+                        window.cmb_gateway_agent.itemText(window.cmb_gateway_agent.findData("cursor")),
+                    )
 
                     window.chk_gateway_only_ready.setChecked(True)
                     self.assertGreaterEqual(window.cmb_gateway_agent.findData("cursor"), 0)
@@ -1032,6 +1064,16 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                     self.assertNotIn("TOML", dsh_guide)
                     self.assertFalse(window.btn_gateway_copy_toml.isEnabled())
                     self.assertFalse(window.btn_gateway_copy_cli.isEnabled())
+
+                    # Long real EXE paths / CLI commands must not inflate section min width.
+                    long_exe = Path(
+                        r"E:\download\AirBridge-Windows-x64-1ae61dc8a77dbc1e86ddf1bf2b3357f7cfbd6fb9\AirBridge.exe"
+                    )
+                    window.gateway_adapter_executable = long_exe
+                    for agent_id in ("claude-code", "cursor", "codex"):
+                        window.cmb_gateway_agent.setCurrentIndex(window.cmb_gateway_agent.findData(agent_id))
+                        self.qt_app.processEvents()
+                        self.assertLess(window.gateway_client_group.minimumSizeHint().width(), 400)
                 finally:
                     window.close()
                     deadline = __import__("time").monotonic() + 2.0
@@ -1082,6 +1124,23 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                     )
                     self.assertEqual(window.gateway_sections_splitter.count(), 3)
                     self.assertFalse(window.gateway_sections_splitter.childrenCollapsible())
+                    # Section group box headers must stay fixed outside their inner scroll areas.
+                    self.assertIs(window.gateway_sections_splitter.widget(0), window.gateway_credential_group)
+                    self.assertIs(window.gateway_sections_splitter.widget(1), window.gateway_authorization_group)
+                    self.assertIs(window.gateway_sections_splitter.widget(2), window.gateway_client_group)
+                    self.assertTrue(window.gateway_credential_group.isAncestorOf(window.gateway_scroll))
+                    self.assertTrue(window.gateway_authorization_group.isAncestorOf(window.gateway_authorization_scroll))
+                    self.assertTrue(window.gateway_client_group.isAncestorOf(window.gateway_client_scroll))
+
+                    # Switching Agents resets the 03 client panel scroll position to the top.
+                    window.cmb_gateway_agent.setCurrentIndex(window.cmb_gateway_agent.findData("codex"))
+                    window.gateway_sections_splitter.setSizes([80, 120, 100])
+                    self.qt_app.processEvents()
+                    window.gateway_client_scroll.verticalScrollBar().setValue(50)
+                    window.cmb_gateway_agent.setCurrentIndex(window.cmb_gateway_agent.findData("claude-code"))
+                    self.qt_app.processEvents()
+                    self.assertEqual(window.gateway_client_scroll.verticalScrollBar().value(), 0)
+
                     window.gateway_sections_splitter.setSizes([80, 320, 120])
                     self.qt_app.processEvents()
                     section_sizes = window.gateway_sections_splitter.sizes()
