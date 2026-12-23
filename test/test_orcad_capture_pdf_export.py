@@ -306,6 +306,7 @@ class CapturePdfExportTests(TestCase):
                 }
                 namespace eval ::OrHandlerPDFExport {}
                 proc ::OrHandlerPDFExport::printPDF {cfg} {
+                    set ::last_pdf_cfg $cfg
                     set out_dir %s
                     set pdf_name %s
                     set target [file join $out_dir $pdf_name]
@@ -331,7 +332,7 @@ class CapturePdfExportTests(TestCase):
             # Replace fake gs path reference only in template execution via actual file.
             raw_return = tcl.eval(script)
             marker_text = result_file.read_text(encoding="utf-8") if result_file.exists() else ""
-            return parse_pdf_export_result(raw_return), marker_text
+            return parse_pdf_export_result(raw_return), marker_text, tcl.eval("expr {[info exists ::last_pdf_cfg] ? $::last_pdf_cfg : {}}")
 
     def test_tcl_template_success_with_unicode_output_dir(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -339,7 +340,7 @@ class CapturePdfExportTests(TestCase):
             out_dir = tmp_path / "原理图输出"
             gs_fake = tmp_path / "gswin64c.exe"
             gs_fake.write_bytes(b"MZ")
-            parsed, marker = self._run_template_in_tcl(
+            parsed, marker, captured_cfg = self._run_template_in_tcl(
                 out_dir=out_dir,
                 pdf_name="demo.pdf",
                 config_lines=[
@@ -353,6 +354,10 @@ class CapturePdfExportTests(TestCase):
             self.assertEqual(parsed["STATUS"], "OK")
             self.assertEqual(int(parsed["PDF_SIZE"]), len(b"%PDF-1.4\nhello"))
             self.assertIn("STATUS=OK", marker)
+            # Ensure variable references are NOT brace-quoted so capPdfUtil::printPdfFromPS expands them.
+            self.assertIn("-sOutputFile=$::capPdfUtil::mPdfFilePath", captured_cfg)
+            self.assertNotIn("{-sOutputFile=", captured_cfg)
+            self.assertNotIn("{$::capPdfUtil::mPSFilePath}", captured_cfg)
 
     def test_tcl_template_rejects_overwrite_null_dbo_bad_signature_and_4line_config(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -368,7 +373,7 @@ class CapturePdfExportTests(TestCase):
                 "0",
             ]
             # Existing PDF + overwrite=0 must keep original file untouched.
-            parsed, _ = self._run_template_in_tcl(
+            parsed, _, _ = self._run_template_in_tcl(
                 out_dir=out_dir,
                 pdf_name="demo.pdf",
                 config_lines=base_cfg,
@@ -378,7 +383,7 @@ class CapturePdfExportTests(TestCase):
             self.assertEqual((out_dir / "demo.pdf").read_bytes(), b"%PDF-keep")
 
             # NULL Dbo handle (no legacy is_dbo_null helper needed).
-            parsed_null, _ = self._run_template_in_tcl(
+            parsed_null, _, _ = self._run_template_in_tcl(
                 out_dir=out_dir,
                 pdf_name="null.pdf",
                 config_lines=base_cfg[:1] + ["null.pdf"] + base_cfg[2:],
@@ -388,7 +393,7 @@ class CapturePdfExportTests(TestCase):
             self.assertIn("active DboDesign", parsed_null["MESSAGE"])
 
             # Non-%PDF- header.
-            parsed_sig, _ = self._run_template_in_tcl(
+            parsed_sig, _, _ = self._run_template_in_tcl(
                 out_dir=out_dir,
                 pdf_name="bad.pdf",
                 config_lines=base_cfg[:1] + ["bad.pdf"] + base_cfg[2:],
@@ -398,7 +403,7 @@ class CapturePdfExportTests(TestCase):
             self.assertIn("PDF signature", parsed_sig["MESSAGE"])
 
             # Legacy 4-line config sidecar rejected.
-            parsed_cfg, _ = self._run_template_in_tcl(
+            parsed_cfg, _, _ = self._run_template_in_tcl(
                 out_dir=out_dir,
                 pdf_name="cfg.pdf",
                 config_lines=base_cfg[:4],

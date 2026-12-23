@@ -150,17 +150,11 @@ proc ::AirBridgePdfExport::run {} {
         return [::AirBridgePdfExport::finish "ERROR" $pdf_path 0 "Ghostscript executable does not exist: $gs_exe"]
     }
 
-    set gs_output_arg "-sOutputFile=\$::capPdfUtil::mPdfFilePath"
-    set gs_ps_arg "\$::capPdfUtil::mPSFilePath"
-
-    set gs_cmd [list \
-        $gs_exe \
-        -sDEVICE=pdfwrite \
-        $gs_output_arg \
-        -dBATCH \
-        -dNOPAUSE \
-        -dSAFER \
-        $gs_ps_arg]
+    # capPdfUtil::printPdfFromPS runs `eval exec $::capPdfUtil::mPSToPDFConverterCommand`.
+    # Quote only the Ghostscript executable path (in case it contains spaces);
+    # do NOT wrap the $::capPdfUtil::* variable arguments in braces (which [list]
+    # would do), otherwise Tcl will not expand them at printPdfFromPS runtime.
+    set gs_cmd [format "{%s} -sDEVICE=pdfwrite -sOutputFile=\$::capPdfUtil::mPdfFilePath -dBATCH -dNOPAUSE -dSAFER \$::capPdfUtil::mPSFilePath" $gs_exe]
 
     set cfg_items [list \
         [format "\"outputDirectory\":%s" [::AirBridgePdfExport::json_quote $out_dir]] \
