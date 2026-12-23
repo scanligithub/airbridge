@@ -14,6 +14,7 @@ from transport import (  # noqa: E402
     AirBridgeProvider,
     AirBridgeProviderError,
     OperationStatus,
+    UnsupportedCapabilityError,
 )
 
 
@@ -86,11 +87,17 @@ for line in sys.stdin:
                 }
         elif name.startswith("airbridge_workspace_"):
             operation = name[len("airbridge_workspace_"):]
-            result = {"success": True, "request_id": rid, "request_state": "completed",
-                      "result": {"operation": operation, "expected_version": args.get("expected_version")}}
-            if operation == "open":
-                result["result"]["workspace_id"] = "11111111-1111-4111-8111-111111111111"
-            value = result
+            if args.get("relative_path") == "simulate-unknown":
+                value = {"success": False, "request_id": rid, "request_state": "unknown", "error": {"code": "TEST_UNKNOWN"}}
+            elif args.get("relative_path") == "simulate-denied":
+                value = {"success": False, "request_id": rid, "request_state": "not_submitted", "error": {"code": "AGENT_SCOPE_DENIED", "message": "missing fs.write"}}
+            else:
+                result = {"success": True, "request_id": rid, "request_state": "completed",
+                          "result": {"operation": operation, "expected_version": args.get("expected_version"),
+                                     "args": args}}
+                if operation == "open":
+                    result["result"]["workspace_id"] = "11111111-1111-4111-8111-111111111111"
+                value = result
         elif name == "airbridge_request_status":
             value = {
                 "request_id": rid,
@@ -235,6 +242,69 @@ class AirBridgeProviderTests(TestCase):
         self.provider.close()
         with self.assertRaises(RuntimeError):
             self.provider.get_info()
+
+    def test_rfs_provider_methods_map_to_workspace_tools(self):
+        ws_id = "11111111-1111-4111-8111-111111111111"
+        opened = self.provider.open_workspace(r"D:\ws_demo", self.request_id, mode="rw")
+        self.assertEqual(opened.status, OperationStatus.COMPLETED)
+        self.assertTrue(opened.success)
+        self.assertEqual(opened.result["workspace_id"], ws_id)
+
+        written = self.provider.write(
+            ws_id, "sub/hello.txt", "hello-workspace", str(uuid.uuid4()),
+            mode="create", expected_version="a" * 64,
+        )
+        self.assertTrue(written.success)
+        self.assertEqual(written.result["args"]["content_base64"], "aGVsbG8td29ya3NwYWNl")
+        self.assertEqual(written.result["args"]["workspace_id"], ws_id)
+        self.assertEqual(written.result["args"]["expected_version"], "a" * 64)
+
+        read_resp = self.provider.read(ws_id, "sub/hello.txt", str(uuid.uuid4()), offset=0, length=128)
+        self.assertTrue(read_resp.success)
+        self.assertEqual(read_resp.result["args"]["length"], 128)
+
+        listed = self.provider.list(ws_id, "sub", str(uuid.uuid4()), limit=20)
+        self.assertTrue(listed.success)
+        self.assertEqual(listed.result["args"]["limit"], 20)
+
+        stat_resp = self.provider.stat(ws_id, "sub/hello.txt", str(uuid.uuid4()))
+        self.assertTrue(stat_resp.success)
+
+        mk_resp = self.provider.mkdir(ws_id, "sub2", str(uuid.uuid4()), parents=True)
+        self.assertTrue(mk_resp.success)
+        self.assertTrue(mk_resp.result["args"]["parents"])
+
+        mv_resp = self.provider.move(ws_id, "sub/hello.txt", "sub/moved.txt", str(uuid.uuid4()))
+        self.assertTrue(mv_resp.success)
+
+        del_resp = self.provider.delete(ws_id, "sub/moved.txt", str(uuid.uuid4()), recursive=False)
+        self.assertTrue(del_resp.success)
+
+        closed = self.provider.close_workspace(ws_id, str(uuid.uuid4()))
+        self.assertTrue(closed.success)
+
+    def test_rfs_provider_enforces_chunk_limit_non_recursive_and_error_states(self):
+        ws_id = "11111111-1111-4111-8111-111111111111"
+        with self.assertRaises(ValueError):
+            self.provider.read(ws_id, "big.bin", self.request_id, length=40961)
+        with self.assertRaises(ValueError):
+            self.provider.write(ws_id, "big.bin", b"x" * 40961, self.request_id)
+        with self.assertRaises(ValueError):
+            self.provider.delete(ws_id, "sub", self.request_id, recursive=True)
+        with self.assertRaises(ValueError):
+            self.provider.open_workspace(r"D:\ws", self.request_id, mode="invalid")
+
+        unk = self.provider.stat(ws_id, "simulate-unknown", str(uuid.uuid4()))
+        self.assertEqual(unk.status, OperationStatus.UNKNOWN)
+        self.assertEqual(unk.error_detail["code"], "TEST_UNKNOWN")
+
+        denied = self.provider.stat(ws_id, "simulate-denied", str(uuid.uuid4()))
+        self.assertEqual(denied.status, OperationStatus.COMPLETED)
+        self.assertFalse(denied.success)
+        self.assertIn("AGENT_SCOPE_DENIED", denied.error)
+
+        with self.assertRaises(UnsupportedCapabilityError):
+            self.provider.roots_list(str(uuid.uuid4()))
 
 
 if __name__ == "__main__":

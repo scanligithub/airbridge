@@ -6,7 +6,7 @@ This package contains the EDA-neutral Transport Contract and replaceable Provide
 - `schemas/operation-response-v1.1.schema.json`: v1.1 JSON wire envelope. Its `state` and structured `error` fields are deliberately distinct from the Python dataclass `status` and string `error` compatibility fields.
 - `fake_provider.py`: deterministic in-memory Provider with a root-constrained virtual file system, request-ID de-duplication, seven-state task simulation, audit events, and fault injection.
 - `stdio_client.py`: minimal MCP STDIO client for the public AirBridge Gateway tool contract.
-- `airbridge_provider.py`: current Host-A Provider mapping the v1.0 Shell/status tools exposed by the credential-managed AirBridge MCP STDIO Gateway. Its ProviderInfo remains explicitly v1.0 until the P2-05 mapping is implemented.
+- `airbridge_provider.py`: Host-A Provider mapping the credential-managed AirBridge MCP STDIO Gateway tools. In addition to `shell_execute`, `get_operation`, and `workspace_call`, it provides `open_workspace` / `close_workspace` and standard `RFSProvider` methods (`roots_list`, `stat`, `list`, `read`, `write`, `mkdir`, `move`, `delete`) mapped to `airbridge_workspace_*` (with `root_id` carrying `workspace_id`, enforcing the 40 KiB decoded chunk limit and non-recursive delete). `ProviderInfo.contract_version` remains `"1.0"` until the full P2-05 contract transition.
 
 The base Provider Protocol remains small. RFS, task cancellation, and Artifact-RFS are optional capability Protocols; implementations must declare supported capabilities and must not pretend an unsupported operation exists.
 
