@@ -21,6 +21,7 @@ Default behavior (all overridable via CLI flags; run `--help` to see every optio
 - Writes the remote PDF to `<workspace-root>\pdf_out_gs\<OPJ stem>.pdf` (use `--pdf-name` / `--out-dir` to customize).
 - When `--local-out` is provided, downloads the PDF to Host A in `<= 40 KiB` chunks with automatic HTTP `429 AGENT_RATE_LIMITED` backoff (same `request_id`), atomic `.part` write, and **SHA-256 verification** against Host B.
 - Runs two-phase authorized graceful `Exit` and closes temporary Workspaces cleanly (pass `--keep-open` only if the user explicitly wants Capture left open).
+- If a pre-existing `capture.exe` is already running on Host B, startup fails closed by default. Only if the user explicitly authorizes closing it, pass `--close-existing` (sends graceful `WM_CLOSE` via `CloseMainWindow()`, never force-kills, and fails closed if a save dialog prevents exit).
 - **Never** resubmit blindly if a step reports `UNKNOWN`; reconcile by the persisted Manifest and original `request_id`.
 
 ## Implementation status

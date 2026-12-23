@@ -15,9 +15,10 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import time
 import uuid
 from pathlib import Path, PureWindowsPath
-from typing import Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 _SKILLS_ROOT = _SCRIPTS_DIR.parent.parent
@@ -30,7 +31,12 @@ from capture_exit import CaptureExitCoordinator  # noqa: E402
 from capture_pdf_export import CapturePdfExporter  # noqa: E402
 from capture_process import CaptureProcessInspector  # noqa: E402
 from capture_requests import CaptureTclQueue  # noqa: E402
-from capture_session import CaptureConfig, CaptureSession, SessionManifest  # noqa: E402
+from capture_session import (  # noqa: E402
+    CaptureAuthorizationError,
+    CaptureConfig,
+    CaptureSession,
+    SessionManifest,
+)
 from capture_startup import CaptureStartupCoordinator  # noqa: E402
 from transport import AirBridgeProvider  # noqa: E402
 from transport_client import TransportClientAdapter  # noqa: E402
@@ -140,11 +146,96 @@ def build_parser() -> argparse.ArgumentParser:
         help="PDF export Tcl timeout in seconds (default: 240)",
     )
     parser.add_argument(
+        "--close-existing",
+        action="store_true",
+        help="Explicitly allow requesting graceful WM_CLOSE on any pre-existing Host-B Capture process before startup (never force-kills)",
+    )
+    parser.add_argument(
+        "--close-timeout",
+        type=float,
+        default=20.0,
+        help="Seconds to wait for pre-existing Capture processes to exit after graceful close (default: 20)",
+    )
+    parser.add_argument(
         "--authorize",
         action="store_true",
         help="Explicitly authorize launching Capture, opening the OPJ, exporting PDF, and exiting when done",
     )
     return parser
+
+
+def build_graceful_close_command(pids: Sequence[int]) -> str:
+    """Build a non-destructive PowerShell CloseMainWindow() command for exact PIDs."""
+    clean_pids = [int(pid) for pid in pids if not isinstance(pid, bool) and int(pid) > 0]
+    if not clean_pids:
+        raise ValueError("at least one positive PID is required")
+    pid_list = ",".join(str(pid) for pid in clean_pids)
+    return (
+        "$ErrorActionPreference='Continue'; "
+        f"foreach ($id in @({pid_list})) {{ "
+        "$p = Get-Process -Id $id -ErrorAction SilentlyContinue; "
+        "if ($p -and $p.ProcessName -match '^capture$') { "
+        "[void]$p.CloseMainWindow() } }; "
+        "Write-Output 'WM_CLOSE_SENT'"
+    )
+
+
+def gracefully_close_existing_capture(
+    client: Any,
+    inspector: Any,
+    *,
+    user_authorized: bool = False,
+    wait_timeout_seconds: float = 20.0,
+    poll_interval_seconds: float = 2.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+) -> list[int]:
+    """Send graceful WM_CLOSE to pre-existing Host-B Capture processes if authorized.
+
+    Never uses force-kill (Stop-Process -Force / taskkill /F).  Fails closed if
+    any Capture process remains running after ``wait_timeout_seconds`` (for
+    example because of a modal save confirmation dialog).
+    """
+    if user_authorized is not True:
+        raise CaptureAuthorizationError(
+            "Closing pre-existing Capture processes requires explicit user authorization (--close-existing)"
+        )
+    if (
+        isinstance(wait_timeout_seconds, bool)
+        or not isinstance(wait_timeout_seconds, (int, float))
+        or wait_timeout_seconds <= 0
+        or wait_timeout_seconds > 120
+    ):
+        raise ValueError("wait_timeout_seconds must be in (0, 120]")
+
+    existing = inspector.inspect()
+    if not existing:
+        return []
+    pids = [int(item.pid) for item in existing]
+    resp = client.shell_execute(
+        build_graceful_close_command(pids),
+        shell="powershell",
+        task_timeout_seconds=30,
+        async_mode=False,
+        request_id=str(uuid.uuid4()),
+    )
+    if not isinstance(resp, dict) or resp.get("state") != "completed":
+        raise RuntimeError(
+            f"Graceful close request for Capture PIDs {pids} was not confirmed complete"
+        )
+
+    deadline = monotonic_fn() + float(wait_timeout_seconds)
+    while True:
+        remaining = inspector.inspect()
+        if not remaining:
+            return pids
+        if monotonic_fn() >= deadline:
+            leftover = [int(item.pid) for item in remaining]
+            raise RuntimeError(
+                f"Pre-existing Capture process(es) {leftover} did not exit after graceful WM_CLOSE "
+                "(a save/confirmation dialog may be open on Host B). Handle it manually; no force-kill was attempted."
+            )
+        sleep_fn(min(float(poll_interval_seconds), max(0.2, deadline - monotonic_fn())))
 
 
 def resolve_defaults(args: argparse.Namespace) -> dict[str, str]:
@@ -242,6 +333,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"[INFO] Manifest: {manifest_path}", flush=True)
 
         inspector = CaptureProcessInspector(adapter, shell_timeout_seconds=45)
+        if args.close_existing:
+            print("[0/4] Checking for pre-existing Capture processes on Host B...", flush=True)
+            closed_pids = gracefully_close_existing_capture(
+                adapter,
+                inspector,
+                user_authorized=True,
+                wait_timeout_seconds=float(args.close_timeout),
+            )
+            if closed_pids:
+                print(f"[OK] Gracefully closed pre-existing Capture PID(s): {closed_pids}", flush=True)
+            else:
+                print("[OK] No pre-existing Capture process found.", flush=True)
         startup = CaptureStartupCoordinator(
             adapter,
             config,

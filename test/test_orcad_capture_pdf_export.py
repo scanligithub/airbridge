@@ -505,6 +505,81 @@ class CapturePdfExportTests(TestCase):
         with self.assertRaises(ValueError):
             export_pdf_cli.resolve_defaults(bad_args)
 
+    def test_gracefully_close_existing_capture_safety_and_behavior(self):
+        from types import SimpleNamespace
+        import export_pdf_cli
+
+        class _Clock:
+            def __init__(self):
+                self.t = 0.0
+
+            def monotonic(self):
+                return self.t
+
+            def sleep(self, dt):
+                self.t += dt
+
+        class _Inspector:
+            def __init__(self, sequences):
+                self.sequences = list(sequences)
+
+            def inspect(self):
+                return self.sequences.pop(0) if len(self.sequences) > 1 else self.sequences[0]
+
+        class _Client:
+            def __init__(self):
+                self.commands: list[str] = []
+
+            def shell_execute(self, command, **kwargs):
+                self.commands.append(command)
+                return {"state": "completed", "success": True, "result": {"exit_code": 0, "stdout": "WM_CLOSE_SENT"}}
+
+        # Authorization gate.
+        with self.assertRaises(CaptureAuthorizationError):
+            export_pdf_cli.gracefully_close_existing_capture(
+                _Client(), _Inspector([[]]), user_authorized=False
+            )
+
+        # No existing process -> zero close commands sent.
+        c_empty = _Client()
+        self.assertEqual(
+            export_pdf_cli.gracefully_close_existing_capture(c_empty, _Inspector([[]]), user_authorized=True),
+            [],
+        )
+        self.assertEqual(c_empty.commands, [])
+
+        # Existing process exits gracefully -> sends CloseMainWindow (no Force / taskkill).
+        c_ok = _Client()
+        clock = _Clock()
+        closed = export_pdf_cli.gracefully_close_existing_capture(
+            c_ok,
+            _Inspector([[SimpleNamespace(pid=3228)], []]),
+            user_authorized=True,
+            wait_timeout_seconds=10.0,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+        )
+        self.assertEqual(closed, [3228])
+        self.assertEqual(len(c_ok.commands), 1)
+        self.assertIn("CloseMainWindow", c_ok.commands[0])
+        self.assertNotIn("-Force", c_ok.commands[0])
+        self.assertNotIn("taskkill", c_ok.commands[0].lower())
+
+        # Save dialog keeps process alive -> fails closed without force-kill.
+        c_stuck = _Client()
+        clock2 = _Clock()
+        with self.assertRaises(RuntimeError) as ctx:
+            export_pdf_cli.gracefully_close_existing_capture(
+                c_stuck,
+                _Inspector([[SimpleNamespace(pid=3228)]]),
+                user_authorized=True,
+                wait_timeout_seconds=4.0,
+                poll_interval_seconds=2.0,
+                sleep_fn=clock2.sleep,
+                monotonic_fn=clock2.monotonic,
+            )
+        self.assertIn("no force-kill", str(ctx.exception))
+
 
 if __name__ == "__main__":
     main()
