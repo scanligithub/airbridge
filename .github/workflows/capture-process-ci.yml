@@ -56,7 +56,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           python --version
-          python -m py_compile skill/orcad-capture/scripts/airbridge_client.py skill/orcad-capture/scripts/transport_client.py skill/orcad-capture/scripts/capture_session.py skill/orcad-capture/scripts/capture_process.py skill/orcad-capture/scripts/capture_startup.py skill/orcad-capture/scripts/capture_requests.py skill/orcad-capture/scripts/capture_design.py skill/orcad-capture/scripts/capture_exit.py skill/orcad-capture/scripts/capture_pdf_export.py
+          python -m py_compile skill/orcad-capture/scripts/airbridge_client.py skill/orcad-capture/scripts/transport_client.py skill/orcad-capture/scripts/capture_session.py skill/orcad-capture/scripts/capture_process.py skill/orcad-capture/scripts/capture_startup.py skill/orcad-capture/scripts/capture_requests.py skill/orcad-capture/scripts/capture_design.py skill/orcad-capture/scripts/capture_exit.py skill/orcad-capture/scripts/capture_pdf_export.py skill/orcad-capture/scripts/export_pdf_cli.py
 
       - name: Run Capture Skill and process inventory unit tests
         shell: pwsh

@@ -1,0 +1,317 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""One-command CLI for zero-touch OrCAD Capture PDF export and Host-A pull.
+
+Uses only ``AirBridgeProvider`` (credential-managed ``mcp stdio``) and
+``TransportClientAdapter`` (ADR-006 / ADR-013 / ADR-014).  Never reads Bearer
+tokens and never calls ``/api/v1/eda/*`` or legacy ``/api/v1/fs/*``.
+
+Example:
+    python export_pdf_cli.py --opj "E:\\_airbridge_temp\\demo.opj" ^
+        --local-out "D:\\exports\\demo.pdf" --authorize
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import uuid
+from pathlib import Path, PureWindowsPath
+from typing import Optional, Sequence
+
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+_SKILLS_ROOT = _SCRIPTS_DIR.parent.parent
+for _p in (str(_SKILLS_ROOT), str(_SCRIPTS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from capture_design import CaptureDesignCoordinator  # noqa: E402
+from capture_exit import CaptureExitCoordinator  # noqa: E402
+from capture_pdf_export import CapturePdfExporter  # noqa: E402
+from capture_process import CaptureProcessInspector  # noqa: E402
+from capture_requests import CaptureTclQueue  # noqa: E402
+from capture_session import CaptureConfig, CaptureSession, SessionManifest  # noqa: E402
+from capture_startup import CaptureStartupCoordinator  # noqa: E402
+from transport import AirBridgeProvider  # noqa: E402
+from transport_client import TransportClientAdapter  # noqa: E402
+
+
+DEFAULT_WORKSPACE_ROOT = r"E:\_airbridge_temp"
+DEFAULT_CAPTURE_EXE = r"D:\Cadence\SPB_17.2\tools\bin\capture.exe"
+DEFAULT_CAP_AUTOLOAD = r"D:\Cadence\SPB_17.2\tools\capture\tclscripts\capAutoLoad"
+DEFAULT_CAPTURE_VERSION = "17.2-2016"
+DEFAULT_GS_EXE = r"C:\Program Files\gs\gs9.50\bin\gswin64c.exe"
+DEFAULT_PS_DRIVER = "Ghostscript PDF"
+DEFAULT_AGENT_ID = "antigravity"
+DEFAULT_AIRBRIDGE_EXE = (
+    r"E:\download\AirBridge-Windows-x64-a71f1f31a514cb776e81d70ea6131b786c28d913\AirBridge.exe"
+)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Export a Host-B OrCAD Capture OPJ to PDF (open-source Ghostscript) and optionally pull it to Host A."
+    )
+    parser.add_argument("--opj", required=True, help="Absolute Host-B .opj path")
+    parser.add_argument(
+        "--local-out",
+        default=None,
+        help="Optional Host-A destination .pdf path (auto-pulls with 429 backoff + SHA-256 check)",
+    )
+    parser.add_argument(
+        "--out-dir",
+        default=None,
+        help="Host-B PDF output directory (defaults to <workspace-root>\\pdf_out_gs)",
+    )
+    parser.add_argument(
+        "--pdf-name",
+        default=None,
+        help="Remote PDF filename (defaults to <OPJ stem>.pdf)",
+    )
+    parser.add_argument(
+        "--workspace-root",
+        default=DEFAULT_WORKSPACE_ROOT,
+        help="Host-B root directory to bind as a Workspace",
+    )
+    parser.add_argument(
+        "--session-root",
+        default=None,
+        help="Host-B Capture session root (defaults to <workspace-root>\\capture_sessions)",
+    )
+    parser.add_argument(
+        "--airbridge-exe",
+        default=os.environ.get("AIRBRIDGE_EXE_PATH", DEFAULT_AIRBRIDGE_EXE),
+        help="Host-A AirBridge.exe path (or set AIRBRIDGE_EXE_PATH)",
+    )
+    parser.add_argument(
+        "--agent-id",
+        default=os.environ.get("AIRBRIDGE_AGENT_ID", DEFAULT_AGENT_ID),
+        help="Provisioned Agent ID in Host-A MCP Gateway (or set AIRBRIDGE_AGENT_ID)",
+    )
+    parser.add_argument(
+        "--capture-exe",
+        default=os.environ.get("AIRBRIDGE_CAPTURE_EXE", DEFAULT_CAPTURE_EXE),
+        help="Host-B capture.exe path",
+    )
+    parser.add_argument(
+        "--cap-autoload-dir",
+        default=os.environ.get("AIRBRIDGE_CAPTURE_AUTOLOAD_DIR", DEFAULT_CAP_AUTOLOAD),
+        help="Host-B capAutoLoad directory",
+    )
+    parser.add_argument(
+        "--capture-version",
+        default=os.environ.get("AIRBRIDGE_CAPTURE_VERSION", DEFAULT_CAPTURE_VERSION),
+        help="Expected Capture file version",
+    )
+    parser.add_argument(
+        "--gs",
+        default=DEFAULT_GS_EXE,
+        help="Host-B Ghostscript gswin64c.exe path",
+    )
+    parser.add_argument(
+        "--ps-driver",
+        default=DEFAULT_PS_DRIVER,
+        help="Host-B PostScript printer name (default: Ghostscript PDF)",
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Allow overwriting an existing PDF on Host B",
+    )
+    parser.add_argument(
+        "--local-overwrite",
+        action="store_true",
+        help="Allow overwriting an existing PDF on Host A",
+    )
+    parser.add_argument(
+        "--keep-open",
+        action="store_true",
+        help="Leave Capture open after export instead of running authorized graceful Exit",
+    )
+    parser.add_argument(
+        "--manifest-dir",
+        default=None,
+        help="Host-A directory to store Session Manifest JSON (defaults to ./capture_manifests)",
+    )
+    parser.add_argument(
+        "--export-timeout",
+        type=float,
+        default=240.0,
+        help="PDF export Tcl timeout in seconds (default: 240)",
+    )
+    parser.add_argument(
+        "--authorize",
+        action="store_true",
+        help="Explicitly authorize launching Capture, opening the OPJ, exporting PDF, and exiting when done",
+    )
+    return parser
+
+
+def resolve_defaults(args: argparse.Namespace) -> dict[str, str]:
+    ws_root = str(args.workspace_root).strip()
+    opj_path = str(args.opj).strip()
+    if not PureWindowsPath(opj_path).is_absolute() or PureWindowsPath(opj_path).suffix.lower() != ".opj":
+        raise ValueError("--opj must be an absolute Host-B .opj path")
+    if not PureWindowsPath(ws_root).is_absolute():
+        raise ValueError("--workspace-root must be an absolute Host-B directory path")
+
+    out_dir = str(args.out_dir).strip() if args.out_dir else str(PureWindowsPath(ws_root) / "pdf_out_gs")
+    session_root = (
+        str(args.session_root).strip()
+        if args.session_root
+        else str(PureWindowsPath(ws_root) / "capture_sessions")
+    )
+    pdf_name = str(args.pdf_name).strip() if args.pdf_name else f"{PureWindowsPath(opj_path).stem}.pdf"
+    return {
+        "workspace_root": ws_root,
+        "out_dir": out_dir,
+        "session_root": session_root,
+        "pdf_name": pdf_name,
+        "opj_path": opj_path,
+    }
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not args.authorize:
+        print(
+            "Refused: pass --authorize to explicitly authorize launching Capture, "
+            "opening the OPJ, exporting PDF, and exiting Capture when finished.",
+            file=sys.stderr,
+        )
+        return 2
+
+    resolved = resolve_defaults(args)
+    manifest_dir = Path(args.manifest_dir) if args.manifest_dir else (Path.cwd() / "capture_manifests")
+    manifest_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = manifest_dir / f"capture_pdf_{uuid.uuid4().hex[:8]}.json"
+
+    provider = AirBridgeProvider(
+        executable_path=args.airbridge_exe,
+        agent_id=args.agent_id,
+        timeout_seconds=120.0,
+    )
+    opened_workspaces: list[tuple[str, str]] = []
+    session: Optional[CaptureSession] = None
+    queue: Optional[CaptureTclQueue] = None
+    inspector: Optional[CaptureProcessInspector] = None
+    exited = False
+
+    try:
+        r_ws = provider.open_workspace(resolved["workspace_root"], str(uuid.uuid4()), mode="rw")
+        if not r_ws.success or not r_ws.result or "workspace_id" not in r_ws.result:
+            raise RuntimeError(f"Cannot open Host-B workspace {resolved['workspace_root']}: {r_ws.error_detail or r_ws.reason}")
+        ws_id = r_ws.result["workspace_id"]
+        opened_workspaces.append((resolved["workspace_root"], ws_id))
+
+        r_hook = provider.open_workspace(args.cap_autoload_dir, str(uuid.uuid4()), mode="rw")
+        if not r_hook.success or not r_hook.result or "workspace_id" not in r_hook.result:
+            raise RuntimeError(f"Cannot open capAutoLoad workspace {args.cap_autoload_dir}: {r_hook.error_detail or r_hook.reason}")
+        hook_ws_id = r_hook.result["workspace_id"]
+        opened_workspaces.append((args.cap_autoload_dir, hook_ws_id))
+
+        adapter = TransportClientAdapter(
+            provider,
+            {
+                resolved["workspace_root"]: ws_id,
+                args.cap_autoload_dir: hook_ws_id,
+            },
+            default_timeout_seconds=120.0,
+        )
+        config = CaptureConfig(
+            capture_exe_path=args.capture_exe,
+            cap_autoload_dir=args.cap_autoload_dir,
+            expected_capture_version=args.capture_version,
+            expected_tcl_version="8.6.0",
+            remote_session_root=resolved["session_root"],
+            shell_timeout_seconds=60,
+            bridge_ready_timeout_seconds=90,
+            poll_interval_seconds=1.5,
+        )
+
+        manifest = SessionManifest.create(config)
+        session = CaptureSession(manifest, config)
+        manifest.save(manifest_path)
+        print(f"[INFO] Manifest: {manifest_path}", flush=True)
+
+        inspector = CaptureProcessInspector(adapter, shell_timeout_seconds=45)
+        startup = CaptureStartupCoordinator(
+            adapter,
+            config,
+            inspector=inspector,
+            process_discovery_timeout_seconds=30.0,
+        )
+        print("[1/4] Starting OrCAD Capture and verifying READY handshake...", flush=True)
+        start_res = startup.start(session, user_authorized=True, manifest_path=manifest_path)
+        print(
+            f"[OK] Capture READY (pid={start_res.pid}, ver={start_res.capture_version}, "
+            f"tcl={start_res.tcl_version}, hook_removed={start_res.hook_cleanup_completed})",
+            flush=True,
+        )
+
+        queue = CaptureTclQueue(adapter, session, config, manifest_path, inspector=inspector)
+        design = CaptureDesignCoordinator(adapter, queue, session, manifest_path)
+        print(f"[2/4] Opening OPJ: {resolved['opj_path']}", flush=True)
+        open_res = design.open_project(resolved["opj_path"], user_authorized=True, timeout_seconds=120.0)
+        print(f"[OK] Active design: {open_res.active_design_name}", flush=True)
+
+        print(
+            f"[3/4] Exporting PDF via '{args.ps_driver}' + Ghostscript -> "
+            f"{resolved['out_dir']}\\{resolved['pdf_name']}",
+            flush=True,
+        )
+        exporter = CapturePdfExporter(adapter, queue, session)
+        pdf_res = exporter.export_active_design(
+            out_dir=resolved["out_dir"],
+            pdf_name=resolved["pdf_name"],
+            gs_exe=args.gs,
+            ps_driver=args.ps_driver,
+            overwrite=bool(args.overwrite),
+            user_authorized=True,
+            timeout_seconds=float(args.export_timeout),
+            local_output_path=args.local_out,
+            local_overwrite=bool(args.local_overwrite),
+        )
+        print(f"[OK] Remote PDF: {pdf_res.pdf_path} ({pdf_res.pdf_size} bytes)", flush=True)
+        if pdf_res.local_path:
+            print(f"[OK] Pulled to Host A: {pdf_res.local_path} (sha256={pdf_res.local_sha256})", flush=True)
+        return 0
+    finally:
+        if (
+            not args.keep_open
+            and not exited
+            and session is not None
+            and session.state.value == "ready"
+            and queue is not None
+            and inspector is not None
+        ):
+            try:
+                print("[4/4] Running two-phase authorized graceful Exit...", flush=True)
+                exit_coord = CaptureExitCoordinator(queue, inspector, session, manifest_path)
+                exit_coord.prepare_exit(user_authorized=True)
+                ev = exit_coord.request_exit(
+                    user_authorized=True,
+                    design_saved_or_no_changes_confirmed=True,
+                    timeout_seconds=60.0,
+                    delay_ms=1000,
+                )
+                exited = True
+                print(
+                    f"[OK] Capture exited cleanly (pid={ev.pid}, absent={ev.process_absent})",
+                    flush=True,
+                )
+            except Exception as exc:
+                print(f"[WARN] Graceful Exit did not complete cleanly: {exc}", file=sys.stderr, flush=True)
+        for label, wid in reversed(opened_workspaces):
+            try:
+                cr = provider.close_workspace(wid, str(uuid.uuid4()))
+                if not cr.success:
+                    print(f"[WARN] close_workspace({label}) returned ok={cr.success}", file=sys.stderr, flush=True)
+            except Exception as exc:
+                print(f"[WARN] close_workspace({label}) failed: {exc}", file=sys.stderr, flush=True)
+        provider.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

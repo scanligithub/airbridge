@@ -486,6 +486,25 @@ class CapturePdfExportTests(TestCase):
             self.assertFalse(dst.exists())
             self.assertEqual(list(Path(tmp).glob("*.part")), [])
 
+    def test_export_pdf_cli_requires_authorize_and_resolves_defaults(self):
+        import export_pdf_cli
+
+        rc = export_pdf_cli.main(["--opj", r"E:\_airbridge_temp\demo.opj"])
+        self.assertEqual(rc, 2)
+
+        parser = export_pdf_cli.build_parser()
+        args = parser.parse_args(
+            ["--opj", r"E:\_airbridge_temp\demo.opj", "--local-out", r"D:\out\demo.pdf", "--authorize"]
+        )
+        resolved = export_pdf_cli.resolve_defaults(args)
+        self.assertEqual(resolved["out_dir"], r"E:\_airbridge_temp\pdf_out_gs")
+        self.assertEqual(resolved["pdf_name"], "demo.pdf")
+        self.assertEqual(resolved["session_root"], r"E:\_airbridge_temp\capture_sessions")
+
+        bad_args = parser.parse_args(["--opj", r"E:\_airbridge_temp\demo.dsn", "--authorize"])
+        with self.assertRaises(ValueError):
+            export_pdf_cli.resolve_defaults(bad_args)
+
 
 if __name__ == "__main__":
     main()
