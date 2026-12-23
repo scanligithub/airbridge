@@ -5,7 +5,8 @@
 ## 能力概览
 
 - 串口可靠大文件双向传输（滑动窗口）
-- 远程文件系统（RFS）
+- 远程文件系统（RFS）与受控动态 Workspace（P2-03C）
+- **本机 STDIO MCP Gateway**：多 Agent 独立凭据（Windows Credential Manager）、细粒度 Scope、内置 Adapter（Antigravity / OpenCode）及通用手动接入
 - Cadence OrCAD Tcl / Allegro SKILL 远程执行
 - **远程 PowerShell / CMD**（同步 + 异步，实时输出，可强杀，危险命令黑名单）
 - 主机 A 本地 HTTP API（`127.0.0.1:8888`）供大模型 / Agent 调用
@@ -58,14 +59,18 @@ build.bat
 
 生成 `dist\\AirBridge.exe`（已包含 shell_engine）。
 
-## 版本
+## 版本与下载
 
-- v2.4：远程 Shell
+- **最新正式版本**：[`v2.4.0`](https://github.com/scanligithub/airbridge/releases/tag/v2.4.0)（含官方 Windows x64 构建包与 `BUILD_INFO.txt` 校验）
+- v2.4：远程 Shell、P2-03C Dynamic Workspace 与统一多 Agent MCP Gateway
 - v2.3：多版本 Cadence + 大文件吞吐
 
 ## 设计文档
 
-- [文档索引](doc/README.md)
+- [文档索引（总导航）](doc/README.md)
+- [P2-03C 功能与验收总结](doc/acceptance/P2-03C_功能与验收总结.md)
+- [MCP Gateway 客户端发现与接入体验](doc/MCP_Gateway_Client_Discovery_And_Setup.md)
+- [ADR-013：STDIO 本机 MCP 接入规范](doc/ADR-013_M2.5_Stdio本机MCP接入与客户端托管生命周期.md)
 - [通用 Runtime Session 架构设计](doc/AirBridge_Runtime_Session_架构设计_v1.0.md)
 - [Runtime Session Protocol v1](doc/AirBridge_Session_Protocol_v1.0.md)
 - [Capture Tcl Bridge 实测基线](doc/Capture_Tcl_Bridge_实测基线_v1.0.md)
