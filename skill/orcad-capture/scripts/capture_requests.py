@@ -98,6 +98,28 @@ def _is_missing_file_error(payload: Any, *, status_code: Optional[int] = None) -
     )
 
 
+def _rate_limit_retry_after(exc: AirBridgeHTTPError) -> Optional[float]:
+    """Return bounded retry delay for HTTP 429 AGENT_RATE_LIMITED, else None."""
+    if exc.status_code != 429:
+        return None
+    payload = exc.payload if isinstance(exc.payload, Mapping) else {}
+    error_obj = payload.get("error")
+    code = ""
+    raw_delay: Any = None
+    if isinstance(error_obj, Mapping):
+        code = str(error_obj.get("code") or "").strip().upper()
+        raw_delay = error_obj.get("retry_after_seconds")
+    elif isinstance(error_obj, str):
+        code = error_obj.strip().upper()
+    if code and code != "AGENT_RATE_LIMITED":
+        return None
+    try:
+        delay = float(raw_delay) if raw_delay is not None else 5.0
+    except (TypeError, ValueError):
+        delay = 5.0
+    return max(0.5, min(delay, 60.0))
+
+
 def _utc_now() -> str:
     return (
         datetime.now(timezone.utc)
@@ -558,7 +580,19 @@ class CaptureTclQueue:
         while True:
             try:
                 raw = self._read_result_envelope(record["result_path"], rid)
-            except (AirBridgeTransportError, AirBridgeHTTPError, CaptureTclQueueError) as exc:
+            except AirBridgeHTTPError as exc:
+                retry_delay = _rate_limit_retry_after(exc)
+                remaining = deadline - self.monotonic_fn()
+                if retry_delay is not None and remaining > 0:
+                    self.sleep_fn(min(retry_delay, remaining))
+                    continue
+                if self.session.state is not SessionState.UNKNOWN:
+                    self._mark_unknown(record_path, record, rid, str(exc))
+                raise CaptureTclOutcomeUnknown(
+                    "Capture result read failed; the original Request ID remains UNKNOWN",
+                    rid,
+                ) from exc
+            except (AirBridgeTransportError, CaptureTclQueueError) as exc:
                 if self.session.state is not SessionState.UNKNOWN:
                     self._mark_unknown(record_path, record, rid, str(exc))
                 raise CaptureTclOutcomeUnknown(

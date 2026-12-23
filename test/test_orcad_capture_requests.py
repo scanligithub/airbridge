@@ -700,5 +700,45 @@ class CaptureTclQueueTests(TestCase):
         self.assertEqual(len(self.client.shell_calls), 2)
 
 
+    def test_wait_for_result_backs_off_on_http_429_without_marking_unknown(self):
+        from capture_requests import _rate_limit_retry_after
+        from airbridge_client import AirBridgeHTTPError
+
+        self.assertEqual(
+            _rate_limit_retry_after(
+                AirBridgeHTTPError(429, {"error": {"code": "AGENT_RATE_LIMITED", "retry_after_seconds": 4}})
+            ),
+            4.0,
+        )
+        self.assertIsNone(
+            _rate_limit_retry_after(AirBridgeHTTPError(500, {"error": {"code": "AGENT_RATE_LIMITED"}}))
+        )
+        self.assertIsNone(
+            _rate_limit_retry_after(AirBridgeHTTPError(429, {"error": {"code": "OTHER_ERROR"}}))
+        )
+
+        sleeps: list[float] = []
+        self.queue.sleep_fn = sleeps.append
+        self.client.auto_result = True
+        request = self.queue.submit("return ok", user_authorized=True)
+        orig_fs = self.client.filesystem
+        injected = {"done": False}
+
+        def flaky_fs(action, payload, timeout_seconds=None):
+            if action == "read" and not injected["done"]:
+                injected["done"] = True
+                raise AirBridgeHTTPError(
+                    429,
+                    {"error": {"code": "AGENT_RATE_LIMITED", "retry_after_seconds": 2}},
+                )
+            return orig_fs(action, payload, timeout_seconds=timeout_seconds)
+
+        self.client.filesystem = flaky_fs
+        res = self.queue.wait_for_result(request.request_id, timeout_seconds=10.0)
+        self.assertTrue(res.success)
+        self.assertEqual(self.session.state, SessionState.READY)
+        self.assertEqual(sleeps, [2.0])
+
+
 if __name__ == "__main__":
     unittest.main()

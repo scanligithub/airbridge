@@ -131,7 +131,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--manifest-dir",
         default=None,
-        help="Host-A directory to store Session Manifest JSON (defaults to ./capture_manifests)",
+        help="Host-A directory to store Session Manifest JSON (defaults to %%LOCALAPPDATA%%\\AirBridgeSkills\\Capture\\manifests)",
     )
     parser.add_argument(
         "--export-timeout",
@@ -183,7 +183,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
 
     resolved = resolve_defaults(args)
-    manifest_dir = Path(args.manifest_dir) if args.manifest_dir else (Path.cwd() / "capture_manifests")
+    default_manifest_dir = (
+        Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
+        / "AirBridgeSkills"
+        / "Capture"
+        / "manifests"
+    )
+    manifest_dir = Path(args.manifest_dir) if args.manifest_dir else default_manifest_dir
     manifest_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = manifest_dir / f"capture_pdf_{uuid.uuid4().hex[:8]}.json"
 
@@ -227,7 +233,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             remote_session_root=resolved["session_root"],
             shell_timeout_seconds=60,
             bridge_ready_timeout_seconds=90,
-            poll_interval_seconds=1.5,
+            poll_interval_seconds=2.5,
         )
 
         manifest = SessionManifest.create(config)
