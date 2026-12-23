@@ -919,10 +919,19 @@ class CaptureStartupCoordinator:
                     raise CaptureStartupError("Bridge READY payload is not an object")
                 return payload
             except AirBridgeHTTPError as exc:
+                error_obj = exc.payload.get("error") if isinstance(exc.payload, Mapping) else None
+                error_code = ""
+                if isinstance(error_obj, Mapping) and error_obj.get("code") is not None:
+                    error_code = str(error_obj.get("code")).strip().upper()
+                elif isinstance(error_obj, str):
+                    error_code = error_obj.strip().upper()
                 error_text = json.dumps(exc.payload, ensure_ascii=False).casefold()
-                if exc.status_code == 500 and any(
-                    phrase in error_text
-                    for phrase in ("文件不存在", "file not found", "no such file")
+                if (exc.status_code == 404 and error_code == "NOT_FOUND") or (
+                    exc.status_code in (404, 500)
+                    and any(
+                        phrase in error_text
+                        for phrase in ("文件不存在", "file not found", "no such file")
+                    )
                 ):
                     last_missing = exc
                 else:

@@ -8,8 +8,8 @@
 | --- | --- | --- | --- |
 | **airbridge** | `skill/airbridge/` | 极薄的 **MCP Gateway v2.4** 通用操作手册 Skill（无 Token / 无 EDA 业务） | **现行推荐** |
 | **transport** | `skill/transport/` | 领域无关的 `TransportProvider` 契约、`FakeProvider` 与 `AirBridgeProvider`（含标准 `RFSProvider` → `airbridge_workspace_*` 映射） | **现行底座** |
-| **orcad-capture** | `skill/orcad-capture/` | OrCAD Capture 自主生命周期、Tcl Bridge、Dbo 查询与受控退出（M3.2.1–M3.2.6） | 迁移中（后续将从旧 HTTP client 切换至 `TransportProvider`） |
-| **orcad-pdf-export** | `skill/orcad-pdf-export/` | 旧版 OrCAD 原理图导出 Skill（仍调用 `/api/v1/eda/execute`） | 遗留待收口（计划并入/迁移至 `orcad-capture`） |
+| **orcad-capture** | `skill/orcad-capture/` | OrCAD Capture 自主生命周期、Tcl Bridge、Dbo 查询、受控退出（M3.2.1–M3.2.6）与零接触 PDF 导出 | **现行推荐**（兼容 `TransportClientAdapter`） |
+| **orcad-pdf-export** | `skill/orcad-pdf-export/` | 旧版 OrCAD 原理图导出 Skill（仍调用 `/api/v1/eda/execute`） | 已迁入 `orcad-capture`（保留仅作历史参考） |
 
 ## 推荐四层解耦架构（`ADR-014`）
 

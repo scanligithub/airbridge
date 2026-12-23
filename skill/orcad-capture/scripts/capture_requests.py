@@ -80,6 +80,24 @@ class CaptureTclResult:
     error_info_truncated: bool = False
 
 
+def _is_missing_file_error(payload: Any, *, status_code: Optional[int] = None) -> bool:
+    """Return True only for genuine file-absent responses (not workspace errors)."""
+    if isinstance(payload, Mapping):
+        error_obj = payload.get("error")
+        code = ""
+        if isinstance(error_obj, Mapping) and error_obj.get("code") is not None:
+            code = str(error_obj.get("code")).strip().upper()
+        elif isinstance(error_obj, str):
+            code = error_obj.strip().upper()
+        if code == "NOT_FOUND" and (status_code is None or status_code == 404):
+            return True
+    error_text = json.dumps(payload, ensure_ascii=False).casefold()
+    return (status_code is None or status_code in (404, 500)) and any(
+        term in error_text
+        for term in ("file not found", "文件不存在", "no such file")
+    )
+
+
 def _utc_now() -> str:
     return (
         datetime.now(timezone.utc)
@@ -649,18 +667,13 @@ class CaptureTclQueue:
                 timeout_seconds=self.config.shell_timeout_seconds + 10,
             )
         except AirBridgeHTTPError as exc:
-            error_text = json.dumps(exc.payload, ensure_ascii=False).casefold()
-            if exc.status_code in (404, 500) and any(
-                term in error_text
-                for term in ("file not found", "文件不存在", "no such file")
-            ):
+            if _is_missing_file_error(exc.payload, status_code=exc.status_code):
                 return None
             raise
         if not isinstance(response, Mapping):
             raise CaptureTclQueueError("RFS read response is not an object")
         if response.get("success") is not True:
-            error = json.dumps(response, ensure_ascii=False).casefold()
-            if any(term in error for term in ("file not found", "文件不存在", "no such file")):
+            if _is_missing_file_error(response):
                 return None
             raise CaptureTclQueueError("RFS read did not succeed")
         if response.get("is_truncated") is True:

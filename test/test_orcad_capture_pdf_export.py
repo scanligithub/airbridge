@@ -1,0 +1,411 @@
+# -*- coding: utf-8 -*-
+"""Unit and Tcl 8.6 tests for the migrated orcad-capture PDF export workflow."""
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import tkinter
+from pathlib import Path
+from unittest import TestCase, main
+
+ROOT = Path(__file__).resolve().parents[1]
+CAPTURE_SCRIPTS = ROOT / "skill" / "orcad-capture" / "scripts"
+SKILL_DIR = ROOT / "skill"
+for p in (str(CAPTURE_SCRIPTS), str(SKILL_DIR)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from capture_pdf_export import (  # noqa: E402
+    DEFAULT_TEMPLATE_PATH,
+    CapturePdfExporter,
+    CapturePdfExportError,
+    CapturePdfOutcomeUnknown,
+    parse_pdf_export_result,
+    render_pdf_export_script,
+    validate_export_inputs,
+)
+from capture_requests import CaptureTclOutcomeUnknown, CaptureTclResult  # noqa: E402
+from capture_session import (  # noqa: E402
+    CaptureAuthorizationError,
+    CaptureConfig,
+    CaptureSession,
+    CaptureStateTransitionError,
+    SessionManifest,
+    SessionState,
+)
+from transport import FakeProvider, OperationResponse  # noqa: E402
+from transport_client import TransportClientAdapter  # noqa: E402
+
+
+class _FakeQueue:
+    def __init__(self, result: CaptureTclResult | Exception):
+        self.result = result
+        self.calls: list[dict] = []
+
+    def execute(self, script: str, *, user_authorized: bool = False, timeout_seconds: float = 60.0):
+        self.calls.append(
+            {
+                "script": script,
+                "user_authorized": user_authorized,
+                "timeout_seconds": timeout_seconds,
+            }
+        )
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+
+class _SequencedFakeProvider(FakeProvider):
+    """FakeProvider that answers shell_execute from a queue of JSON payloads."""
+
+    def __init__(self, roots, shell_payloads):
+        super().__init__(roots=roots)
+        self._shell_payloads = list(shell_payloads)
+        self.shell_commands: list[str] = []
+
+    def shell_execute(self, command, options, request_id):
+        self.shell_commands.append(command)
+        if not self._shell_payloads:
+            raise AssertionError("unexpected shell_execute call: " + command)
+        payload = self._shell_payloads.pop(0)
+        return OperationResponse.completed(
+            request_id,
+            True,
+            {
+                "success": True,
+                "exit_code": 0,
+                "stdout": json.dumps(payload),
+                "stderr": "",
+            },
+        )
+
+
+def _make_ready_session(session_dir: str) -> CaptureSession:
+    config = CaptureConfig(
+        api_base_url="http://127.0.0.1:8888",
+        remote_session_root=r"D:\airbridge_capture_sessions",
+        shell_timeout_seconds=30,
+    )
+    manifest = SessionManifest.create(config)
+    manifest.state = SessionState.READY.value
+    manifest.remote_session_dir = session_dir
+    return CaptureSession(manifest, config)
+
+
+class CapturePdfExportTests(TestCase):
+    def test_validate_export_inputs_rejects_bad_values(self):
+        out_dir, pdf_name, gs_exe, ps_driver = validate_export_inputs(
+            r"E:\设计输出", "board.pdf", r"C:\Program Files\gs\bin\gswin64c.exe", "OrCADPS_17.2"
+        )
+        self.assertEqual(out_dir, r"E:\设计输出")
+        self.assertEqual(pdf_name, "board.pdf")
+        self.assertEqual(gs_exe, r"C:\Program Files\gs\bin\gswin64c.exe")
+        self.assertEqual(ps_driver, "OrCADPS_17.2")
+
+        for args in (
+            (r"relative\dir", "a.pdf", r"C:\gs\gswin64c.exe", "OrCADPS_17.2"),
+            (r"E:\out", "../a.pdf", r"C:\gs\gswin64c.exe", "OrCADPS_17.2"),
+            (r"E:\out", "a.txt", r"C:\gs\gswin64c.exe", "OrCADPS_17.2"),
+            (r"E:\out", ".pdf", r"C:\gs\gswin64c.exe", "OrCADPS_17.2"),
+            (r"E:\out", "a.pdf", r"C:\gs\gs.cmd", "OrCADPS_17.2"),
+            (r"E:\out", "a.pdf", r"relative\gswin64c.exe", "OrCADPS_17.2"),
+            (r"E:\out", "a.pdf", r"C:\gs\gswin64c.exe", "OrCADPS\n17.2"),
+        ):
+            with self.assertRaises(ValueError):
+                validate_export_inputs(*args)
+
+    def test_authorization_and_ready_state_gates_have_no_side_effects(self):
+        provider = _SequencedFakeProvider(["ws-cap"], [])
+        try:
+            adapter = TransportClientAdapter(provider, {r"D:\airbridge_capture_sessions": "ws-cap"})
+            session = _make_ready_session(r"D:\airbridge_capture_sessions\s1")
+            queue = _FakeQueue(CaptureTclResult("11111111-1111-4111-8111-111111111111", "0" * 64, True, "", ""))
+            exporter = CapturePdfExporter(adapter, queue, session)
+
+            with self.assertRaises(CaptureAuthorizationError):
+                exporter.export_active_design(
+                    out_dir=r"E:\out",
+                    pdf_name="demo.pdf",
+                    gs_exe=r"C:\Program Files\gs\bin\gswin64c.exe",
+                    user_authorized=False,
+                )
+            self.assertEqual(provider.shell_commands, [])
+            self.assertEqual(queue.calls, [])
+
+            session.manifest.state = SessionState.ABSENT.value
+            with self.assertRaises(CaptureStateTransitionError):
+                exporter.export_active_design(
+                    out_dir=r"E:\out",
+                    pdf_name="demo.pdf",
+                    gs_exe=r"C:\Program Files\gs\bin\gswin64c.exe",
+                    user_authorized=True,
+                )
+            self.assertEqual(provider.shell_commands, [])
+            self.assertEqual(queue.calls, [])
+        finally:
+            provider.close()
+
+    def test_overwrite_guard_blocks_before_writing_sidecar_or_submitting_tcl(self):
+        provider = _SequencedFakeProvider(
+            ["ws-cap"],
+            [
+                {"exists": True, "is_dir": False, "path": r"C:\Program Files\gs\bin\gswin64c.exe", "length": 1234},
+                {"exists": True, "is_dir": False, "path": r"E:\out\demo.pdf", "length": 512},
+            ],
+        )
+        try:
+            adapter = TransportClientAdapter(provider, {r"D:\airbridge_capture_sessions": "ws-cap"})
+            session = _make_ready_session(r"D:\airbridge_capture_sessions\s1")
+            queue = _FakeQueue(CaptureTclResult("11111111-1111-4111-8111-111111111111", "0" * 64, True, "", ""))
+            exporter = CapturePdfExporter(adapter, queue, session)
+
+            with self.assertRaises(CapturePdfExportError) as ctx:
+                exporter.export_active_design(
+                    out_dir=r"E:\out",
+                    pdf_name="demo.pdf",
+                    gs_exe=r"C:\Program Files\gs\bin\gswin64c.exe",
+                    overwrite=False,
+                    user_authorized=True,
+                )
+            self.assertIn("already exists", str(ctx.exception))
+            self.assertEqual(queue.calls, [])
+        finally:
+            provider.close()
+
+    def test_export_roundtrip_over_transport_adapter_and_fake_provider(self):
+        pdf_path = r"E:\设计输出\demo.pdf"
+        gs_exe = r"C:\Program Files\gs\bin\gswin64c.exe"
+        session_dir = r"D:\airbridge_capture_sessions\s1"
+        job_id = "a" * 32
+        provider = _SequencedFakeProvider(
+            ["ws-cap"],
+            [
+                {"exists": True, "is_dir": False, "path": gs_exe, "length": 100000},
+                {"exists": False, "path": pdf_path},
+                {"exists": True, "is_dir": False, "path": pdf_path, "length": 4096},
+            ],
+        )
+        try:
+            adapter = TransportClientAdapter(provider, {r"D:\airbridge_capture_sessions": "ws-cap"})
+            session = _make_ready_session(session_dir)
+            tcl_summary = "\n".join(
+                [
+                    "STATUS=OK",
+                    "PDF_PATH=" + pdf_path.replace("\\", "/"),
+                    "PDF_SIZE=4096",
+                    "MESSAGE=PDF export and Ghostscript validation completed.",
+                ]
+            )
+            queue = _FakeQueue(
+                CaptureTclResult(
+                    "22222222-2222-4222-8222-222222222222",
+                    "b" * 64,
+                    True,
+                    tcl_summary,
+                    "",
+                )
+            )
+            exporter = CapturePdfExporter(adapter, queue, session)
+            result = exporter.export_active_design(
+                out_dir=r"E:\设计输出",
+                pdf_name="demo.pdf",
+                gs_exe=gs_exe,
+                overwrite=False,
+                user_authorized=True,
+                job_id=job_id,
+            )
+
+            self.assertEqual(result.pdf_path, pdf_path)
+            self.assertEqual(result.pdf_size, 4096)
+            self.assertEqual(result.job_id, job_id)
+            self.assertEqual(len(queue.calls), 1)
+            self.assertTrue(queue.calls[0]["user_authorized"])
+            # Config sidecar must be removed after success.
+            sidecar_stat = adapter.filesystem(
+                "stat",
+                {"path": session_dir + r"\pdf_export\config_" + job_id + ".txt"},
+            )
+            self.assertFalse(sidecar_stat.get("exists"))
+            # Ensure no legacy APIs or lifecycle calls appear in executable Tcl lines.
+            submitted_code = "\n".join(
+                line for line in queue.calls[0]["script"].splitlines()
+                if not line.lstrip().startswith("#")
+            )
+            self.assertNotIn("is_dbo_null", submitted_code)
+            self.assertNotIn("ab_open_dsn", submitted_code)
+            self.assertNotIn("ab_save_and_close", submitted_code)
+            self.assertNotIn("/api/v1/eda/", submitted_code)
+        finally:
+            provider.close()
+
+    def test_unknown_tcl_outcome_propagates_without_retry(self):
+        provider = _SequencedFakeProvider(
+            ["ws-cap"],
+            [
+                {"exists": True, "is_dir": False, "path": r"C:\Program Files\gs\bin\gswin64c.exe", "length": 1000},
+                {"exists": False, "path": r"E:\out\demo.pdf"},
+            ],
+        )
+        try:
+            adapter = TransportClientAdapter(provider, {r"D:\airbridge_capture_sessions": "ws-cap"})
+            session = _make_ready_session(r"D:\airbridge_capture_sessions\s1")
+            queue = _FakeQueue(CaptureTclOutcomeUnknown("lost", "33333333-3333-4333-8333-333333333333"))
+            exporter = CapturePdfExporter(adapter, queue, session)
+
+            with self.assertRaises(CapturePdfOutcomeUnknown) as ctx:
+                exporter.export_active_design(
+                    out_dir=r"E:\out",
+                    pdf_name="demo.pdf",
+                    gs_exe=r"C:\Program Files\gs\bin\gswin64c.exe",
+                    user_authorized=True,
+                )
+            self.assertEqual(ctx.exception.request_id, "33333333-3333-4333-8333-333333333333")
+            self.assertEqual(len(queue.calls), 1)
+        finally:
+            provider.close()
+
+    def _run_template_in_tcl(
+        self,
+        *,
+        out_dir: Path,
+        pdf_name: str,
+        config_lines: list[str],
+        active_design_value: str = "DESIGN_PTR_1",
+        pdf_bytes: bytes = b"%PDF-1.4\nhello",
+        create_pdf: bool = True,
+        existing_pdf_bytes: bytes | None = None,
+    ) -> tuple[dict[str, str], str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            config_file = tmp_path / "config.txt"
+            result_file = tmp_path / "result.txt"
+            gs_fake = tmp_path / "gswin64c.exe"
+            gs_fake.write_bytes(b"MZ")
+            config_file.write_text("\n".join(config_lines), encoding="utf-8")
+            if existing_pdf_bytes is not None:
+                out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / pdf_name).write_bytes(existing_pdf_bytes)
+
+            template_text = DEFAULT_TEMPLATE_PATH.read_text(encoding="utf-8")
+            script = render_pdf_export_script(template_text, str(config_file), str(result_file))
+
+            tcl = tkinter.Tcl()
+            tcl.eval(
+                """
+                set ::DboSession_s_pDboSession SESSION_1
+                proc DboSession {args} { return 0 }
+                proc DboDesign {args} { return 0 }
+                proc SESSION_1 {method args} {
+                    if {$method eq "GetActiveDesign"} { return %s }
+                    error "unexpected session method: $method"
+                }
+                proc package {subcmd args} {
+                    if {$subcmd eq "require" && [lindex $args 0] eq "OrHandlerPDFExport"} { return "1.0" }
+                    error "unexpected package call"
+                }
+                namespace eval ::OrHandlerPDFExport {}
+                proc ::OrHandlerPDFExport::printPDF {cfg} {
+                    set out_dir %s
+                    set pdf_name %s
+                    set target [file join $out_dir $pdf_name]
+                    if {%d} {
+                        set fp [open $target wb]
+                        fconfigure $fp -translation binary -encoding binary
+                        puts -nonewline $fp [binary decode base64 %s]
+                        close $fp
+                    }
+                    return 0
+                }
+                rename exec _orig_exec
+                proc exec {args} { return "gs nullpage ok" }
+                """
+                % (
+                    json.dumps(active_design_value),
+                    json.dumps(str(out_dir).replace("\\", "/")),
+                    json.dumps(pdf_name),
+                    1 if create_pdf else 0,
+                    __import__("base64").b64encode(pdf_bytes).decode("ascii"),
+                )
+            )
+            # Replace fake gs path reference only in template execution via actual file.
+            raw_return = tcl.eval(script)
+            marker_text = result_file.read_text(encoding="utf-8") if result_file.exists() else ""
+            return parse_pdf_export_result(raw_return), marker_text
+
+    def test_tcl_template_success_with_unicode_output_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            out_dir = tmp_path / "原理图输出"
+            gs_fake = tmp_path / "gswin64c.exe"
+            gs_fake.write_bytes(b"MZ")
+            parsed, marker = self._run_template_in_tcl(
+                out_dir=out_dir,
+                pdf_name="demo.pdf",
+                config_lines=[
+                    str(out_dir).replace("\\", "/"),
+                    "demo.pdf",
+                    str(gs_fake).replace("\\", "/"),
+                    "OrCADPS_17.2",
+                    "0",
+                ],
+            )
+            self.assertEqual(parsed["STATUS"], "OK")
+            self.assertEqual(int(parsed["PDF_SIZE"]), len(b"%PDF-1.4\nhello"))
+            self.assertIn("STATUS=OK", marker)
+
+    def test_tcl_template_rejects_overwrite_null_dbo_bad_signature_and_4line_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            out_dir = tmp_path / "out"
+            gs_fake = tmp_path / "gswin64c.exe"
+            gs_fake.write_bytes(b"MZ")
+            base_cfg = [
+                str(out_dir).replace("\\", "/"),
+                "demo.pdf",
+                str(gs_fake).replace("\\", "/"),
+                "OrCADPS_17.2",
+                "0",
+            ]
+            # Existing PDF + overwrite=0 must keep original file untouched.
+            parsed, _ = self._run_template_in_tcl(
+                out_dir=out_dir,
+                pdf_name="demo.pdf",
+                config_lines=base_cfg,
+                existing_pdf_bytes=b"%PDF-keep",
+            )
+            self.assertEqual(parsed["STATUS"], "ERROR")
+            self.assertEqual((out_dir / "demo.pdf").read_bytes(), b"%PDF-keep")
+
+            # NULL Dbo handle (no legacy is_dbo_null helper needed).
+            parsed_null, _ = self._run_template_in_tcl(
+                out_dir=out_dir,
+                pdf_name="null.pdf",
+                config_lines=base_cfg[:1] + ["null.pdf"] + base_cfg[2:],
+                active_design_value="NULL",
+            )
+            self.assertEqual(parsed_null["STATUS"], "ERROR")
+            self.assertIn("active DboDesign", parsed_null["MESSAGE"])
+
+            # Non-%PDF- header.
+            parsed_sig, _ = self._run_template_in_tcl(
+                out_dir=out_dir,
+                pdf_name="bad.pdf",
+                config_lines=base_cfg[:1] + ["bad.pdf"] + base_cfg[2:],
+                pdf_bytes=b"NOTAPDF",
+            )
+            self.assertEqual(parsed_sig["STATUS"], "ERROR")
+            self.assertIn("PDF signature", parsed_sig["MESSAGE"])
+
+            # Legacy 4-line config sidecar rejected.
+            parsed_cfg, _ = self._run_template_in_tcl(
+                out_dir=out_dir,
+                pdf_name="cfg.pdf",
+                config_lines=base_cfg[:4],
+            )
+            self.assertEqual(parsed_cfg["STATUS"], "ERROR")
+            self.assertIn("five lines", parsed_cfg["MESSAGE"])
+
+
+if __name__ == "__main__":
+    main()

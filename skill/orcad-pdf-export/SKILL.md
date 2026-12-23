@@ -3,9 +3,9 @@ name: orcad-pdf-export
 description: Export OrCAD Capture schematic DSN files to PDF through an AirBridge-managed Capture GUI session. Automates the export without manual GUI interaction; this is not a headless or Capture Batch-mode workflow.
 ---
 
-# OrCAD Schematic PDF Export (Legacy — Pending Migration)
+# OrCAD Schematic PDF Export (Deprecated — Migrated to `orcad-capture`)
 
-> **Status notice (`ADR-006` / `ADR-014`):** This Skill still calls the legacy `/api/v1/eda/execute` endpoint (disabled by default in AirBridge v2.4). Do **not** use it for new workflows; PDF export will be migrated into `orcad-capture` on top of the generic `TransportProvider` / Workspace session architecture.
+> **Status notice (`ADR-006` / `ADR-014`):** The zero-touch PDF export workflow has been migrated into `skill/orcad-capture/` (`scripts/capture_pdf_export.py` and `assets/pdf/export_pdf.tcl`), running on top of `CaptureTclQueue` and `TransportClientAdapter` (no `/api/v1/eda/*`, no `/api/v1/fs/*`, no legacy `_polyfill`). This folder is kept only as a historical reference; do **not** use `scripts/submit_export.py` for new workflows.
 
 Export an OrCAD Capture .dsn design to PDF on host B through AirBridge.
 

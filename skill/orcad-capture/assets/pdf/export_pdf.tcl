@@ -1,0 +1,219 @@
+# OrCAD Capture Skill — PDF Export Tcl workflow (v2.4, ADR-006 / ADR-014).
+#
+# Runs inside the Skill-owned Capture GUI session via capture_bridge.tcl.
+# Does NOT depend on AirBridge's legacy _polyfill (e.g. is_dbo_null), does NOT
+# open/close Capture, and does NOT call exit or WM_CLOSE.
+#
+# The UTF-8 config sidecar contains exactly five lines:
+#   1. output directory
+#   2. PDF file name
+#   3. Ghostscript executable (gswin64c.exe)
+#   4. OrCAD PostScript printer name
+#   5. overwrite flag ("1" to allow replacing an existing PDF, "0" otherwise)
+
+namespace eval ::AirBridgePdfExport {}
+
+set ::AirBridgePdfExport::config_file @CONFIG_FILE@
+set ::AirBridgePdfExport::result_file @RESULT_FILE@
+
+proc ::AirBridgePdfExport::single_line {value} {
+    return [string map [list "\r" " " "\n" " "] $value]
+}
+
+proc ::AirBridgePdfExport::is_null_dbo {handle} {
+    if {$handle eq "" || $handle eq "NULL" || $handle eq "0x0"} {
+        return 1
+    }
+    return 0
+}
+
+proc ::AirBridgePdfExport::format_result {status pdf_path pdf_size message} {
+    set clean_msg [::AirBridgePdfExport::single_line $message]
+    return [join [list \
+        "STATUS=$status" \
+        "PDF_PATH=$pdf_path" \
+        "PDF_SIZE=$pdf_size" \
+        "MESSAGE=$clean_msg" \
+    ] "\n"]
+}
+
+proc ::AirBridgePdfExport::write_result {status pdf_path pdf_size message} {
+    variable result_file
+    set text [::AirBridgePdfExport::format_result $status $pdf_path $pdf_size $message]
+    set fp [open $result_file "w"]
+    try {
+        fconfigure $fp -encoding utf-8 -translation lf
+        puts $fp $text
+    } finally {
+        close $fp
+    }
+    return $text
+}
+
+proc ::AirBridgePdfExport::finish {status pdf_path pdf_size message} {
+    set text [::AirBridgePdfExport::format_result $status $pdf_path $pdf_size $message]
+    catch {::AirBridgePdfExport::write_result $status $pdf_path $pdf_size $message}
+    return $text
+}
+
+proc ::AirBridgePdfExport::json_quote {value} {
+    set escaped [string map [list \
+        "\\" "\\\\" \
+        "\"" "\\\"" \
+        "\b" "\\b" \
+        "\f" "\\f" \
+        "\n" "\\n" \
+        "\r" "\\r" \
+        "\t" "\\t" \
+    ] $value]
+    return "\"$escaped\""
+}
+
+proc ::AirBridgePdfExport::run {} {
+    variable config_file
+
+    set out_dir ""
+    set pdf_name ""
+    set gs_exe ""
+    set ps_driver ""
+    set overwrite_flag "0"
+    set pdf_path ""
+    set pdf_size 0
+
+    if {[catch {open $config_file "r"} config_fp]} {
+        return [::AirBridgePdfExport::finish "ERROR" "" 0 "Cannot open PDF configuration sidecar: $config_fp"]
+    }
+    try {
+        fconfigure $config_fp -encoding utf-8 -translation auto
+        set config_values {}
+        while {[gets $config_fp config_line] >= 0} {
+            lappend config_values $config_line
+        }
+    } finally {
+        close $config_fp
+    }
+
+    if {[llength $config_values] != 5} {
+        return [::AirBridgePdfExport::finish "ERROR" "" 0 "PDF configuration sidecar must contain exactly five lines."]
+    }
+
+    set out_dir [lindex $config_values 0]
+    set pdf_name [lindex $config_values 1]
+    set gs_exe [lindex $config_values 2]
+    set ps_driver [lindex $config_values 3]
+    set overwrite_flag [lindex $config_values 4]
+
+    if {$out_dir eq "" || $pdf_name eq "" || $gs_exe eq "" || $ps_driver eq ""} {
+        return [::AirBridgePdfExport::finish "ERROR" "" 0 "PDF configuration contains an empty required value."]
+    }
+    if {$overwrite_flag ne "0" && $overwrite_flag ne "1"} {
+        return [::AirBridgePdfExport::finish "ERROR" "" 0 "PDF overwrite flag must be 0 or 1."]
+    }
+
+    if {[catch {file mkdir $out_dir} err]} {
+        return [::AirBridgePdfExport::finish "ERROR" "" 0 "Cannot create PDF output directory: $err"]
+    }
+
+    set pdf_path [file join $out_dir $pdf_name]
+    if {[file exists $pdf_path]} {
+        if {[file isdirectory $pdf_path]} {
+            return [::AirBridgePdfExport::finish "ERROR" $pdf_path 0 "PDF output path is a directory."]
+        }
+        if {$overwrite_flag ne "1"} {
+            return [::AirBridgePdfExport::finish "ERROR" $pdf_path 0 "Output PDF already exists and overwrite=0."]
+        }
+        if {[catch {file delete -force -- $pdf_path} err]} {
+            return [::AirBridgePdfExport::finish "ERROR" $pdf_path 0 "Cannot replace existing PDF file: $err"]
+        }
+    }
+
+    if {[catch {
+        set lSession $::DboSession_s_pDboSession
+        DboSession -this $lSession
+        set design [$lSession GetActiveDesign]
+    } err]} {
+        return [::AirBridgePdfExport::finish "ERROR" $pdf_path 0 "Cannot retrieve Capture active design: $err"]
+    }
+
+    if {[::AirBridgePdfExport::is_null_dbo $design]} {
+        return [::AirBridgePdfExport::finish "ERROR" $pdf_path 0 "Capture has no active DboDesign."]
+    }
+    if {[catch {DboDesign -this $design} err]} {
+        return [::AirBridgePdfExport::finish "ERROR" $pdf_path 0 "Cannot bind active DboDesign object: $err"]
+    }
+
+    if {[catch {package require OrHandlerPDFExport} err]} {
+        return [::AirBridgePdfExport::finish "ERROR" $pdf_path 0 "package require OrHandlerPDFExport failed: $err"]
+    }
+
+    if {![file exists $gs_exe]} {
+        return [::AirBridgePdfExport::finish "ERROR" $pdf_path 0 "Ghostscript executable does not exist: $gs_exe"]
+    }
+
+    set gs_output_arg "-sOutputFile=\$::capPdfUtil::mPdfFilePath"
+    set gs_ps_arg "\$::capPdfUtil::mPSFilePath"
+
+    set gs_cmd [list \
+        $gs_exe \
+        -sDEVICE=pdfwrite \
+        $gs_output_arg \
+        -dBATCH \
+        -dNOPAUSE \
+        -dSAFER \
+        $gs_ps_arg]
+
+    set cfg_items [list \
+        [format "\"outputDirectory\":%s" [::AirBridgePdfExport::json_quote $out_dir]] \
+        [format "\"outputPdfFile\":%s" [::AirBridgePdfExport::json_quote $pdf_name]] \
+        [format "\"postscriptFilePath\":%s" [::AirBridgePdfExport::json_quote $ps_driver]] \
+        [format "\"PStoPdfConverter\":%s" [::AirBridgePdfExport::json_quote "Ghostscript 64 bit / equivalent"]] \
+        [format "\"PStoPdfCommand\":%s" [::AirBridgePdfExport::json_quote $gs_cmd]] \
+        "\"commandIndex\":2" \
+        "\"printingMode\":\"0\"" \
+        "\"orientation\":\"1\"" \
+        "\"createPdfPropertiesFile\":\"0\"" \
+        "\"createNetAndPartBookmarks\":\"1\"" \
+        "\"PaperSizeIndex\":0" \
+    ]
+    set cfg [join $cfg_items ","]
+    set cfg_wrapped "{{$cfg}}"
+
+    if {[catch {eval "::OrHandlerPDFExport::printPDF $cfg_wrapped"} err]} {
+        return [::AirBridgePdfExport::finish "ERROR" $pdf_path 0 "OrHandlerPDFExport::printPDF failed: $err"]
+    }
+
+    if {![file exists $pdf_path]} {
+        return [::AirBridgePdfExport::finish "ERROR" $pdf_path 0 "PDF export returned, but the output file was not created: $pdf_path"]
+    }
+
+    set pdf_size [file size $pdf_path]
+    if {$pdf_size <= 0} {
+        return [::AirBridgePdfExport::finish "ERROR" $pdf_path 0 "PDF output file is empty: $pdf_path"]
+    }
+
+    if {[catch {
+        set pdf_fp [open $pdf_path "rb"]
+        try {
+            fconfigure $pdf_fp -translation binary -encoding binary
+            set pdf_header [read $pdf_fp 5]
+        } finally {
+            close $pdf_fp
+        }
+    } err]} {
+        return [::AirBridgePdfExport::finish "ERROR" $pdf_path $pdf_size "Cannot read PDF header: $err"]
+    }
+
+    if {$pdf_header ne "%PDF-"} {
+        return [::AirBridgePdfExport::finish "ERROR" $pdf_path $pdf_size "Output file does not begin with the PDF signature: $pdf_path"]
+    }
+
+    if {[catch {
+        exec -- $gs_exe -sDEVICE=nullpage -dBATCH -dNOPAUSE -dSAFER $pdf_path 2>@1
+    } gs_validation]} {
+        return [::AirBridgePdfExport::finish "ERROR" $pdf_path $pdf_size "Ghostscript PDF validation failed: $gs_validation"]
+    }
+
+    return [::AirBridgePdfExport::finish "OK" $pdf_path $pdf_size "PDF export and Ghostscript validation completed."]
+}
+
+::AirBridgePdfExport::run

@@ -1,0 +1,414 @@
+# -*- coding: utf-8 -*-
+"""Zero-touch PDF export workflow for an active OrCAD Capture Session.
+
+Migrated from the legacy ``orcad-pdf-export`` Skill onto the Skill-owned
+``CaptureTclQueue`` + generic ``TransportClientAdapter`` architecture
+(ADR-006 / ADR-013 / ADR-014).  Never calls ``/api/v1/eda/*``, legacy
+``/api/v1/fs/*``, ``target_file``, ``keep_open``, or ``WM_CLOSE``.
+"""
+from __future__ import annotations
+
+import json
+import ntpath
+import re
+import uuid
+from dataclasses import dataclass
+from pathlib import Path, PureWindowsPath
+from typing import Any, Mapping, Optional
+
+from capture_requests import CaptureTclOutcomeUnknown, CaptureTclQueue
+from capture_session import (
+    CaptureAuthorizationError,
+    CaptureSession,
+    CaptureStateTransitionError,
+    SessionState,
+)
+
+
+DEFAULT_TEMPLATE_PATH = (
+    Path(__file__).resolve().parent.parent / "assets" / "pdf" / "export_pdf.tcl"
+)
+_JOB_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
+_REQUIRED_RESULT_FIELDS = frozenset({"STATUS", "PDF_PATH", "PDF_SIZE", "MESSAGE"})
+
+
+class CapturePdfExportError(RuntimeError):
+    """Raised when Capture PDF export preflight, Tcl execution, or validation fails."""
+
+
+class CapturePdfOutcomeUnknown(CapturePdfExportError):
+    """Raised when the remote Tcl export outcome is indeterminate; never resubmit."""
+
+    def __init__(self, message: str, request_id: str):
+        self.request_id = request_id
+        super().__init__(message)
+
+
+@dataclass(frozen=True)
+class CapturePdfExportResult:
+    request_id: str
+    job_id: str
+    pdf_path: str
+    pdf_size: int
+    result_marker_path: str
+    message: str
+
+
+def _normalize_windows_path(path: str) -> str:
+    return ntpath.normcase(ntpath.normpath(str(path or "").replace("/", "\\")))
+
+
+def _tcl_forward_path(path: str) -> str:
+    return str(path).replace("\\", "/")
+
+
+def _ps_quote(value: str) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def tcl_quote(value: str) -> str:
+    """Quote a Tcl value without allowing substitutions or command injection."""
+    escaped = (
+        str(value)
+        .replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("$", "\\$")
+        .replace("[", "\\[")
+        .replace("]", "\\]")
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+        .replace("\t", "\\t")
+    )
+    return '"{}"'.format(escaped)
+
+
+def validate_export_inputs(
+    out_dir: str,
+    pdf_name: str,
+    gs_exe: str,
+    ps_driver: str,
+) -> tuple[str, str, str, str]:
+    """Validate Host-B PDF export inputs without touching the Host-A filesystem."""
+    clean_out_dir = str(out_dir or "").strip()
+    clean_pdf_name = str(pdf_name or "").strip()
+    clean_gs_exe = str(gs_exe or "").strip()
+    clean_ps_driver = str(ps_driver or "").strip()
+
+    for label, value in (
+        ("out_dir", clean_out_dir),
+        ("pdf_name", clean_pdf_name),
+        ("gs_exe", clean_gs_exe),
+        ("ps_driver", clean_ps_driver),
+    ):
+        if not value:
+            raise ValueError("{} must be non-empty".format(label))
+        if any(ch in value for ch in ("\r", "\n", "\x00")):
+            raise ValueError("{} must not contain control newlines or NUL".format(label))
+
+    if not PureWindowsPath(clean_out_dir).is_absolute():
+        raise ValueError("out_dir must be an absolute Host-B Windows path")
+    if not PureWindowsPath(clean_gs_exe).is_absolute():
+        raise ValueError("gs_exe must be an absolute Host-B Windows path")
+    if not clean_gs_exe.lower().endswith(".exe"):
+        raise ValueError("gs_exe must point to gswin64c.exe")
+    if (
+        not clean_pdf_name.lower().endswith(".pdf")
+        or clean_pdf_name.lower() == ".pdf"
+        or clean_pdf_name in (".", "..")
+        or "/" in clean_pdf_name
+        or "\\" in clean_pdf_name
+        or ":" in clean_pdf_name
+    ):
+        raise ValueError("pdf_name must be a plain filename ending in .pdf")
+
+    return clean_out_dir, clean_pdf_name, clean_gs_exe, clean_ps_driver
+
+
+def render_pdf_export_script(
+    template_text: str,
+    config_file: str,
+    result_file: str,
+) -> str:
+    """Substitute config/result marker paths into the ASCII-safe Tcl template."""
+    if "@CONFIG_FILE@" not in template_text or "@RESULT_FILE@" not in template_text:
+        raise CapturePdfExportError("PDF export Tcl template is missing required markers")
+    script = template_text.replace(
+        "@CONFIG_FILE@", tcl_quote(_tcl_forward_path(config_file))
+    ).replace(
+        "@RESULT_FILE@", tcl_quote(_tcl_forward_path(result_file))
+    )
+    if "@CONFIG_FILE@" in script or "@RESULT_FILE@" in script:
+        raise CapturePdfExportError("Unresolved marker remained in PDF export Tcl script")
+    return script
+
+
+def parse_pdf_export_result(text: str) -> dict[str, str]:
+    """Parse the 4-line key=value PDF export summary."""
+    values: dict[str, str] = {}
+    for line in str(text or "").splitlines():
+        key, sep, value = line.partition("=")
+        if sep:
+            values[key.strip()] = value.strip()
+    if not _REQUIRED_RESULT_FIELDS.issubset(values):
+        missing = sorted(_REQUIRED_RESULT_FIELDS - set(values))
+        raise CapturePdfExportError(
+            "PDF export result is missing fields: {}".format(", ".join(missing))
+        )
+    return values
+
+
+def build_remote_stat_command(host_path: str) -> str:
+    """Build a read-only PowerShell command returning JSON metadata for one path."""
+    return (
+        "$ErrorActionPreference='Stop'; "
+        "$p=" + _ps_quote(host_path) + "; "
+        "if (-not (Test-Path -LiteralPath $p)) { "
+        "@{exists=$false; path=$p} | ConvertTo-Json -Compress; exit 0 }; "
+        "$item=Get-Item -LiteralPath $p -Force; "
+        "if ($item.PSIsContainer) { "
+        "@{exists=$true; is_dir=$true; path=$item.FullName; length=0} | ConvertTo-Json -Compress } "
+        "else { "
+        "@{exists=$true; is_dir=$false; path=$item.FullName; length=[int64]$item.Length; "
+        "last_write_utc=$item.LastWriteTimeUtc.ToString('o')} | ConvertTo-Json -Compress }"
+    )
+
+
+class CapturePdfExporter:
+    """Export the active DboDesign of a READY Capture Session to PDF."""
+
+    def __init__(
+        self,
+        client: Any,
+        queue: CaptureTclQueue,
+        session: CaptureSession,
+        *,
+        template_path: Optional[str | Path] = None,
+    ) -> None:
+        if client is None or queue is None or session is None:
+            raise ValueError("client, queue, and session are required")
+        self.client = client
+        self.queue = queue
+        self.session = session
+        self.template_path = Path(template_path) if template_path else DEFAULT_TEMPLATE_PATH
+
+    def export_active_design(
+        self,
+        *,
+        out_dir: str,
+        pdf_name: str,
+        gs_exe: str,
+        ps_driver: str = "OrCADPS_17.2",
+        overwrite: bool = False,
+        user_authorized: bool = False,
+        timeout_seconds: float = 600.0,
+        job_id: Optional[str] = None,
+    ) -> CapturePdfExportResult:
+        """Export the currently active DboDesign to PDF via the Tcl Bridge queue."""
+        if user_authorized is not True:
+            raise CaptureAuthorizationError(
+                "PDF export requires explicit user authorization"
+            )
+        if self.session.state is not SessionState.READY:
+            raise CaptureStateTransitionError(
+                "PDF export requires a READY Capture Session (current: {})".format(
+                    self.session.state.value
+                )
+            )
+        if (
+            isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, (int, float))
+            or timeout_seconds <= 0
+            or timeout_seconds > 3600
+        ):
+            raise ValueError("timeout_seconds must be in (0, 3600]")
+
+        clean_out_dir, clean_pdf_name, clean_gs_exe, clean_ps_driver = (
+            validate_export_inputs(out_dir, pdf_name, gs_exe, ps_driver)
+        )
+        selected_job_id = str(job_id).strip().lower() if job_id else uuid.uuid4().hex
+        if not _JOB_ID_PATTERN.fullmatch(selected_job_id):
+            raise ValueError("job_id must be a 32-character lowercase hex string")
+
+        session_dir = str(self.session.manifest.remote_session_dir or "").strip()
+        if not session_dir:
+            raise CapturePdfExportError("Capture Session manifest has no remote_session_dir")
+
+        # 1. Read-only Host-B preflight via generic Shell (supports paths outside
+        #    the bound Workspace root, such as C:\Program Files\gs\...\gswin64c.exe).
+        gs_info = self._remote_stat(clean_gs_exe, "Ghostscript")
+        if not gs_info.get("exists") or gs_info.get("is_dir") or int(gs_info.get("length", 0)) <= 0:
+            raise CapturePdfExportError(
+                "Ghostscript executable does not exist as a file on Host B: {}".format(
+                    clean_gs_exe
+                )
+            )
+
+        expected_pdf_path = str(PureWindowsPath(clean_out_dir) / clean_pdf_name)
+        existing_pdf = self._remote_stat(expected_pdf_path, "Target PDF")
+        if existing_pdf.get("exists"):
+            if existing_pdf.get("is_dir"):
+                raise CapturePdfExportError(
+                    "PDF output path is a directory: {}".format(expected_pdf_path)
+                )
+            if not overwrite:
+                raise CapturePdfExportError(
+                    "Output PDF already exists: {}. Pass overwrite=True only when replacement is intended.".format(
+                        expected_pdf_path
+                    )
+                )
+
+        # 2. Write UTF-8 config sidecar inside the bound Capture Session directory.
+        export_dir = ntpath.join(session_dir, "pdf_export")
+        config_file = ntpath.join(export_dir, "config_{}.txt".format(selected_job_id))
+        result_file = ntpath.join(export_dir, "result_{}.txt".format(selected_job_id))
+        self._rfs_mkdir(export_dir)
+        config_text = "\n".join(
+            [
+                _tcl_forward_path(clean_out_dir),
+                clean_pdf_name,
+                _tcl_forward_path(clean_gs_exe),
+                clean_ps_driver,
+                "1" if overwrite else "0",
+            ]
+        )
+        self._rfs_write_utf8(config_file, config_text)
+
+        template_text = self.template_path.read_text(encoding="utf-8")
+        script = render_pdf_export_script(template_text, config_file, result_file)
+
+        # 3. Execute inside the Skill-owned READY Capture Session queue.
+        try:
+            tcl_result = self.queue.execute(
+                script,
+                user_authorized=True,
+                timeout_seconds=timeout_seconds,
+            )
+        except CaptureTclOutcomeUnknown as exc:
+            raise CapturePdfOutcomeUnknown(
+                "Capture PDF export outcome is UNKNOWN; do not resubmit. Reconcile Request ID {}".format(
+                    exc.request_id
+                ),
+                exc.request_id,
+            ) from exc
+
+        if not tcl_result.success:
+            raise CapturePdfExportError(
+                "Capture PDF export Tcl failed: {}".format(tcl_result.error_info)
+            )
+
+        parsed = parse_pdf_export_result(tcl_result.value)
+        if parsed["STATUS"] != "OK":
+            raise CapturePdfExportError(
+                "PDF export failed on Host B ({}): {}".format(
+                    parsed["STATUS"], parsed["MESSAGE"]
+                )
+            )
+
+        reported_pdf_path = parsed["PDF_PATH"]
+        if _normalize_windows_path(reported_pdf_path) != _normalize_windows_path(
+            expected_pdf_path
+        ):
+            raise CapturePdfExportError(
+                "Reported PDF path does not match requested target: {} != {}".format(
+                    reported_pdf_path, expected_pdf_path
+                )
+            )
+
+        try:
+            expected_size = int(parsed["PDF_SIZE"])
+        except ValueError as exc:
+            raise CapturePdfExportError(
+                "Reported PDF_SIZE is not an integer: {}".format(parsed["PDF_SIZE"])
+            ) from exc
+        if expected_size <= 0:
+            raise CapturePdfExportError("Reported PDF_SIZE must be positive")
+
+        # 4. Verify the final PDF exists on Host B and matches reported byte size.
+        final_info = self._remote_stat(expected_pdf_path, "Generated PDF")
+        if not final_info.get("exists") or final_info.get("is_dir"):
+            raise CapturePdfExportError(
+                "Generated PDF was not found on Host B: {}".format(expected_pdf_path)
+            )
+        actual_size = int(final_info.get("length", 0))
+        if actual_size <= 0 or actual_size != expected_size:
+            raise CapturePdfExportError(
+                "PDF size verification failed: Tcl={}, HostB={}".format(
+                    expected_size, actual_size
+                )
+            )
+
+        # Best-effort cleanup of only this job's temporary config sidecar; keep
+        # the result marker for auditability.
+        try:
+            self.client.filesystem(
+                "rm",
+                {"path": config_file, "request_id": str(uuid.uuid4())},
+            )
+        except Exception:
+            pass
+
+        return CapturePdfExportResult(
+            request_id=tcl_result.request_id,
+            job_id=selected_job_id,
+            pdf_path=expected_pdf_path,
+            pdf_size=actual_size,
+            result_marker_path=result_file,
+            message=parsed["MESSAGE"],
+        )
+
+    def _remote_stat(self, host_path: str, label: str) -> dict[str, Any]:
+        rid = str(uuid.uuid4())
+        timeout = (
+            self.session.config.shell_timeout_seconds if self.session.config else 60
+        )
+        response = self.client.shell_execute(
+            build_remote_stat_command(host_path),
+            shell="powershell",
+            task_timeout_seconds=timeout,
+            async_mode=False,
+            request_id=rid,
+        )
+        if not isinstance(response, Mapping):
+            raise CapturePdfExportError("{} stat returned a non-object response".format(label))
+        if response.get("request_id") != rid or response.get("state") != "completed":
+            raise CapturePdfExportError("{} stat was not confirmed complete".format(label))
+        result = response.get("result")
+        if (
+            not isinstance(result, Mapping)
+            or result.get("success") is not True
+            or result.get("exit_code") != 0
+        ):
+            raise CapturePdfExportError("{} stat failed on Host B".format(label))
+        try:
+            payload = json.loads(str(result.get("stdout") or ""))
+        except json.JSONDecodeError as exc:
+            raise CapturePdfExportError("{} stat stdout is invalid JSON".format(label)) from exc
+        if not isinstance(payload, Mapping) or "exists" not in payload:
+            raise CapturePdfExportError("{} stat payload is incomplete".format(label))
+        return dict(payload)
+
+    def _rfs_mkdir(self, remote_dir: str) -> None:
+        resp = self.client.filesystem(
+            "mkdir",
+            {"path": remote_dir, "parents": True, "request_id": str(uuid.uuid4())},
+        )
+        if not isinstance(resp, Mapping) or resp.get("success") is not True:
+            raise CapturePdfExportError(
+                "Cannot create session PDF export directory: {}".format(remote_dir)
+            )
+
+    def _rfs_write_utf8(self, remote_path: str, content: str) -> None:
+        resp = self.client.filesystem(
+            "write",
+            {
+                "path": remote_path,
+                "content": content,
+                "is_base64": False,
+                "mode": "w",
+                "request_id": str(uuid.uuid4()),
+            },
+        )
+        if not isinstance(resp, Mapping) or resp.get("success") is not True:
+            raise CapturePdfExportError(
+                "Cannot upload PDF export config sidecar: {}".format(remote_path)
+            )

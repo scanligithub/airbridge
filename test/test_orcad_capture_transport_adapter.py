@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import sys
 import uuid
 from pathlib import Path
@@ -125,6 +126,71 @@ class TransportClientAdapterTests(TestCase):
         with self.assertRaises(AirBridgeHTTPError) as ctx:
             self.adapter.filesystem("read", {"path": self.root_path + r"\missing.txt"})
         self.assertEqual(ctx.exception.status_code, 404)
+
+    def test_missing_file_error_helper_distinguishes_not_found_from_workspace_errors(self):
+        from capture_requests import _is_missing_file_error
+        from capture_startup import CaptureStartupCoordinator, CaptureStartupOutcomeUnknown
+
+        self.assertTrue(
+            _is_missing_file_error({"error": {"code": "NOT_FOUND", "message": "absent"}}, status_code=404)
+        )
+        self.assertTrue(
+            _is_missing_file_error({"error": "NOT_FOUND"}, status_code=404)
+        )
+        self.assertFalse(
+            _is_missing_file_error({"error": {"code": "WORKSPACE_NOT_FOUND", "message": "gone"}}, status_code=404)
+        )
+        self.assertFalse(
+            _is_missing_file_error({"error": {"code": "AGENT_SCOPE_DENIED", "message": "denied"}}, status_code=403)
+        )
+
+        # CaptureStartupCoordinator._wait_for_ready must keep polling on 404 NOT_FOUND
+        # and fail closed as UNKNOWN on WORKSPACE_NOT_FOUND.
+        class _Clock:
+            def __init__(self):
+                self.t = 0.0
+
+            def monotonic(self):
+                return self.t
+
+            def sleep(self, dt):
+                self.t += dt
+
+        class _Config:
+            shell_timeout_seconds = 30
+            bridge_ready_timeout_seconds = 5
+            poll_interval_seconds = 0.5
+
+        class _StubClient:
+            def __init__(self, responses):
+                self.responses = list(responses)
+
+            def filesystem(self, action, payload, timeout_seconds=None):
+                item = self.responses.pop(0)
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+        clock = _Clock()
+        coord = CaptureStartupCoordinator.__new__(CaptureStartupCoordinator)
+        coord.config = _Config()
+        coord.monotonic_fn = clock.monotonic
+        coord.sleep_fn = clock.sleep
+        coord.client = _StubClient(
+            [
+                AirBridgeHTTPError(404, {"error": {"code": "NOT_FOUND", "message": "absent"}}),
+                {"success": True, "is_truncated": False, "content": json.dumps({"ok": True})},
+            ]
+        )
+        self.assertEqual(coord._wait_for_ready(self.root_path + r"\ready.json"), {"ok": True})
+
+        coord.client = _StubClient(
+            [
+                AirBridgeHTTPError(404, {"error": {"code": "WORKSPACE_NOT_FOUND", "message": "gone"}}),
+            ]
+        )
+        with self.assertRaises(CaptureStartupOutcomeUnknown):
+            coord._wait_for_ready(self.root_path + r"\ready.json")
 
     def test_works_with_airbridge_provider_over_mcp_stdio(self):
         from transport import AirBridgeProvider
