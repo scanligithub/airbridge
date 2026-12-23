@@ -1,9 +1,27 @@
 ---
 name: orcad-capture
-description: Own OrCAD Capture version policy, process identity, Tcl Bridge session and Capture application lifecycle on the remote Host B through the generic AirBridge HTTP API. Use when a task must inspect or operate a Capture design through its Tcl/Dbo runtime.
+description: Own OrCAD Capture version policy, process identity, Tcl Bridge session, OPJ/Dbo inspection, open-source Ghostscript schematic PDF export (with optional Host-A download), and authorized graceful Exit on the remote Host B through generic AirBridge Transport (MCP STDIO / Workspace). Use when a task must open, inspect, export PDF from, or operate an OrCAD Capture design on Host B.
 ---
 
 # OrCAD Capture Skill
+
+## Quick Start: Export Schematic to PDF (and Pull to Host A)
+
+When a user asks to export an OrCAD Capture `.opj` schematic on Host B to PDF (optionally downloading it back to Host A), **always** use the bundled one-command CLI `scripts/export_pdf_cli.py` rather than writing ad-hoc scripts, calling `/api/v1/eda/*`, or invoking the deprecated `orcad-pdf-export` Skill.
+
+1. **Before running**, confirm with the user that they explicitly authorize launching Capture, opening the OPJ (read-only, no save/modify), exporting the PDF, and running graceful Exit when finished. (Do **not** pass `--overwrite` or `--local-overwrite` unless the user explicitly allows replacing an existing file.)
+2. **Run from the installed Skill directory** (zero tokens; uses `AirBridgeProvider` + `TransportClientAdapter` over `AirBridge.exe mcp stdio`):
+
+```powershell
+python "<SKILL_DIR>\scripts\export_pdf_cli.py" --opj "<HOST_B_OPJ_PATH>" --local-out "<HOST_A_PDF_PATH>" --authorize
+```
+
+Default behavior (all overridable via CLI flags; run `--help` to see every option):
+- Uses the open-source **`Ghostscript PDF`** PostScript driver (`ghostpdf.inf`, `FILE:` port) and **`gswin64c.exe`** (no `MS Publisher Color Printer`).
+- Writes the remote PDF to `<workspace-root>\pdf_out_gs\<OPJ stem>.pdf` (use `--pdf-name` / `--out-dir` to customize).
+- When `--local-out` is provided, downloads the PDF to Host A in `<= 40 KiB` chunks with automatic HTTP `429 AGENT_RATE_LIMITED` backoff (same `request_id`), atomic `.part` write, and **SHA-256 verification** against Host B.
+- Runs two-phase authorized graceful `Exit` and closes temporary Workspaces cleanly (pass `--keep-open` only if the user explicitly wants Capture left open).
+- **Never** resubmit blindly if a step reports `UNKNOWN`; reconcile by the persisted Manifest and original `request_id`.
 
 ## Implementation status
 
