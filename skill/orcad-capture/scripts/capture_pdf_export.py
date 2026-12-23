@@ -8,14 +8,19 @@ Migrated from the legacy ``orcad-pdf-export`` Skill onto the Skill-owned
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import ntpath
+import os
 import re
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
+from airbridge_client import AirBridgeHTTPError
 from capture_requests import CaptureTclOutcomeUnknown, CaptureTclQueue
 from capture_session import (
     CaptureAuthorizationError,
@@ -44,6 +49,19 @@ class CapturePdfOutcomeUnknown(CapturePdfExportError):
         super().__init__(message)
 
 
+DEFAULT_PULL_CHUNK_BYTES = 40960
+DEFAULT_MAX_RATE_LIMIT_RETRIES = 12
+
+
+@dataclass(frozen=True)
+class PulledFileResult:
+    remote_path: str
+    local_path: str
+    size: int
+    sha256: str
+    chunk_count: int
+
+
 @dataclass(frozen=True)
 class CapturePdfExportResult:
     request_id: str
@@ -52,6 +70,8 @@ class CapturePdfExportResult:
     pdf_size: int
     result_marker_path: str
     message: str
+    local_path: Optional[str] = None
+    local_sha256: Optional[str] = None
 
 
 def _normalize_windows_path(path: str) -> str:
@@ -157,6 +177,172 @@ def parse_pdf_export_result(text: str) -> dict[str, str]:
     return values
 
 
+def _retry_after_seconds(exc: AirBridgeHTTPError) -> Optional[float]:
+    if exc.status_code != 429:
+        return None
+    payload = exc.payload if isinstance(exc.payload, Mapping) else {}
+    err = payload.get("error")
+    code = ""
+    raw_delay: Any = None
+    if isinstance(err, Mapping):
+        code = str(err.get("code") or "").strip().upper()
+        raw_delay = err.get("retry_after_seconds")
+    elif isinstance(err, str):
+        code = err.strip().upper()
+    if code and code != "AGENT_RATE_LIMITED":
+        return None
+    try:
+        delay = float(raw_delay) if raw_delay is not None else 5.0
+    except (TypeError, ValueError):
+        delay = 5.0
+    return max(0.1, min(delay, 60.0))
+
+
+def _fs_call_with_rate_limit_backoff(
+    client: Any,
+    action: str,
+    payload: Mapping[str, Any],
+    *,
+    max_retries: int = DEFAULT_MAX_RATE_LIMIT_RETRIES,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Call client.filesystem once, retrying ONLY on HTTP 429 with same request_id."""
+    if max_retries < 0:
+        raise ValueError("max_retries must be non-negative")
+    args = dict(payload)
+    if not args.get("request_id"):
+        args["request_id"] = str(uuid.uuid4())
+    attempts = 0
+    while True:
+        try:
+            resp = client.filesystem(action, args)
+        except AirBridgeHTTPError as exc:
+            delay = _retry_after_seconds(exc)
+            if delay is not None and attempts < max_retries:
+                attempts += 1
+                sleep_fn(delay)
+                continue
+            raise
+        if not isinstance(resp, Mapping) or resp.get("success") is not True:
+            raise CapturePdfExportError(
+                "Workspace {} failed for {}".format(action, args.get("path", ""))
+            )
+        return dict(resp)
+
+
+def pull_remote_file(
+    client: Any,
+    remote_path: str,
+    local_path: str | Path,
+    *,
+    chunk_bytes: int = DEFAULT_PULL_CHUNK_BYTES,
+    overwrite: bool = False,
+    max_rate_limit_retries: int = DEFAULT_MAX_RATE_LIMIT_RETRIES,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> PulledFileResult:
+    """Download a file from a bound Host-B Workspace to Host A with SHA-256 verification.
+
+    Reads in bounded chunks (<= 40 KiB), backs off cleanly on HTTP 429
+    ``AGENT_RATE_LIMITED`` while preserving the same ``request_id`` per chunk,
+    writes atomically via a temporary ``.part`` file, and cleans up on error.
+    """
+    clean_remote = str(remote_path or "").strip()
+    if not clean_remote or not PureWindowsPath(clean_remote).is_absolute():
+        raise ValueError("remote_path must be an absolute Host-B Windows path")
+    if (
+        isinstance(chunk_bytes, bool)
+        or not isinstance(chunk_bytes, int)
+        or not 1 <= chunk_bytes <= DEFAULT_PULL_CHUNK_BYTES
+    ):
+        raise ValueError("chunk_bytes must be between 1 and {}".format(DEFAULT_PULL_CHUNK_BYTES))
+
+    target = Path(local_path)
+    if target.exists():
+        if target.is_dir():
+            raise CapturePdfExportError("local_path is a directory: {}".format(target))
+        if not overwrite:
+            raise CapturePdfExportError(
+                "Local file already exists: {}. Pass overwrite=True only when replacement is intended.".format(target)
+            )
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    st = _fs_call_with_rate_limit_backoff(
+        client,
+        "stat",
+        {"path": clean_remote, "request_id": str(uuid.uuid4())},
+        max_retries=max_rate_limit_retries,
+        sleep_fn=sleep_fn,
+    )
+    if st.get("exists") is False or st.get("is_dir") is True:
+        raise CapturePdfExportError("Remote file does not exist or is a directory: {}".format(clean_remote))
+    raw_size = st.get("size", st.get("total_size", st.get("length")))
+    if isinstance(raw_size, bool) or not isinstance(raw_size, int) or raw_size < 0:
+        raise CapturePdfExportError("Remote stat returned invalid file size for {}".format(clean_remote))
+    raw_sha = st.get("sha256")
+    expected_sha256 = str(raw_sha).strip().lower() if raw_sha else ""
+    if expected_sha256 and not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+        raise CapturePdfExportError("Remote stat returned invalid sha256 digest")
+
+    tmp_path = target.with_name("{}.{}.part".format(target.name, uuid.uuid4().hex[:8]))
+    hasher = hashlib.sha256()
+    offset = 0
+    chunks = 0
+    try:
+        with tmp_path.open("wb") as fh:
+            while offset < raw_size:
+                req_len = min(chunk_bytes, raw_size - offset)
+                resp = _fs_call_with_rate_limit_backoff(
+                    client,
+                    "read",
+                    {
+                        "path": clean_remote,
+                        "offset": offset,
+                        "as_base64": True,
+                        "max_preview_bytes": req_len,
+                        "request_id": str(uuid.uuid4()),
+                    },
+                    max_retries=max_rate_limit_retries,
+                    sleep_fn=sleep_fn,
+                )
+                b64 = resp.get("content", "")
+                piece = base64.b64decode(str(b64).encode("ascii")) if b64 else b""
+                if not piece:
+                    raise CapturePdfExportError(
+                        "Remote file read stalled at offset {}/{} for {}".format(offset, raw_size, clean_remote)
+                    )
+                fh.write(piece)
+                hasher.update(piece)
+                offset += len(piece)
+                chunks += 1
+        actual_sha256 = hasher.hexdigest()
+        if offset != raw_size:
+            raise CapturePdfExportError(
+                "Downloaded byte count mismatch: got={}, expected={}".format(offset, raw_size)
+            )
+        if expected_sha256 and actual_sha256 != expected_sha256:
+            raise CapturePdfExportError(
+                "Downloaded SHA-256 mismatch: local={}, remote={}".format(actual_sha256, expected_sha256)
+            )
+        if overwrite:
+            os.replace(tmp_path, target)
+        else:
+            tmp_path.rename(target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+    return PulledFileResult(
+        remote_path=clean_remote,
+        local_path=str(target),
+        size=offset,
+        sha256=actual_sha256,
+        chunk_count=chunks,
+    )
+
+
 def build_remote_stat_command(host_path: str) -> str:
     """Build a read-only PowerShell command returning JSON metadata for one path."""
     return (
@@ -202,6 +388,11 @@ class CapturePdfExporter:
         user_authorized: bool = False,
         timeout_seconds: float = 600.0,
         job_id: Optional[str] = None,
+        local_output_path: Optional[str | Path] = None,
+        local_overwrite: bool = False,
+        pull_chunk_bytes: int = DEFAULT_PULL_CHUNK_BYTES,
+        max_rate_limit_retries: int = DEFAULT_MAX_RATE_LIMIT_RETRIES,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> CapturePdfExportResult:
         """Export the currently active DboDesign to PDF via the Tcl Bridge queue."""
         if user_authorized is not True:
@@ -347,6 +538,21 @@ class CapturePdfExporter:
         except Exception:
             pass
 
+        local_path_out: Optional[str] = None
+        local_sha_out: Optional[str] = None
+        if local_output_path is not None:
+            pulled = pull_remote_file(
+                self.client,
+                expected_pdf_path,
+                local_output_path,
+                chunk_bytes=pull_chunk_bytes,
+                overwrite=local_overwrite,
+                max_rate_limit_retries=max_rate_limit_retries,
+                sleep_fn=sleep_fn,
+            )
+            local_path_out = pulled.local_path
+            local_sha_out = pulled.sha256
+
         return CapturePdfExportResult(
             request_id=tcl_result.request_id,
             job_id=selected_job_id,
@@ -354,6 +560,8 @@ class CapturePdfExporter:
             pdf_size=actual_size,
             result_marker_path=result_file,
             message=parsed["MESSAGE"],
+            local_path=local_path_out,
+            local_sha256=local_sha_out,
         )
 
     def _remote_stat(self, host_path: str, label: str) -> dict[str, Any]:

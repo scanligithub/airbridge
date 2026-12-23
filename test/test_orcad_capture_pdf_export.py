@@ -22,9 +22,11 @@ from capture_pdf_export import (  # noqa: E402
     CapturePdfExportError,
     CapturePdfOutcomeUnknown,
     parse_pdf_export_result,
+    pull_remote_file,
     render_pdf_export_script,
     validate_export_inputs,
 )
+from airbridge_client import AirBridgeHTTPError  # noqa: E402
 from capture_requests import CaptureTclOutcomeUnknown, CaptureTclResult  # noqa: E402
 from capture_session import (  # noqa: E402
     CaptureAuthorizationError,
@@ -410,6 +412,79 @@ class CapturePdfExportTests(TestCase):
             )
             self.assertEqual(parsed_cfg["STATUS"], "ERROR")
             self.assertIn("five lines", parsed_cfg["MESSAGE"])
+
+    def test_pull_remote_file_chunks_retries_429_and_verifies_sha256(self):
+        import base64
+        import hashlib
+
+        payload = b"%PDF-1.4\n" + (b"0123456789abcdef" * 3500)  # > 40 KiB
+        sha = hashlib.sha256(payload).hexdigest()
+        remote = r"E:\_airbridge_temp\pdf_out_gs\demo.pdf"
+        seen_ids: list[tuple[str, str]] = []
+        sleeps: list[float] = []
+        injected_429 = {"done": False}
+
+        class _ChunkClient:
+            def filesystem(self, action, args):
+                seen_ids.append((action, args["request_id"]))
+                if action == "stat":
+                    return {"success": True, "exists": True, "is_dir": False, "size": len(payload), "sha256": sha}
+                if action == "read":
+                    if not injected_429["done"]:
+                        injected_429["done"] = True
+                        raise AirBridgeHTTPError(
+                            429,
+                            {"error": {"code": "AGENT_RATE_LIMITED", "retry_after_seconds": 3}},
+                        )
+                    off = int(args["offset"])
+                    length = int(args["max_preview_bytes"])
+                    chunk = payload[off : off + length]
+                    return {
+                        "success": True,
+                        "content": base64.b64encode(chunk).decode("ascii"),
+                        "is_truncated": off + len(chunk) < len(payload),
+                        "size": len(payload),
+                    }
+                raise AssertionError("unexpected action: " + action)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dst = Path(tmp) / "nested" / "demo.pdf"
+            res = pull_remote_file(
+                _ChunkClient(),
+                remote,
+                dst,
+                chunk_bytes=20000,
+                sleep_fn=sleeps.append,
+            )
+            self.assertEqual(res.size, len(payload))
+            self.assertEqual(res.sha256, sha)
+            self.assertEqual(res.chunk_count, 3)
+            self.assertEqual(dst.read_bytes(), payload)
+            self.assertEqual(sleeps, [3.0])
+            # The retried read after 429 MUST reuse the exact same request_id.
+            read_ids = [rid for act, rid in seen_ids if act == "read"]
+            self.assertEqual(read_ids[0], read_ids[1])
+
+            # Overwrite=False must refuse to clobber existing local PDF.
+            with self.assertRaises(CapturePdfExportError):
+                pull_remote_file(_ChunkClient(), remote, dst, overwrite=False)
+
+    def test_pull_remote_file_rejects_sha256_mismatch_and_cleans_part(self):
+        import base64
+
+        class _BadHashClient:
+            def filesystem(self, action, args):
+                if action == "stat":
+                    return {"success": True, "exists": True, "is_dir": False, "size": 5, "sha256": "0" * 64}
+                return {"success": True, "content": base64.b64encode(b"%PDF-").decode("ascii"), "size": 5}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dst = Path(tmp) / "bad.pdf"
+            with self.assertRaises(CapturePdfExportError) as ctx:
+                pull_remote_file(_BadHashClient(), r"E:\_airbridge_temp\bad.pdf", dst)
+            self.assertIn("SHA-256 mismatch", str(ctx.exception))
+            self.assertFalse(dst.exists())
+            self.assertEqual(list(Path(tmp).glob("*.part")), [])
 
 
 if __name__ == "__main__":
