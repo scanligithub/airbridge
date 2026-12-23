@@ -1,0 +1,187 @@
+# -*- coding: utf-8 -*-
+"""Contract tests for orcad-capture TransportClientAdapter."""
+from __future__ import annotations
+
+import base64
+import sys
+import uuid
+from pathlib import Path
+from unittest import TestCase, main
+
+ROOT = Path(__file__).resolve().parents[1]
+CAPTURE_SCRIPTS = ROOT / "skill" / "orcad-capture" / "scripts"
+SKILL_DIR = ROOT / "skill"
+for p in (str(CAPTURE_SCRIPTS), str(SKILL_DIR)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from airbridge_client import (  # noqa: E402
+    AirBridgeConfigurationError,
+    AirBridgeHTTPError,
+    AirBridgeTransportError,
+)
+from transport import FakeProvider, OperationResponse  # noqa: E402
+from transport_client import TransportClientAdapter  # noqa: E402
+
+
+class TransportClientAdapterTests(TestCase):
+    def setUp(self):
+        self.root_id = "ws-session"
+        self.root_path = r"D:\airbridge_capture_sessions"
+        self.shell_rid = str(uuid.uuid4())
+        self.provider = FakeProvider(
+            roots=[self.root_id],
+            responses={
+                self.shell_rid: OperationResponse.completed(
+                    self.shell_rid,
+                    True,
+                    {"success": True, "exit_code": 0, "stdout": "ok:hostname", "stderr": ""},
+                )
+            },
+        )
+        self.adapter = TransportClientAdapter(
+            self.provider,
+            {self.root_path: self.root_id},
+        )
+
+    def tearDown(self):
+        self.provider.close()
+
+    def test_shell_execute_maps_through_provider_without_tokens(self):
+        resp = self.adapter.shell_execute("hostname", cwd=self.root_path, request_id=self.shell_rid)
+        self.assertTrue(resp["success"])
+        self.assertEqual(resp["request_id"], self.shell_rid)
+        self.assertEqual(resp["result"]["stdout"], "ok:hostname")
+
+    def test_async_shell_mode_fails_closed(self):
+        with self.assertRaises(AirBridgeConfigurationError):
+            self.adapter.shell_execute("hostname", async_mode=True)
+
+    def test_path_escape_and_legacy_actions_are_rejected(self):
+        with self.assertRaises(AirBridgeConfigurationError):
+            self.adapter.filesystem("stat", {"path": r"C:\Windows\win.ini"})
+        with self.assertRaises(AirBridgeConfigurationError):
+            self.adapter.filesystem("stat", {"path": r"D:\airbridge_capture_sessions\..\secret.txt"})
+        with self.assertRaises(ValueError):
+            self.adapter.filesystem("drives", {})
+        with self.assertRaises(ValueError):
+            self.adapter.filesystem("pull", {"path": r"D:\airbridge_capture_sessions\a.txt"})
+
+    def test_mkdir_write_append_chunked_read_stat_move_delete_roundtrip(self):
+        sub_dir = self.root_path + r"\sess-1"
+        file_path = sub_dir + r"\payload.bin"
+        moved_path = sub_dir + r"\moved.bin"
+
+        self.assertTrue(self.adapter.filesystem("mkdir", {"path": sub_dir})["success"])
+        part1 = b"A" * 30000
+        part2 = b"B" * 20000
+        # mode='w' creates when absent on FakeProvider and overwrites when present.
+        w1 = self.adapter.filesystem(
+            "write",
+            {"path": file_path, "content": base64.b64encode(part1).decode("ascii"), "is_base64": True, "mode": "w"},
+        )
+        self.assertTrue(w1["success"])
+        self.assertEqual(w1["size"], 30000)
+
+        w2 = self.adapter.filesystem(
+            "write",
+            {"path": file_path, "content": base64.b64encode(part2).decode("ascii"), "is_base64": True, "mode": "a"},
+        )
+        self.assertTrue(w2["success"])
+        self.assertEqual(w2["size"], 50000)
+
+        # Read > 40 KiB seamlessly across two 40 KiB chunks.
+        read_resp = self.adapter.filesystem(
+            "read",
+            {"path": file_path, "as_base64": True, "max_preview_bytes": 65536},
+        )
+        self.assertTrue(read_resp["success"])
+        self.assertFalse(read_resp["is_truncated"])
+        self.assertEqual(read_resp["encoding"], "base64")
+        self.assertEqual(base64.b64decode(read_resp["content"]), part1 + part2)
+
+        # Truncated preview read.
+        preview = self.adapter.filesystem(
+            "read",
+            {"path": file_path, "as_base64": True, "max_preview_bytes": 100},
+        )
+        self.assertTrue(preview["is_truncated"])
+        self.assertEqual(len(base64.b64decode(preview["content"])), 100)
+
+        stat_resp = self.adapter.filesystem("stat", {"path": file_path})
+        self.assertTrue(stat_resp["success"])
+
+        ls_resp = self.adapter.filesystem("ls", {"path": sub_dir})
+        self.assertTrue(ls_resp["success"])
+
+        self.assertTrue(self.adapter.filesystem("mv", {"src": file_path, "dst": moved_path})["success"])
+        self.assertTrue(self.adapter.filesystem("rm", {"path": moved_path})["success"])
+
+    def test_unknown_outcome_and_scope_denial_map_to_expected_capture_exceptions(self):
+        self.provider.inject_fault("operation.after_commit", "lose_response")
+        with self.assertRaises(AirBridgeTransportError):
+            self.adapter.shell_execute("hostname")
+
+        with self.assertRaises(AirBridgeHTTPError) as ctx:
+            self.adapter.filesystem("read", {"path": self.root_path + r"\missing.txt"})
+        self.assertEqual(ctx.exception.status_code, 404)
+
+    def test_works_with_airbridge_provider_over_mcp_stdio(self):
+        from transport import AirBridgeProvider
+
+        ws_id = "11111111-1111-4111-8111-111111111111"
+        mini_mcp = r"""
+import json, sys
+def send(m):
+    sys.stdout.write(json.dumps(m, separators=(",", ":")) + "\n"); sys.stdout.flush()
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    req = json.loads(line)
+    if "id" not in req:
+        continue
+    mid, m = req["id"], req.get("method")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}, "serverInfo": {"name": "t", "version": "1"}}})
+    elif m == "tools/list":
+        names = ["airbridge_shell_execute", "airbridge_request_status"] + ["airbridge_workspace_" + o for o in ("open","close","stat","list","read","write","mkdir","move","delete")]
+        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [{"name": n, "inputSchema": {"type": "object"}} for n in names]}})
+    elif m == "tools/call":
+        p = req["params"]; name = p["name"]; args = p.get("arguments", {}); rid = args.get("request_id")
+        if name == "airbridge_shell_execute":
+            v = {"request_id": rid, "state": "completed", "result": {"success": True, "exit_code": 0, "stdout": "via-mcp", "stderr": ""}}
+        elif name == "airbridge_workspace_read":
+            v = {"success": True, "request_id": rid, "request_state": "completed", "result": {"content_base64": "aGk=", "total_size": 2, "eof": True}}
+        elif name == "airbridge_workspace_stat":
+            v = {"success": False, "request_id": rid, "request_state": "not_submitted", "error": {"code": "AGENT_SCOPE_DENIED", "message": "denied"}}
+        else:
+            v = {"success": True, "request_id": rid, "request_state": "completed", "result": {"size": 2}}
+        send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": json.dumps(v)}], "structuredContent": v, "isError": False}})
+"""
+        import os
+        safe_env = {
+            k: v for k, v in os.environ.items()
+            if k.upper() in {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"}
+        }
+        ab = AirBridgeProvider(
+            agent_id="antigravity",
+            command=[sys.executable, "-u", "-c", mini_mcp],
+            timeout_seconds=10,
+            environ=safe_env,
+        )
+        try:
+            adapter = TransportClientAdapter(ab, {self.root_path: ws_id})
+            sh = adapter.shell_execute("hostname")
+            self.assertEqual(sh["result"]["stdout"], "via-mcp")
+            rd = adapter.filesystem("read", {"path": self.root_path + r"\hi.txt", "as_base64": False, "max_preview_bytes": 100})
+            self.assertEqual(rd["content"], "hi")
+            self.assertFalse(rd["is_truncated"])
+            with self.assertRaises(AirBridgeHTTPError) as ctx:
+                adapter.filesystem("stat", {"path": self.root_path + r"\hi.txt"})
+            self.assertEqual(ctx.exception.status_code, 403)
+        finally:
+            ab.close()
+
+
+if __name__ == "__main__":
+    main()

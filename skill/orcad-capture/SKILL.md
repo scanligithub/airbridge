@@ -37,22 +37,20 @@ Host A runs this Skill and calls only the Host-A AirBridge HTTP listener at `htt
 
 Do not treat a Host-B path as a Host-A local path. Do not fall back to local sandbox filesystem operations when the remote link is unavailable.
 
-## Authentication
+## Authentication & Transport (v2.4 Preferred vs Legacy)
 
-Set `AIRBRIDGE_AGENT_TOKEN` in the Agent's Host-A environment. Provision only the scopes needed for the requested operation:
+- **Preferred (zero-touch MCP STDIO / Workspace):** Instantiate `scripts/transport_client.py`'s `TransportClientAdapter` with a domain-neutral `TransportProvider` + `RFSProvider` (such as `skill/transport/`'s `AirBridgeProvider` over `AirBridge.exe mcp stdio`, or `FakeProvider` in offline tests) and bind Host-B Windows root paths to their opened `workspace_id`. No Bearer token is read or passed, and no legacy `/api/v1/fs/*` routes are used. Required scopes on the Host-A Gateway profile:
+  - `shell.execute` for remote process inspection and launch commands;
+  - `fs.workspace.open`, `fs.read`, `fs.write` (plus `fs.move` / `fs.delete` if needed) for Workspace-scoped Bridge / Hook / request files;
+  - `request.read` for correlated request status inspection.
+- **Legacy HTTP compatibility (`scripts/airbridge_client.py`):** Retained temporarily for existing tests and older direct-HTTP callers using `AIRBRIDGE_AGENT_TOKEN` against loopback `http://127.0.0.1:8888`. Do **not** use it for new workflows, and never request `eda.execute`.
 
-- `shell.execute` for remote process inspection and launch commands;
-- `shell.read` for asynchronous Shell task status;
-- `filesystem.read` for POST `/api/v1/fs/read` and other RFS read actions (`drives`, `ls`, `stat`, `pull`).
-- `filesystem.write` for POST `/api/v1/fs/write` and directory mutations (`mkdir`, `rm`, `mv`) that create or update Skill-owned Bridge / Hook / request files.
-
-Use `request.read` only when the calling workflow needs correlated request records. Do not request `eda.execute`.
-
-The client rejects non-loopback API origins so that the Bearer token cannot be sent to another host. Tokens must never be copied into the Manifest, remote files, shell command arguments, requests, results, logs or exception messages.
+The HTTP client rejects non-loopback API origins so that a Bearer token cannot be sent to another host. Tokens must never be copied into the Manifest, remote files, shell command arguments, requests, results, logs or exception messages.
 
 ## Current code
 
-- `scripts/airbridge_client.py` — standard-library HTTP client. It sends Bearer-authenticated JSON requests to the loopback API, validates JSON objects, preserves HTTP 202 acceptance responses, refuses redirects, and never automatically retries. A transport error after submission is an **unknown outcome**; reconcile using the original identity before deciding what to do next.
+- `scripts/transport_client.py` — preferred zero-touch adapter bridging `shell_execute` / `filesystem` onto any `TransportProvider` + `RFSProvider` (`AirBridgeProvider` over `mcp stdio` or `FakeProvider`), enforcing bound Workspace root containment, 40 KiB chunked reads, non-recursive deletes, and strict fail-closed error mapping.
+- `scripts/airbridge_client.py` — legacy standard-library HTTP client (retained for backward compatibility). It sends Bearer-authenticated JSON requests to the loopback API, validates JSON objects, preserves HTTP 202 acceptance responses, refuses redirects, and never automatically retries. A transport error after submission is an **unknown outcome**; reconcile using the original identity before deciding what to do next.
 - `scripts/capture_session.py` — non-secret configuration, Session Manifest persistence, process / READY / exit evidence structures and guarded lifecycle state transitions. `ProcessExitEvidence` binds the original Capture PID and process start timestamp to an explicit process-absent result and UTC check timestamp.
 - `../../test/test_orcad_capture_skill.py` — local mock-HTTP and state-model tests.
 - `../../test/test_orcad_capture_process.py` — read-only process inventory, response parsing, multiple-instance and ownership-matching tests.
