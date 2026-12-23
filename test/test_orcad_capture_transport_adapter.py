@@ -135,6 +135,8 @@ import json, sys
 def send(m):
     sys.stdout.write(json.dumps(m, separators=(",", ":")) + "\n"); sys.stdout.flush()
 for line in sys.stdin:
+    if not line.strip():
+        continue
     req = json.loads(line)
     if "id" not in req:
         continue
@@ -156,11 +158,16 @@ for line in sys.stdin:
             v = {"success": True, "request_id": rid, "request_state": "completed", "result": {"size": 2}}
         send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": json.dumps(v)}], "structuredContent": v, "isError": False}})
 """
+        import os
+        safe_env = {
+            k: v for k, v in os.environ.items()
+            if k.upper() in {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"}
+        }
         ab = AirBridgeProvider(
             agent_id="antigravity",
             command=[sys.executable, "-u", "-c", mini_mcp],
-            timeout_seconds=3,
-            environ={"PATH": ""},
+            timeout_seconds=10,
+            environ=safe_env,
         )
         try:
             adapter = TransportClientAdapter(ab, {self.root_path: ws_id})
