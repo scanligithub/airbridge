@@ -1,4 +1,6 @@
-# AirBridge HTTP API reference (host A)
+# AirBridge HTTP API reference (Legacy / Host A)
+
+> **Notice:** New Agents and Skills should use the **MCP STDIO Gateway** documented in [`../SKILL.md`](../SKILL.md) and [`mcp-tools.md`](mcp-tools.md) instead of handling Bearer tokens or calling direct HTTP endpoints. This document is kept only for legacy compatibility callers.
 
 Base: `http://127.0.0.1:8888`
 
