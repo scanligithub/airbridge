@@ -120,7 +120,15 @@ class TransportClientAdapter:
                 "request_id": request_id,
                 "error": dict(detail) if isinstance(detail, Mapping) else (getattr(response, "error", None) or code),
             }
-            http_code = 403 if code == "AGENT_SCOPE_DENIED" else 404 if code in ("NOT_FOUND", "WORKSPACE_NOT_FOUND", "WORKSPACE_NOT_OWNED_OR_INACTIVE") else 500
+            http_code = (
+                403
+                if code == "AGENT_SCOPE_DENIED"
+                else 429
+                if code == "AGENT_RATE_LIMITED"
+                else 404
+                if code in ("NOT_FOUND", "WORKSPACE_NOT_FOUND", "WORKSPACE_NOT_OWNED_OR_INACTIVE")
+                else 500
+            )
             raise AirBridgeHTTPError(http_code, payload)
 
     def shell_execute(

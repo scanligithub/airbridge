@@ -134,6 +134,18 @@ class TransportClientAdapterTests(TestCase):
             self.adapter.filesystem("read", {"path": self.root_path + r"\missing.txt"})
         self.assertEqual(ctx.exception.status_code, 404)
 
+        rate_resp = OperationResponse.completed(
+            "44444444-4444-4444-8444-444444444444",
+            False,
+            error="AGENT_RATE_LIMITED",
+            error_detail={"code": "AGENT_RATE_LIMITED", "retry_after_seconds": 5},
+        )
+        with self.assertRaises(AirBridgeHTTPError) as rl_ctx:
+            TransportClientAdapter._raise_for_failure(
+                rate_resp, "44444444-4444-4444-8444-444444444444"
+            )
+        self.assertEqual(rl_ctx.exception.status_code, 429)
+
     def test_missing_file_error_helper_distinguishes_not_found_from_workspace_errors(self):
         from capture_requests import _is_missing_file_error
         from capture_startup import CaptureStartupCoordinator, CaptureStartupOutcomeUnknown
