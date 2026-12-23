@@ -956,29 +956,42 @@ class AirBridgeMainWindow(QMainWindow):
     self.gateway_sections_splitter.setChildrenCollapsible(False)
     self.gateway_sections_splitter.setHandleWidth(6)
 
-    def _wrap_gateway_section(widget: QWidget) -> QScrollArea:
+    def _wrap_gateway_group(group: QGroupBox, body: QWidget, *, min_height: int = 80) -> QScrollArea:
+      group_layout = QVBoxLayout(group)
+      group_layout.setContentsMargins(6, 6, 6, 6)
       pane = QScrollArea()
       pane.setWidgetResizable(True)
       pane.setFrameShape(QFrame.Shape.NoFrame)
-      pane.setMinimumHeight(60)
-      pane.setWidget(widget)
+      pane.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+      pane.setMinimumWidth(0)
+      pane.setMinimumHeight(max(36, min_height - 28))
+      pane.setWidget(body)
+      group_layout.addWidget(pane)
+      group.setMinimumWidth(0)
+      group.setMinimumHeight(min_height)
       return pane
 
+    gateway_tab.setMinimumWidth(0)
     gateway_tab_shell_layout.addWidget(self.gateway_sections_splitter, stretch=1)
 
     # 01 · One Agent's access policy and credential lifecycle.
     self.gateway_credential_group = QGroupBox("01 · Agent 接入与凭据")
-    credential_layout = QVBoxLayout(self.gateway_credential_group)
+    credential_body = QWidget()
+    credential_layout = QVBoxLayout(credential_body)
+    credential_layout.setContentsMargins(2, 2, 2, 2)
     credential_row = QHBoxLayout()
     self.chk_gateway_agent_enabled = QCheckBox("允许当前 Agent 接入 Gateway")
     credential_row.addWidget(self.chk_gateway_agent_enabled)
     self.lbl_gateway_agent_credential = QLabel("本机 Credential Manager：检查中；服务端活动 Token：检查中")
     self.lbl_gateway_agent_credential.setWordWrap(True)
+    self.lbl_gateway_agent_credential.setMinimumWidth(0)
     credential_row.addWidget(self.lbl_gateway_agent_credential, stretch=1)
     credential_layout.addLayout(credential_row)
 
     credential_actions = QHBoxLayout()
     self.lbl_gateway_token_summary = QLabel("活动 Token：尚未读取")
+    self.lbl_gateway_token_summary.setWordWrap(True)
+    self.lbl_gateway_token_summary.setMinimumWidth(0)
     credential_actions.addWidget(self.lbl_gateway_token_summary, stretch=1)
     self.btn_gateway_provision = QPushButton("Provision（基础只读）")
     self.btn_gateway_revoke = QPushButton("Revoke 全部凭据")
@@ -990,22 +1003,31 @@ class AirBridgeMainWindow(QMainWindow):
         "不会显示 Secret。Revoke 会先关闭该 Agent 的持久化策略，再撤销服务端凭据并清理本机条目。"
     )
     self.lbl_gateway_credential_note.setWordWrap(True)
+    self.lbl_gateway_credential_note.setMinimumWidth(0)
     credential_layout.addWidget(self.lbl_gateway_credential_note)
     credential_layout.addStretch()
-    credential_scroll = _wrap_gateway_section(self.gateway_credential_group)
+    credential_scroll = _wrap_gateway_group(self.gateway_credential_group, credential_body)
     self.gateway_scroll = credential_scroll
-    self.gateway_sections_splitter.addWidget(credential_scroll)
+    self.gateway_sections_splitter.addWidget(self.gateway_credential_group)
 
     # 02 · Scope profiles update the selected existing token in place.
     self.gateway_authorization_group = QGroupBox("02 · Scope 权限管理")
-    authorization_layout = QVBoxLayout(self.gateway_authorization_group)
+    authorization_body = QWidget()
+    authorization_layout = QVBoxLayout(authorization_body)
+    authorization_layout.setContentsMargins(2, 2, 2, 2)
     token_row = QHBoxLayout()
     token_row.addWidget(QLabel("活动 Token:"))
+    self.lbl_gateway_scope_token_single = QLabel("无活动 Token")
+    self.lbl_gateway_scope_token_single.setWordWrap(True)
+    self.lbl_gateway_scope_token_single.setMinimumWidth(0)
+    self.lbl_gateway_scope_token_single.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+    token_row.addWidget(self.lbl_gateway_scope_token_single, stretch=1)
     self.cmb_gateway_scope_token = QComboBox()
     self.cmb_gateway_scope_token.setMinimumContentsLength(20)
     self.cmb_gateway_scope_token.setSizeAdjustPolicy(
         QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
     )
+    self.cmb_gateway_scope_token.setVisible(False)
     token_row.addWidget(self.cmb_gateway_scope_token, stretch=1)
     self.btn_gateway_authorization_refresh = QPushButton("刷新 Token")
     token_row.addWidget(self.btn_gateway_authorization_refresh)
@@ -1024,14 +1046,17 @@ class AirBridgeMainWindow(QMainWindow):
 
     self.lbl_gateway_current_scopes = QLabel("当前生效 Scopes：尚未读取")
     self.lbl_gateway_current_scopes.setWordWrap(True)
+    self.lbl_gateway_current_scopes.setMinimumWidth(0)
     self.lbl_gateway_current_scopes.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
     authorization_layout.addWidget(self.lbl_gateway_current_scopes)
     self.lbl_gateway_scope_preview = QLabel("权限差异：请选择活动 Token 和目标档位")
     self.lbl_gateway_scope_preview.setWordWrap(True)
+    self.lbl_gateway_scope_preview.setMinimumWidth(0)
     self.lbl_gateway_scope_preview.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
     authorization_layout.addWidget(self.lbl_gateway_scope_preview)
     self.lbl_gateway_authorization_status = QLabel("Token Scope 更新原地生效；无需重启 MCP STDIO。")
     self.lbl_gateway_authorization_status.setWordWrap(True)
+    self.lbl_gateway_authorization_status.setMinimumWidth(0)
     authorization_layout.addWidget(self.lbl_gateway_authorization_status)
     authorization_note = QLabel(
         "基础只读包含 fs.workspace.open（允许 Workspace 会话打开/关闭），并非零生命周期操作。"
@@ -1039,14 +1064,20 @@ class AirBridgeMainWindow(QMainWindow):
         "AIRBRIDGE_ENABLE_EDA_EXECUTE 服务端开关约束。下一次 HTTP 请求即时采用新 Scope。"
     )
     authorization_note.setWordWrap(True)
+    authorization_note.setMinimumWidth(0)
     authorization_note.setStyleSheet("color: #A8A8A8;")
     authorization_layout.addWidget(authorization_note)
     authorization_layout.addStretch()
-    self.gateway_sections_splitter.addWidget(_wrap_gateway_section(self.gateway_authorization_group))
+    self.gateway_authorization_scroll = _wrap_gateway_group(
+        self.gateway_authorization_group, authorization_body
+    )
+    self.gateway_sections_splitter.addWidget(self.gateway_authorization_group)
 
     # 03 · Built-in adapters are available only for the two implemented clients.
     self.gateway_client_group = QGroupBox("03 · MCP 客户端接入")
-    client_layout = QVBoxLayout(self.gateway_client_group)
+    client_body = QWidget()
+    client_layout = QVBoxLayout(client_body)
+    client_layout.setContentsMargins(2, 2, 2, 2)
     self.gateway_client_stack = _AutoHeightStackedWidget()
 
     self.gateway_builtin_adapter_stack = _AutoHeightStackedWidget()
@@ -1054,7 +1085,10 @@ class AirBridgeMainWindow(QMainWindow):
     antigravity_adapter_layout = QVBoxLayout(antigravity_adapter_group)
     self.lbl_gateway_antigravity_adapter_path = QLabel("")
     self.lbl_gateway_antigravity_adapter_path.setWordWrap(True)
+    self.lbl_gateway_antigravity_adapter_path.setMinimumWidth(0)
     self.lbl_gateway_antigravity_adapter_status = QLabel("配置状态：检查中")
+    self.lbl_gateway_antigravity_adapter_status.setWordWrap(True)
+    self.lbl_gateway_antigravity_adapter_status.setMinimumWidth(0)
     self.btn_gateway_antigravity_install = QPushButton("安装 / 更新")
     self.btn_gateway_antigravity_remove = QPushButton("移除 Adapter")
     antigravity_adapter_buttons = QHBoxLayout()
@@ -1071,7 +1105,10 @@ class AirBridgeMainWindow(QMainWindow):
     opencode_adapter_layout = QVBoxLayout(opencode_adapter_group)
     self.lbl_gateway_opencode_adapter_path = QLabel("")
     self.lbl_gateway_opencode_adapter_path.setWordWrap(True)
+    self.lbl_gateway_opencode_adapter_path.setMinimumWidth(0)
     self.lbl_gateway_opencode_adapter_status = QLabel("配置状态：检查中")
+    self.lbl_gateway_opencode_adapter_status.setWordWrap(True)
+    self.lbl_gateway_opencode_adapter_status.setMinimumWidth(0)
     self.btn_gateway_opencode_install = QPushButton("安装 / 更新")
     self.btn_gateway_opencode_remove = QPushButton("移除 Adapter")
     opencode_adapter_buttons = QHBoxLayout()
@@ -1087,10 +1124,15 @@ class AirBridgeMainWindow(QMainWindow):
 
     manual_client_panel = QWidget()
     manual_layout = QVBoxLayout(manual_client_panel)
+    manual_layout.setContentsMargins(2, 2, 2, 2)
     self.lbl_gateway_manual_client_title = QLabel("通用 STDIO 接入")
     self.lbl_gateway_manual_client_title.setStyleSheet("font-weight: bold;")
     self.lbl_gateway_manual_client_instructions = QLabel("")
     self.lbl_gateway_manual_client_instructions.setWordWrap(True)
+    self.lbl_gateway_manual_client_instructions.setMinimumWidth(0)
+    self.lbl_gateway_manual_client_instructions.setSizePolicy(
+        QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred
+    )
     self.lbl_gateway_manual_client_instructions.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
     manual_layout.addWidget(self.lbl_gateway_manual_client_title)
     manual_layout.addWidget(self.lbl_gateway_manual_client_instructions)
@@ -1113,22 +1155,23 @@ class AirBridgeMainWindow(QMainWindow):
           "客户端配置写入仅在正式安装的 AirBridge.exe 中启用；源码运行模式只显示状态，不修改客户端配置。"
       )
       adapter_note.setWordWrap(True)
+      adapter_note.setMinimumWidth(0)
       client_layout.addWidget(adapter_note)
     client_layout.addWidget(self.gateway_client_stack)
     client_layout.addStretch()
-    client_section_container = QWidget()
-    client_section_layout = QVBoxLayout(client_section_container)
-    client_section_layout.setContentsMargins(0, 0, 0, 0)
-    client_section_layout.setSpacing(6)
-    client_section_layout.addWidget(self.gateway_client_group)
-    client_section_layout.addWidget(QLabel(
+    self.gateway_client_scroll = _wrap_gateway_group(self.gateway_client_group, client_body)
+    self._gateway_last_client_panel_agent_id: Optional[str] = None
+    self.gateway_sections_splitter.addWidget(self.gateway_client_group)
+    gateway_policy_note = QLabel(
         "Gateway 策略仅保存当前 Windows 用户的本机 MCP STDIO 接入状态；不创建网络监听器，也不影响 A/B 串口通信。"
-    ))
+    )
+    gateway_policy_note.setWordWrap(True)
+    gateway_policy_note.setMinimumWidth(0)
+    gateway_tab_shell_layout.addWidget(gateway_policy_note)
     self.lbl_gateway_policy_status = QLabel("")
     self.lbl_gateway_policy_status.setWordWrap(True)
-    client_section_layout.addWidget(self.lbl_gateway_policy_status)
-    client_section_layout.addStretch()
-    self.gateway_sections_splitter.addWidget(_wrap_gateway_section(client_section_container))
+    self.lbl_gateway_policy_status.setMinimumWidth(0)
+    gateway_tab_shell_layout.addWidget(self.lbl_gateway_policy_status)
     self.gateway_sections_splitter.setStretchFactor(0, 1)
     self.gateway_sections_splitter.setStretchFactor(1, 2)
     self.gateway_sections_splitter.setStretchFactor(2, 2)
@@ -1536,6 +1579,11 @@ class AirBridgeMainWindow(QMainWindow):
     self.cmb_gateway_scope_token.clear()
     if not agent_id or self.gateway_security_store is None:
       self.cmb_gateway_scope_token.blockSignals(False)
+      self.cmb_gateway_scope_token.setVisible(False)
+      self.lbl_gateway_scope_token_single.setText(
+          "不可读取" if agent_id else "Agent ID 无效"
+      )
+      self.lbl_gateway_scope_token_single.setVisible(True)
       self.lbl_gateway_current_scopes.setText("当前生效 Scopes：尚未读取")
       self.lbl_gateway_scope_preview.setText("权限差异：Registry 不可用或 Agent ID 无效")
       self.btn_gateway_apply_scope_profile.setEnabled(False)
@@ -1548,6 +1596,9 @@ class AirBridgeMainWindow(QMainWindow):
       active_tokens = self._gateway_active_tokens(agent_id)
     except Exception as exc:
       self.cmb_gateway_scope_token.blockSignals(False)
+      self.cmb_gateway_scope_token.setVisible(False)
+      self.lbl_gateway_scope_token_single.setText("读取失败")
+      self.lbl_gateway_scope_token_single.setVisible(True)
       self.lbl_gateway_authorization_status.setText(
           f"无法读取 {agent_id} 的 Token 元数据：{exc}；未执行权限变更。"
       )
@@ -1559,8 +1610,11 @@ class AirBridgeMainWindow(QMainWindow):
       expiry = str(token.get("expires_at") or "永不过期")
       self.cmb_gateway_scope_token.addItem(f"{token_id[:12]}… · {expiry}", token_id)
     self.cmb_gateway_scope_token.blockSignals(False)
-    self.cmb_gateway_scope_token.setVisible(len(active_tokens) > 1)
+    multi_tokens = len(active_tokens) > 1
+    self.cmb_gateway_scope_token.setVisible(multi_tokens)
+    self.lbl_gateway_scope_token_single.setVisible(not multi_tokens)
     if not active_tokens:
+      self.lbl_gateway_scope_token_single.setText("无活动 Token")
       self.lbl_gateway_token_summary.setText("活动 Token：无")
       self.lbl_gateway_current_scopes.setText("当前生效 Scopes：无活动 Token")
       self.lbl_gateway_scope_preview.setText("权限差异：Provision 后可选择授权档位")
@@ -1579,6 +1633,7 @@ class AirBridgeMainWindow(QMainWindow):
       if index >= 0:
         self.cmb_gateway_scope_token.setCurrentIndex(index)
     expiry = token.get("expires_at") or "永不过期"
+    self.lbl_gateway_scope_token_single.setText(f"{token['token_id'][:12]}… · {expiry}")
     self.lbl_gateway_token_summary.setText(
         f"Token {token['token_id'][:12]}… · 到期 {expiry}"
     )
@@ -1782,6 +1837,7 @@ class AirBridgeMainWindow(QMainWindow):
       QMessageBox.warning(self, f"{display} Provision 失败", str(exc))
       self._refresh_selected_agent_controls()
       return
+    self._refresh_gateway_agent_badges()
     self._refresh_selected_agent_controls()
     self.lbl_gateway_authorization_status.setText(
         f"{agent_id} 已创建基础只读 Token；实际权限已从 Agent Security Registry 回读。"
@@ -1816,6 +1872,7 @@ class AirBridgeMainWindow(QMainWindow):
     if self._selected_gateway_agent_id() == agent_id:
       self.chk_gateway_agent_enabled.setChecked(False)
     self.chk_gateway_agent_enabled.blockSignals(False)
+    self._refresh_gateway_agent_badges()
     self._update_gateway_dirty_state()
     return actual_enabled, actual_agents
 
@@ -1868,6 +1925,7 @@ class AirBridgeMainWindow(QMainWindow):
       QMessageBox.warning(self, f"{display} Revoke 部分完成", detail + "\nAgent 保持 OFF；请检查清理状态。")
     else:
       QMessageBox.information(self, f"{display} Revoke 完成", detail)
+    self._refresh_gateway_agent_badges()
     self._refresh_selected_agent_controls()
     self.refresh_gateway_adapter_statuses()
     self.refresh_local_workspace_status()
@@ -1888,11 +1946,7 @@ class AirBridgeMainWindow(QMainWindow):
       )
     raise ValueError(f"Unsupported built-in Adapter Agent ID: {agent_id}")
 
-  def _refresh_gateway_agent_discovery(self):
-    try:
-      self._gateway_client_detections = self._detect_installed_clients_fn()
-    except Exception:
-      self._gateway_client_detections = {}
+  def _refresh_gateway_registry_agents(self):
     registry_agents: set[str] = set()
     store = getattr(self, "gateway_security_store", None)
     if store is not None:
@@ -1905,6 +1959,17 @@ class AirBridgeMainWindow(QMainWindow):
       except Exception:
         pass
     self._gateway_known_registry_agents = registry_agents
+
+  def _refresh_gateway_agent_badges(self):
+    self._refresh_gateway_registry_agents()
+    self._rebuild_gateway_agent_combo()
+
+  def _refresh_gateway_agent_discovery(self):
+    try:
+      self._gateway_client_detections = self._detect_installed_clients_fn()
+    except Exception:
+      self._gateway_client_detections = {}
+    self._refresh_gateway_registry_agents()
 
   def _gateway_agent_status_badge(self, agent_id: str) -> tuple[bool, str]:
     persisted = getattr(self, "_gateway_persisted_agents", {})
@@ -2027,6 +2092,12 @@ class AirBridgeMainWindow(QMainWindow):
 
   def _refresh_gateway_client_panel(self):
     agent_id = self._selected_gateway_agent_id()
+    if agent_id != getattr(self, "_gateway_last_client_panel_agent_id", None):
+      self._gateway_last_client_panel_agent_id = agent_id
+      scroll = getattr(self, "gateway_client_scroll", None)
+      if scroll is not None:
+        scroll.verticalScrollBar().setValue(0)
+        scroll.horizontalScrollBar().setValue(0)
     if agent_id in ("antigravity", "opencode"):
       self.gateway_client_stack.setCurrentIndex(0)
       self.gateway_builtin_adapter_stack.setCurrentIndex(0 if agent_id == "antigravity" else 1)
@@ -2231,6 +2302,7 @@ class AirBridgeMainWindow(QMainWindow):
     self.lbl_gateway_policy_status.setText(
         f"{agent_id} 的策略已设为 OFF；自有 Adapter 条目已移除。Credential 保留。{detail}"
     )
+    self._refresh_gateway_agent_badges()
     self._refresh_selected_agent_controls()
     self.refresh_gateway_adapter_statuses()
     self.refresh_local_workspace_status()
@@ -2302,6 +2374,7 @@ class AirBridgeMainWindow(QMainWindow):
     self._gateway_draft_agents = dict(actual_agents)
     self._gateway_policy_invalid = False
     outcomes = self._sync_installed_gateway_adapters(actual_enabled, actual_agents)
+    self._refresh_gateway_agent_badges()
     self._update_gateway_dirty_state()
     self.lbl_gateway_policy_status.setText(
         "Gateway 策略已保存并回读确认。现有 STDIO 子进程在下一次 Tool 调用时读取新策略；"
