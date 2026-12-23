@@ -139,14 +139,20 @@ class TransportClientAdapter:
                 "async_mode=True is not supported over the synchronous MCP STDIO tool contract"
             )
         rid = self._new_id(request_id)
+        wait_timeout_ms = min(max(int(task_timeout_seconds), 1) * 1000, 300_000)
         options: dict[str, Any] = {
             "shell": shell,
             "timeout": task_timeout_seconds,
+            "wait_timeout_ms": wait_timeout_ms,
         }
         if cwd:
             options["cwd"] = str(cwd)
         if http_timeout_seconds is not None:
             options["http_timeout_seconds"] = float(http_timeout_seconds)
+        else:
+            options["http_timeout_seconds"] = max(
+                self.default_timeout_seconds, float(task_timeout_seconds) + 15.0
+            )
         response = self.provider.shell_execute(command, options, rid)
         status_name = self._status_name(response)
         if status_name == "ACCEPTED":

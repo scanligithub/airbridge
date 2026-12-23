@@ -53,6 +53,13 @@ class TransportClientAdapterTests(TestCase):
         self.assertTrue(resp["success"])
         self.assertEqual(resp["request_id"], self.shell_rid)
         self.assertEqual(resp["result"]["stdout"], "ok:hostname")
+        # Synchronous shell_execute must request server-side waiting instead of wait_timeout_ms=0.
+        wait_rid = str(uuid.uuid4())
+        self.adapter.shell_execute("ver", task_timeout_seconds=30, request_id=wait_rid)
+        recorded = [c for c in self.provider.executed_commands if c["request_id"] == wait_rid]
+        self.assertEqual(len(recorded), 1)
+        self.assertEqual(recorded[0]["options"]["wait_timeout_ms"], 30_000)
+        self.assertGreaterEqual(recorded[0]["options"]["http_timeout_seconds"], 45.0)
 
     def test_async_shell_mode_fails_closed(self):
         with self.assertRaises(AirBridgeConfigurationError):
