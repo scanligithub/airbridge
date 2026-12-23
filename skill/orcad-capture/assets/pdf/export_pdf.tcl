@@ -142,6 +142,17 @@ proc ::AirBridgePdfExport::run {} {
         return [::AirBridgePdfExport::finish "ERROR" $pdf_path 0 "Cannot bind active DboDesign object: $err"]
     }
 
+    # Ensure the active design root is selected in Project Manager before
+    # CapPdfPrint runs; otherwise Capture 17.2 may return early with no PDF.
+    catch {
+        set lDesignNameObj [DboTclHelper_sMakeCString]
+        $design GetName $lDesignNameObj
+        set lDesignPath [DboTclHelper_sGetConstCharPtr $lDesignNameObj]
+        if {$lDesignPath ne ""} {
+            SelectPMItem $lDesignPath
+        }
+    }
+
     if {[catch {package require OrHandlerPDFExport} err]} {
         return [::AirBridgePdfExport::finish "ERROR" $pdf_path 0 "package require OrHandlerPDFExport failed: $err"]
     }
