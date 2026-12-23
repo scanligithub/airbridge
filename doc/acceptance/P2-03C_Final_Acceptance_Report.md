@@ -3,8 +3,8 @@
 > **Acceptance status: PASS — formally completed**  
 > **Acceptance window:** 2026-12-08 to 2026-12-10  
 > **Repository:** [scanligithub/airbridge](https://github.com/scanligithub/airbridge)  
-> **Supersedes staged status of:** [P2-03C_Staged_Acceptance_Report.md](P2-03C_Staged_Acceptance_Report.md)  
-> **Acceptance plan reference:** [doc/P2-03C_实体双机最终验收测试方案.md](../P2-03C_%E5%AE%9E%E4%BD%93%E5%8F%8C%E6%9C%BA%E6%9C%80%E7%BB%88%E9%AA%8C%E6%94%B6%E6%B5%8B%E8%AF%95%E6%96%B9%E6%A1%88.md)
+> **Supersedes staged status of:** `P2-03C_Staged_Acceptance_Report.md`（archived at tag [`v2.4.0`](https://github.com/scanligithub/airbridge/blob/v2.4.0/doc/acceptance/P2-03C_Staged_Acceptance_Report.md)）  
+> **Acceptance plan reference:** `doc/P2-03C_实体双机最终验收测试方案.md`（archived at tag [`v2.4.0`](https://github.com/scanligithub/airbridge/blob/v2.4.0/doc/P2-03C_%E5%AE%9E%E4%BD%93%E5%8F%8C%E6%9C%BA%E6%9C%80%E7%BB%88%E9%AA%8C%E6%94%B6%E6%B5%8B%E8%AF%95%E6%96%B9%E6%A1%88.md)）
 
 ---
 
