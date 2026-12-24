@@ -342,6 +342,8 @@ class AntigravityIPCServer:
         elif method == "POST":
           if path == "/api/v1/rfs/roots":
             return "fs.roots.read"
+          if path == "/api/v1/artifacts/download":
+            return "artifact.download"
           workspace_scopes = {"/api/v1/workspace/open": "fs.workspace.open", "/api/v1/workspace/close": "fs.workspace.open", "/api/v1/workspace/stat": "fs.read", "/api/v1/workspace/list": "fs.read", "/api/v1/workspace/read": "fs.read", "/api/v1/workspace/write": "fs.write", "/api/v1/workspace/mkdir": "fs.write", "/api/v1/workspace/move": "fs.move", "/api/v1/workspace/delete": "fs.delete"}
           if path in workspace_scopes:
             return workspace_scopes[path]
@@ -1057,6 +1059,97 @@ class AntigravityIPCServer:
               "status": "list_submitted",
               "hint": "任务列表将通过 SHELL_LIST_RESP 回传并打印到控制台",
           })
+
+        elif path == "/api/v1/artifacts/download":
+          try:
+            body = json.loads(raw_body) if raw_body else {}
+          except (TypeError, ValueError):
+            body = None
+          if not isinstance(body, dict):
+            self._reply_json(400, {"success": False, "state": "not_submitted", "error": {"code": "INVALID_ARGUMENT", "message": "request body must be an object"}})
+            return
+          allowed = {
+              "request_id",
+              "workspace_id",
+              "relative_path",
+              "local_root_id",
+              "local_relative_path",
+              "expected_sha256",
+              "overwrite",
+          }
+          required = {
+              "request_id",
+              "workspace_id",
+              "relative_path",
+              "local_root_id",
+              "local_relative_path",
+          }
+          if set(body) - allowed or required - set(body):
+            self._reply_json(400, {"success": False, "state": "not_submitted", "error": {"code": "INVALID_ARGUMENT", "message": "missing or unexpected Artifact download fields"}})
+            return
+          try:
+            rid = worker_ref.request_tracker.validate_request_id(body.get("request_id"))
+          except RequestTrackerError as exc:
+            self._reply_json(400, {"success": False, "state": "not_submitted", "error": {"code": "INVALID_REQUEST_ID", "message": str(exc)}})
+            return
+          self._set_request_audit(rid)
+          agent = self._principal.agent_id
+          wid = body.get("workspace_id")
+          owner = security_ref.get_workspace_owner(wid) if isinstance(wid, str) else None
+          if owner is None or owner["owner_agent_id"] != agent or owner["status"] != "active":
+            self._audit_decision = "denied"
+            self._audit_reason = "WORKSPACE_NOT_OWNED_OR_INACTIVE"
+            self._reply_json(404, {"success": False, "request_id": rid, "state": "not_found"})
+            return
+          overwrite = body.get("overwrite", False)
+          if not isinstance(overwrite, bool):
+            self._reply_json(400, {"success": False, "request_id": rid, "state": "not_submitted", "error": {"code": "INVALID_ARGUMENT", "message": "overwrite must be a boolean"}})
+            return
+          try:
+            from rfs_engine import RFSException, validate_relative_path
+            remote_rel = validate_relative_path(body.get("relative_path"), allow_empty=False)
+            local_rel = validate_relative_path(body.get("local_relative_path"), allow_empty=False)
+          except RFSException as exc:
+            self._reply_json(400, {"success": False, "request_id": rid, "state": "not_submitted", "error": {"code": exc.code, "message": exc.message}})
+            return
+          try:
+            from artifact_staging import ArtifactStagingError, ArtifactStagingService
+            staging_root = ArtifactStagingService().registry.get(
+                body.get("local_root_id"), "download"
+            )
+            root_real = os.path.realpath(staging_root.path)
+            target_path = os.path.realpath(os.path.join(root_real, *local_rel.split("/")))
+            if os.path.commonpath([root_real, target_path]) != root_real or target_path == root_real:
+              raise ArtifactStagingError("STAGING_PATH_TRAVERSAL", "local_relative_path escapes staging root")
+          except ArtifactStagingError as exc:
+            status = 400 if exc.code in ("LOCAL_ROOT_ID_REQUIRED", "LOCAL_ROOT_NOT_FOUND", "STAGING_DIRECTION_DENIED", "STAGING_PATH_TRAVERSAL") else 503
+            self._reply_json(status, {"success": False, "request_id": rid, "state": "not_submitted", "error": {"code": exc.code, "message": exc.message}})
+            return
+          except Exception:
+            self._reply_json(503, {"success": False, "request_id": rid, "state": "not_submitted", "error": {"code": "STAGING_REGISTRY_UNAVAILABLE", "message": "Artifact staging root validation is unavailable."}})
+            return
+
+          security_ref.bind_request_owner(rid, agent)
+          result = worker_ref.pull_workspace_artifact_async(
+              request_id=rid,
+              workspace_id=wid,
+              relative_path=remote_rel,
+              owner_agent_id=agent,
+              target_path=target_path,
+              local_root_id=staging_root.local_root_id,
+              local_relative_path=local_rel,
+              expected_sha256=body.get("expected_sha256"),
+              max_file_bytes=staging_root.max_file_bytes,
+              overwrite=overwrite,
+          )
+          if not result.get("success"):
+            if result.get("state") == "not_submitted":
+              security_ref.release_request_owner(rid, agent)
+            err_code = (result.get("error") or {}).get("code", "")
+            status = 409 if err_code in ("ARTIFACT_TRANSFER_BUSY", "FILE_EXISTS") else 400 if err_code in ("INVALID_SHA256", "INVALID_REQUEST_ID") else 503
+            self._reply_json(status, result)
+            return
+          self._reply_json(202, result)
 
         elif path.startswith("/api/v1/workspace/"):
           routes = {

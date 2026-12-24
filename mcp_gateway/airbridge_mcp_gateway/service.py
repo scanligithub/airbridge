@@ -585,6 +585,52 @@ class AirBridgeGateway:
         except AirBridgeTransportError as exc:
             return self._unavailable(exc)
 
+    def artifact_download(
+        self,
+        *,
+        workspace_id: str,
+        relative_path: str,
+        local_root_id: str,
+        local_relative_path: str,
+        expected_sha256: str | None = None,
+        overwrite: bool = False,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        denied = self._policy_denial("airbridge_artifact_download")
+        if denied is not None:
+            return denied
+        rid = self._workspace_request_id(request_id)
+        if isinstance(rid, dict):
+            return rid
+        wid = self._workspace_id(workspace_id)
+        if isinstance(wid, dict):
+            return wid
+        invalid = self._workspace_path(relative_path, allow_empty=False)
+        if invalid is not None:
+            return invalid
+        invalid_local = self._validate_rfs_path_arguments(
+            local_root_id, local_relative_path, allow_empty=False
+        )
+        if invalid_local is not None:
+            return invalid_local
+        invalid_sha = self._workspace_version(expected_sha256)
+        if invalid_sha is not None:
+            return invalid_sha
+        payload: dict[str, Any] = {
+            "request_id": rid,
+            "workspace_id": wid,
+            "relative_path": relative_path,
+            "local_root_id": local_root_id,
+            "local_relative_path": local_relative_path,
+            "overwrite": bool(overwrite),
+        }
+        if expected_sha256 is not None:
+            payload["expected_sha256"] = expected_sha256
+        try:
+            return self.client.artifact_download(payload)
+        except AirBridgeTransportError as exc:
+            return self._unavailable(exc)
+
     @staticmethod
     def _validate_rfs_path_arguments(
         root_id: str, relative_path: str, *, allow_empty: bool = True

@@ -1,0 +1,124 @@
+# -*- coding: utf-8 -*-
+"""Offline unit tests for Host-A ArtifactDownloadManager."""
+from __future__ import annotations
+
+import hashlib
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+from artifact_download import ArtifactDownloadError, ArtifactDownloadManager
+
+
+class ArtifactDownloadManagerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.manager = ArtifactDownloadManager()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_out_of_order_chunks_and_sha256_finalize_atomically(self) -> None:
+        data = b"0123456789ABCDEF" * 10 + b"TAIL"
+        expected_sha = hashlib.sha256(data).hexdigest()
+        target = self.root / "out.pdf"
+        self.manager.start(
+            request_id="11111111-1111-4111-8111-111111111111",
+            local_root_id="dl-root",
+            local_relative_path="out.pdf",
+            target_path=str(target),
+            expected_sha256=expected_sha,
+        )
+        self.manager.on_file_start(
+            {"filesize": len(data), "chunk_size": 32, "total_chunks": 6}
+        )
+        # Deliver chunk 1 before chunk 0 to trigger NAK detection.
+        c1 = self.manager.on_file_chunk(1, data[32:64])
+        self.assertEqual(c1["nak_idx"], 0)
+        for idx in (0, 2, 3, 4, 5, 1):  # duplicate chunk 1 is idempotent
+            chunk = data[idx * 32 : (idx + 1) * 32]
+            self.manager.on_file_chunk(idx, chunk)
+        result = self.manager.on_file_end()
+        self.assertFalse(self.manager.has_active())
+        self.assertEqual(result["size_bytes"], len(data))
+        self.assertEqual(result["sha256"], expected_sha)
+        self.assertEqual(target.read_bytes(), data)
+        # No leftover .part temp file.
+        self.assertEqual(list(self.root.glob("*.part")), [])
+
+    def test_sha256_mismatch_removes_temp_and_clears_active(self) -> None:
+        data = b"hello artifact"
+        target = self.root / "bad.pdf"
+        self.manager.start(
+            request_id="22222222-2222-4222-8222-222222222222",
+            local_root_id="dl-root",
+            local_relative_path="bad.pdf",
+            target_path=str(target),
+            expected_sha256="0" * 64,
+        )
+        self.manager.on_file_start(
+            {"filesize": len(data), "chunk_size": 64, "total_chunks": 1}
+        )
+        self.manager.on_file_chunk(0, data)
+        with self.assertRaises(ArtifactDownloadError) as ctx:
+            self.manager.on_file_end()
+        self.assertEqual(ctx.exception.code, "ARTIFACT_SHA256_MISMATCH")
+        self.assertFalse(self.manager.has_active())
+        self.assertFalse(target.exists())
+        self.assertEqual(list(self.root.glob("*.part")), [])
+
+    def test_size_limit_exceeded_rejects_and_cleans_up(self) -> None:
+        target = self.root / "big.pdf"
+        self.manager.start(
+            request_id="33333333-3333-4333-8333-333333333333",
+            local_root_id="dl-root",
+            local_relative_path="big.pdf",
+            target_path=str(target),
+            max_file_bytes=100,
+        )
+        with self.assertRaises(ArtifactDownloadError) as ctx:
+            self.manager.on_file_start(
+                {"filesize": 101, "chunk_size": 64, "total_chunks": 2}
+            )
+        self.assertEqual(ctx.exception.code, "ARTIFACT_SIZE_LIMIT_EXCEEDED")
+        self.assertFalse(self.manager.has_active())
+        self.assertEqual(list(self.root.glob("*.part")), [])
+
+    def test_busy_and_existing_file_conflicts(self) -> None:
+        target = self.root / "existing.pdf"
+        target.write_bytes(b"old")
+        with self.assertRaises(ArtifactDownloadError) as ctx:
+            self.manager.start(
+                request_id="44444444-4444-4444-8444-444444444444",
+                local_root_id="dl-root",
+                local_relative_path="existing.pdf",
+                target_path=str(target),
+                overwrite=False,
+            )
+        self.assertEqual(ctx.exception.code, "FILE_EXISTS")
+
+        self.manager.start(
+            request_id="44444444-4444-4444-8444-444444444444",
+            local_root_id="dl-root",
+            local_relative_path="existing.pdf",
+            target_path=str(target),
+            overwrite=True,
+        )
+        with self.assertRaises(ArtifactDownloadError) as ctx2:
+            self.manager.start(
+                request_id="55555555-5555-4555-8555-555555555555",
+                local_root_id="dl-root",
+                local_relative_path="other.pdf",
+                target_path=str(self.root / "other.pdf"),
+            )
+        self.assertEqual(ctx2.exception.code, "ARTIFACT_TRANSFER_BUSY")
+        aborted = self.manager.on_abort("USER_CANCELLED")
+        self.assertIsNotNone(aborted)
+        self.assertFalse(self.manager.has_active())
+        self.assertEqual(target.read_bytes(), b"old")
+
+
+if __name__ == "__main__":
+    unittest.main()

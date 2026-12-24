@@ -193,6 +193,38 @@ def create_server(gateway: AirBridgeGateway | None = None) -> MCPServer:
         """
         return service.artifact_download_roots()
 
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=True,
+            idempotent_hint=False,
+            open_world_hint=False,
+        )
+    )
+    def airbridge_artifact_download(
+        workspace_id: UUID,
+        relative_path: Annotated[str, Field(min_length=1, max_length=2048)],
+        local_root_id: Annotated[str, Field(min_length=1, max_length=64)],
+        local_relative_path: Annotated[str, Field(min_length=1, max_length=2048)],
+        expected_sha256: Annotated[str | None, Field(pattern=r"^[0-9a-fA-F]{64}$")] = None,
+        overwrite: bool = False,
+        request_id: UUID | None = None,
+    ) -> dict[str, Any]:
+        """Start an asynchronous high-speed binary download from a Host-B Workspace into a validated Host-A staging root.
+
+        Requires artifact.download. Returns request_id immediately; poll
+        airbridge_request_status(request_id) until completed or failed.
+        """
+        return service.artifact_download(
+            workspace_id=str(workspace_id),
+            relative_path=relative_path,
+            local_root_id=local_root_id,
+            local_relative_path=local_relative_path,
+            expected_sha256=expected_sha256,
+            overwrite=overwrite,
+            request_id=str(request_id) if request_id else None,
+        )
+
     @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False))
     def airbridge_workspace_open(path: Annotated[str, Field(min_length=1, max_length=32767)], mode: Literal["ro", "rw"] | None = None, request_id: UUID | None = None) -> dict[str, Any]:
         """Open a Host-B directory as an Agent-owned Workspace; omitted mode is derived from Host-A scopes."""
