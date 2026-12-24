@@ -15,6 +15,7 @@ from PyInstaller.archive.readers import pkg_archive_contents
 REQUIRED_MODULES = (
     "build_identity",
     "rfs_engine",
+    "artifact_download",
     "artifact_staging",
     "serial_worker",
     "http_api",
