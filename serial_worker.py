@@ -2223,13 +2223,14 @@ class SerialWorker(threading.Thread):
 
     elif frame.frame_type == FrameType.FILE_START:
       meta = json.loads(frame.payload.decode("utf-8"))
-      if self.artifact_download_manager.has_active():
+      artifact_mgr = getattr(self, "artifact_download_manager", None)
+      if artifact_mgr is not None and artifact_mgr.has_active():
         try:
-          info = self.artifact_download_manager.on_file_start(meta)
+          info = artifact_mgr.on_file_start(meta)
           self.sig.sig_file_progress.emit(0, info["total_chunks"])
           self.send_frame(FrameType.ACK, b"START_ACK")
         except ArtifactDownloadError as exc:
-          aborted = self.artifact_download_manager.active_request_id
+          aborted = artifact_mgr.active_request_id
           if aborted:
             self.request_tracker.fail(aborted, f"{exc.code}: {exc.message}")
           self.send_frame(FrameType.FILE_ABORT, exc.code.encode("utf-8", errors="ignore"))
@@ -2284,12 +2285,13 @@ class SerialWorker(threading.Thread):
       self.send_frame(FrameType.ACK, b"START_ACK")
 
     elif frame.frame_type == FrameType.FILE_CHUNK:
-      if self.artifact_download_manager.has_active():
+      artifact_mgr = getattr(self, "artifact_download_manager", None)
+      if artifact_mgr is not None and artifact_mgr.has_active():
         chunk_header = frame.payload[:2]
         chunk_idx = int.from_bytes(chunk_header, byteorder="big")
         chunk_data = frame.payload[2:]
         try:
-          info = self.artifact_download_manager.on_file_chunk(chunk_idx, chunk_data)
+          info = artifact_mgr.on_file_chunk(chunk_idx, chunk_data)
           if info["nak_idx"] is not None:
             self.send_frame(FrameType.NACK, info["nak_idx"].to_bytes(2, byteorder="big"))
           if info["handled"]:
@@ -2298,7 +2300,7 @@ class SerialWorker(threading.Thread):
           if len(self.pending_dup_acks) < 16:
             self.pending_dup_acks.append((b"CHUNK_" + chunk_header, time.time() + 0.008))
         except ArtifactDownloadError as exc:
-          aborted = self.artifact_download_manager.active_request_id
+          aborted = artifact_mgr.active_request_id
           if aborted:
             self.request_tracker.fail(aborted, f"{exc.code}: {exc.message}")
           self.send_frame(FrameType.FILE_ABORT, exc.code.encode("utf-8", errors="ignore"))
@@ -2334,10 +2336,11 @@ class SerialWorker(threading.Thread):
           self.pending_dup_acks.append((b"CHUNK_" + chunk_header, time.time() + 0.008))
 
     elif frame.frame_type == FrameType.FILE_END:
-      if self.artifact_download_manager.has_active():
-        req_id = self.artifact_download_manager.active_request_id
+      artifact_mgr = getattr(self, "artifact_download_manager", None)
+      if artifact_mgr is not None and artifact_mgr.has_active():
+        req_id = artifact_mgr.active_request_id
         try:
-          result = self.artifact_download_manager.on_file_end()
+          result = artifact_mgr.on_file_end()
           self.request_tracker.complete(
               result["request_id"],
               success=True,
@@ -2390,9 +2393,10 @@ class SerialWorker(threading.Thread):
             self._shutdown_condition.notify_all()
 
     elif frame.frame_type == FrameType.FILE_ABORT:
-      if self.artifact_download_manager.has_active():
+      artifact_mgr = getattr(self, "artifact_download_manager", None)
+      if artifact_mgr is not None and artifact_mgr.has_active():
         reason = frame.payload.decode("utf-8", errors="ignore").strip() or "TRANSFER_ABORTED"
-        aborted = self.artifact_download_manager.on_abort(reason)
+        aborted = artifact_mgr.on_abort(reason)
         if aborted:
           self.request_tracker.fail(aborted["request_id"], aborted["reason"])
         return
