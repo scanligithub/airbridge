@@ -614,6 +614,28 @@ class CapturePdfExportTests(TestCase):
             ])
             self.assertEqual(rc, 2)
 
+    def test_resolve_defaults_reuses_local_out_pdf_name_when_pdf_name_omitted(self):
+        import export_pdf_cli
+
+        parser = export_pdf_cli.build_parser()
+        args = parser.parse_args([
+            "--opj", r"E:\_airbridge_temp\yt9218m_official_sch.opj",
+            "--local-out", r"E:\exports\yt9218m_opencode_test6.pdf",
+        ])
+        self.assertEqual(export_pdf_cli.resolve_defaults(args)["pdf_name"], "yt9218m_opencode_test6.pdf")
+
+        args_explicit = parser.parse_args([
+            "--opj", r"E:\_airbridge_temp\yt9218m_official_sch.opj",
+            "--local-out", r"E:\exports\yt9218m_opencode_test6.pdf",
+            "--pdf-name", "custom.pdf",
+        ])
+        self.assertEqual(export_pdf_cli.resolve_defaults(args_explicit)["pdf_name"], "custom.pdf")
+
+        args_no_local = parser.parse_args([
+            "--opj", r"E:\_airbridge_temp\yt9218m_official_sch.opj",
+        ])
+        self.assertEqual(export_pdf_cli.resolve_defaults(args_no_local)["pdf_name"], "yt9218m_official_sch.pdf")
+
 
 if __name__ == "__main__":
     main()

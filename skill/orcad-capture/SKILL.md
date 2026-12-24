@@ -18,11 +18,17 @@ python "<SKILL_DIR>\scripts\export_pdf_cli.py" --opj "<HOST_B_OPJ_PATH>" --local
 
 Default behavior (all overridable via CLI flags; run `--help` to see every option):
 - Uses the open-source **`Ghostscript PDF`** PostScript driver (`ghostpdf.inf`, `FILE:` port) and **`gswin64c.exe`** (no `MS Publisher Color Printer`).
-- Writes the remote PDF to `<workspace-root>\pdf_out_gs\<OPJ stem>.pdf` (use `--pdf-name` / `--out-dir` to customize).
+- Writes the remote PDF to `<workspace-root>\pdf_out_gs\<local-out basename>.pdf` when `--local-out` ends in `.pdf` (otherwise `<OPJ stem>.pdf`); pass `--pdf-name` / `--out-dir` to customize.
+- Fails fast **before** launching Capture if either the local `--local-out` file or the remote Host-B PDF already exists (unless `--local-overwrite` / `--overwrite` is explicitly passed).
 - When `--local-out` is provided, downloads the PDF to Host A in `<= 40 KiB` chunks with automatic HTTP `429 AGENT_RATE_LIMITED` backoff (same `request_id`), atomic `.part` write, and **SHA-256 verification** against Host B.
 - Runs two-phase authorized graceful `Exit` and closes temporary Workspaces cleanly (pass `--keep-open` only if the user explicitly wants Capture left open).
 - If a pre-existing `capture.exe` is already running on Host B, startup fails closed by default. Only if the user explicitly authorizes closing it, pass `--close-existing` (sends graceful `WM_CLOSE` via `CloseMainWindow()`, never force-kills, and fails closed if a save dialog prevents exit).
 - **Never** resubmit blindly if a step reports `UNKNOWN`; reconcile by the persisted Manifest and original `request_id`.
+
+**Efficiency rules (do NOT waste turns):**
+- **Do NOT** run local Host-A `Test-Path` or recursive `Get-ChildItem` searches for Host-B paths (`capture.exe`, `gswin64c.exe`, `capAutoLoad`, or `.opj` files).
+- **Do NOT** read internal helper source files before running `export_pdf_cli.py`, and **never** fall back to `http://127.0.0.1:8888/*` or legacy `/api/v1/eda/*`.
+- Run `scripts/export_pdf_cli.py` **directly once** (pass `--agent-id <your_agent_id>` when running outside `antigravity`, e.g. `--agent-id opencode`) and wait for it to finish; **do NOT** spam repeated `Get-Content` polling loops.
 
 ## Implementation status
 

@@ -252,7 +252,13 @@ def resolve_defaults(args: argparse.Namespace) -> dict[str, str]:
         if args.session_root
         else str(PureWindowsPath(ws_root) / "capture_sessions")
     )
-    pdf_name = str(args.pdf_name).strip() if args.pdf_name else f"{PureWindowsPath(opj_path).stem}.pdf"
+    local_name = Path(str(args.local_out).strip()).name if args.local_out else ""
+    if str(args.pdf_name or "").strip():
+        pdf_name = str(args.pdf_name).strip()
+    elif local_name.lower().endswith(".pdf"):
+        pdf_name = local_name
+    else:
+        pdf_name = f"{PureWindowsPath(opj_path).stem}.pdf"
     return {
         "workspace_root": ws_root,
         "out_dir": out_dir,
