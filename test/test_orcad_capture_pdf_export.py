@@ -580,6 +580,40 @@ class CapturePdfExportTests(TestCase):
             )
         self.assertIn("no force-kill", str(ctx.exception))
 
+    def test_remote_pdf_exists_and_local_conflict_fail_fast(self):
+        import export_pdf_cli
+
+        class _ExistsAdapter:
+            def __init__(self, stdout: str):
+                self.stdout = stdout
+                self.commands: list[str] = []
+
+            def shell_execute(self, command, **_kwargs):
+                self.commands.append(command)
+                return {"state": "completed", "success": True, "result": {"exit_code": 0, "stdout": self.stdout}}
+
+        a_exists = _ExistsAdapter("EXISTS\r\n")
+        self.assertTrue(export_pdf_cli.remote_pdf_exists(a_exists, r"E:\_airbridge_temp\pdf_out_gs\demo.pdf"))
+        self.assertIn("Test-Path -LiteralPath", a_exists.commands[0])
+
+        a_missing = _ExistsAdapter("MISSING\n")
+        self.assertFalse(export_pdf_cli.remote_pdf_exists(a_missing, r"E:\_airbridge_temp\pdf_out_gs\new.pdf"))
+
+        a_bad = _ExistsAdapter("")
+        with self.assertRaises(RuntimeError):
+            export_pdf_cli.remote_pdf_exists(a_bad, r"E:\_airbridge_temp\pdf_out_gs\bad.pdf")
+
+        # Local conflict fails fast before touching Host B.
+        with tempfile.TemporaryDirectory() as tmp:
+            existing_local = Path(tmp) / "already.pdf"
+            existing_local.write_bytes(b"%PDF-1.4")
+            rc = export_pdf_cli.main([
+                "--opj", r"E:\_airbridge_temp\demo.opj",
+                "--local-out", str(existing_local),
+                "--authorize",
+            ])
+            self.assertEqual(rc, 2)
+
 
 if __name__ == "__main__":
     main()

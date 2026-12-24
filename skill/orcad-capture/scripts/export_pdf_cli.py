@@ -262,6 +262,25 @@ def resolve_defaults(args: argparse.Namespace) -> dict[str, str]:
     }
 
 
+def remote_pdf_exists(adapter: TransportClientAdapter, remote_pdf_path: str) -> bool:
+    """Read-only check whether the target PDF already exists on Host B."""
+    escaped = str(remote_pdf_path).replace("'", "''")
+    cmd = f"if (Test-Path -LiteralPath '{escaped}' -PathType Leaf) {{ Write-Output 'EXISTS' }} else {{ Write-Output 'MISSING' }}"
+    resp = adapter.shell_execute(
+        cmd,
+        shell="powershell",
+        task_timeout_seconds=30,
+        async_mode=False,
+    )
+    result = resp.get("result", resp) if isinstance(resp, dict) else {}
+    stdout = str(result.get("stdout") or "").strip().upper()
+    if stdout == "EXISTS":
+        return True
+    if stdout == "MISSING":
+        return False
+    raise RuntimeError(f"Could not determine remote PDF existence for {remote_pdf_path}: stdout={stdout!r}")
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -274,6 +293,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
 
     resolved = resolve_defaults(args)
+    if args.local_out and not args.local_overwrite and Path(args.local_out).exists():
+        print(
+            f"Refused: local output PDF already exists: {args.local_out} "
+            "(pass --local-overwrite or choose another --local-out).",
+            file=sys.stderr,
+        )
+        return 2
     default_manifest_dir = (
         Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
         / "AirBridgeSkills"
@@ -316,6 +342,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             },
             default_timeout_seconds=120.0,
         )
+        remote_pdf_path = str(PureWindowsPath(resolved["out_dir"]) / resolved["pdf_name"])
+        if not args.overwrite and remote_pdf_exists(adapter, remote_pdf_path):
+            print(
+                f"Refused: remote output PDF already exists on Host B: {remote_pdf_path} "
+                "(pass --overwrite or choose a different --pdf-name).",
+                file=sys.stderr,
+            )
+            return 2
         config = CaptureConfig(
             capture_exe_path=args.capture_exe,
             cap_autoload_dir=args.cap_autoload_dir,
