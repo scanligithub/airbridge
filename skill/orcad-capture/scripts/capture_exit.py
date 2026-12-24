@@ -33,11 +33,13 @@ from capture_session import (
     ProcessExitEvidence,
     SessionState,
 )
-from capture_requests import CaptureTclOutcomeUnknown
+from airbridge_client import AirBridgeHTTPError
+from capture_requests import CaptureTclOutcomeUnknown, _rate_limit_retry_after
 
 
 PREPARE_MAGIC = "AB_CAPTURE_EXIT_PREPARE_V1"
 SCHEDULE_MAGIC = "AB_CAPTURE_EXIT_SCHEDULED_V1"
+DEFAULT_PROCESS_CHECK_MAX_RATE_LIMIT_RETRIES = 6
 
 _EXIT_THREAD_LOCKS: dict[str, threading.Lock] = {}
 _EXIT_THREAD_LOCKS_GUARD = threading.Lock()
@@ -611,12 +613,31 @@ class CaptureExitCoordinator:
             ) from exc
         return self._wait_for_original_process_exit(timeout_seconds)
 
-    def _wait_for_original_process_exit(self, timeout_seconds: float) -> ProcessExitEvidence:
+    def _wait_for_original_process_exit(
+        self,
+        timeout_seconds: float,
+        *,
+        max_rate_limit_retries: int = DEFAULT_PROCESS_CHECK_MAX_RATE_LIMIT_RETRIES,
+    ) -> ProcessExitEvidence:
         manifest = self.session.manifest
         deadline = self.monotonic_fn() + float(timeout_seconds)
+        rate_limit_retries = 0
         while True:
             try:
                 candidates = self.inspector.inspect()
+            except AirBridgeHTTPError as exc:
+                retry_delay = _rate_limit_retry_after(exc)
+                remaining = deadline - self.monotonic_fn()
+                if (
+                    retry_delay is not None
+                    and rate_limit_retries < max_rate_limit_retries
+                    and remaining >= retry_delay
+                ):
+                    rate_limit_retries += 1
+                    self.sleep_fn(retry_delay)
+                    continue
+                self._mark_unknown("CAPTURE_EXIT_PROCESS_CHECK_UNKNOWN", str(exc))
+                raise CaptureExitOutcomeUnknown("Could not verify Capture process exit; no retry or force-kill") from exc
             except Exception as exc:
                 self._mark_unknown("CAPTURE_EXIT_PROCESS_CHECK_UNKNOWN", str(exc))
                 raise CaptureExitOutcomeUnknown("Could not verify Capture process exit; no retry or force-kill") from exc
@@ -664,11 +685,25 @@ class CaptureExitCoordinator:
                 raise CaptureExitOutcomeUnknown("Capture did not exit before timeout; do not retry Exit or force-kill")
             self.sleep_fn(0.25)
 
-    def _assert_owned_process(self) -> None:
-        try:
-            assessment = self.inspector.inspect_session(self.session.manifest)
-        except Exception as exc:
-            raise CaptureExitOutcomeUnknown("Capture process identity inspection is indeterminate") from exc
+    def _assert_owned_process(
+        self,
+        *,
+        max_rate_limit_retries: int = DEFAULT_PROCESS_CHECK_MAX_RATE_LIMIT_RETRIES,
+    ) -> None:
+        rate_limit_retries = 0
+        while True:
+            try:
+                assessment = self.inspector.inspect_session(self.session.manifest)
+                break
+            except AirBridgeHTTPError as exc:
+                retry_delay = _rate_limit_retry_after(exc)
+                if retry_delay is not None and rate_limit_retries < max_rate_limit_retries:
+                    rate_limit_retries += 1
+                    self.sleep_fn(retry_delay)
+                    continue
+                raise CaptureExitOutcomeUnknown("Capture process identity inspection is indeterminate") from exc
+            except Exception as exc:
+                raise CaptureExitOutcomeUnknown("Capture process identity inspection is indeterminate") from exc
         if assessment.disposition is not CaptureProcessDisposition.OWNED_INSTANCE:
             raise CaptureIdentityError("the exact Session-owned Capture process is not confirmed")
 

@@ -20,6 +20,7 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 
 import capture_exit  # noqa: E402
 
+from airbridge_client import AirBridgeHTTPError  # noqa: E402
 from capture_exit import (  # noqa: E402
     PREPARE_MAGIC, SCHEDULE_MAGIC, CaptureExitCoordinator,
     CaptureExitError, CaptureExitOutcomeUnknown,
@@ -633,6 +634,83 @@ time.sleep(60)
             self.assertNotIn(forbidden, script)
         with self.assertRaises(CaptureExitError):
             build_exit_schedule_script(SESSION_ID, PID, "8.6.0} ; Exit ; {")
+
+    def test_process_exit_check_backs_off_on_429_rate_limit(self):
+        rate_limited = AirBridgeHTTPError(
+            429,
+            {"error": {"code": "AGENT_RATE_LIMITED", "retry_after_seconds": 3}},
+        )
+        sleeps: list[float] = []
+        calls = {"count": 0}
+        base_inspect = self.inspector.inspect
+
+        def flaky_inspect():
+            calls["count"] += 1
+            if calls["count"] == 1:
+                return base_inspect()
+            if calls["count"] == 2:
+                raise rate_limited
+            self.inspector.candidates = ()
+            return base_inspect()
+
+        self.coordinator.prepare_exit(user_authorized=True)
+        self.inspector.inspect = flaky_inspect
+        self.coordinator.sleep_fn = sleeps.append
+        self.coordinator.monotonic_fn = lambda: 100.0
+        evidence = self.coordinator.request_exit(
+            user_authorized=True, design_saved_or_no_changes_confirmed=True, timeout_seconds=20.0
+        )
+        self.assertTrue(evidence.process_absent)
+        self.assertEqual(self.session.state, SessionState.CLOSED)
+        self.assertEqual(sleeps, [3.0])
+
+    def test_process_exit_check_fails_closed_when_429_exceeds_timeout(self):
+        rate_limited = AirBridgeHTTPError(
+            429,
+            {"error": {"code": "AGENT_RATE_LIMITED", "retry_after_seconds": 60}},
+        )
+        sleeps: list[float] = []
+        self.coordinator.prepare_exit(user_authorized=True)
+        calls = {"count": 0}
+        base_inspect = self.inspector.inspect
+
+        def inspect_after_schedule():
+            calls["count"] += 1
+            if calls["count"] == 1:
+                return base_inspect()
+            raise rate_limited
+
+        self.inspector.inspect = inspect_after_schedule
+        self.coordinator.sleep_fn = sleeps.append
+        self.coordinator.monotonic_fn = lambda: 100.0
+        with self.assertRaises(CaptureExitOutcomeUnknown):
+            self.coordinator.request_exit(
+                user_authorized=True, design_saved_or_no_changes_confirmed=True, timeout_seconds=10.0
+            )
+        self.assertEqual(self.session.state, SessionState.UNKNOWN)
+        self.assertEqual(self.session.manifest.last_error_code, "CAPTURE_EXIT_PROCESS_CHECK_UNKNOWN")
+        self.assertEqual(sleeps, [])
+
+    def test_assert_owned_process_backs_off_on_429_rate_limit(self):
+        rate_limited = AirBridgeHTTPError(
+            429,
+            {"error": {"code": "AGENT_RATE_LIMITED", "retry_after_seconds": 2}},
+        )
+        sleeps: list[float] = []
+        calls = {"count": 0}
+        base_inspect_session = self.inspector.inspect_session
+
+        def flaky_inspect_session(manifest):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise rate_limited
+            return base_inspect_session(manifest)
+
+        self.inspector.inspect_session = flaky_inspect_session
+        self.coordinator.sleep_fn = sleeps.append
+        self.coordinator._assert_owned_process()
+        self.assertEqual(calls["count"], 2)
+        self.assertEqual(sleeps, [2.0])
 
 
 
