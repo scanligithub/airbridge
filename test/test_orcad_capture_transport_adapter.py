@@ -267,6 +267,24 @@ for line in sys.stdin:
         finally:
             ab.close()
 
+    def test_shell_execute_maps_provider_error_rate_limit_to_http_429(self):
+        class RateLimitedProvider:
+            def shell_execute(self, command, options, request_id):
+                del command, options, request_id
+                raise RuntimeError(
+                    "AirBridge operation was not submitted or was denied: AGENT_RATE_LIMITED"
+                )
+
+            def filesystem(self):
+                return self
+
+        adapter = TransportClientAdapter(RateLimitedProvider(), {self.root_path: "ws-1"})
+        with self.assertRaises(AirBridgeHTTPError) as ctx:
+            adapter.shell_execute("hostname")
+        self.assertEqual(ctx.exception.status_code, 429)
+        self.assertEqual(ctx.exception.payload["error"]["code"], "AGENT_RATE_LIMITED")
+        self.assertGreater(ctx.exception.payload["error"]["retry_after_seconds"], 0)
+
 
 if __name__ == "__main__":
     main()

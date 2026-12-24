@@ -34,6 +34,28 @@ def _norm_win_path(path: str) -> str:
     return normalized
 
 
+DEFAULT_RATE_LIMIT_RETRY_AFTER_SECONDS = 10.0
+
+
+def _raise_if_rate_limited_exception(exc: Exception, request_id: str) -> None:
+    """Map provider-raised AGENT_RATE_LIMITED errors to HTTP 429 AirBridgeHTTPError."""
+    text = str(exc)
+    if "AGENT_RATE_LIMITED" not in text.upper():
+        return
+    raise AirBridgeHTTPError(
+        429,
+        {
+            "success": False,
+            "request_id": request_id,
+            "error": {
+                "code": "AGENT_RATE_LIMITED",
+                "message": text,
+                "retry_after_seconds": DEFAULT_RATE_LIMIT_RETRY_AFTER_SECONDS,
+            },
+        },
+    ) from exc
+
+
 def _extract_error_code(response: Any) -> str:
     detail = getattr(response, "error_detail", None)
     if isinstance(detail, Mapping) and detail.get("code"):
@@ -161,7 +183,13 @@ class TransportClientAdapter:
             options["http_timeout_seconds"] = max(
                 self.default_timeout_seconds, float(task_timeout_seconds) + 15.0
             )
-        response = self.provider.shell_execute(command, options, rid)
+        try:
+            response = self.provider.shell_execute(command, options, rid)
+        except AirBridgeHTTPError:
+            raise
+        except Exception as exc:
+            _raise_if_rate_limited_exception(exc, rid)
+            raise
         status_name = self._status_name(response)
         if status_name == "ACCEPTED":
             return {"request_id": response.request_id, "state": "accepted", "success": True}
