@@ -381,6 +381,7 @@ class ClientAdapterTests(unittest.TestCase):
             [str(self.exe.resolve()), "mcp", "stdio"],
         )
         self.assertEqual(entry["environment"], {"AIRBRIDGE_AGENT_ID": "opencode"})
+        self.assertEqual(entry["protocol"], "2026-07-28")
         self.assertFalse(entry["disabled"])
         self.assertEqual(entry["operatorMetadata"], {"note": "keep this field"})
         self.assertIn("// preserve the user's OpenCode configuration", path.read_text(encoding="utf-8"))
@@ -483,6 +484,11 @@ class ClientAdapterTests(unittest.TestCase):
         self.assertTrue(status.present)
         self.assertTrue(status.owned)
         self.assertFalse(status.enabled)
+        payload = self.read_jsonc(path)
+        self.assertEqual(
+            payload["mcp"]["servers"]["airbridge-opencode"]["protocol"],
+            "2026-07-28",
+        )
 
     def test_antigravity_adds_only_managed_stdio_entry_and_backs_up(self):
         path = self.root / "mcp_config.json"

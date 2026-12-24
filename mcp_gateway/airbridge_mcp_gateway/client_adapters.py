@@ -900,6 +900,7 @@ class OpenCodeAdapter(_BaseAdapter):
             "type": "local",
             "command": [self.executable, "mcp", "stdio"],
             "environment": {"AIRBRIDGE_AGENT_ID": agent_id},
+            "protocol": "2026-07-28",
             "disabled": not enabled,
         }
 
@@ -985,6 +986,11 @@ class OpenCodeAdapter(_BaseAdapter):
         )
         updated = _patch_jsonc_property(
             updated,
+            prefix + ("protocol",),
+            "2026-07-28",
+        )
+        updated = _patch_jsonc_property(
+            updated,
             prefix + ("disabled",),
             not enabled,
         )
@@ -1021,5 +1027,6 @@ class OpenCodeAdapter(_BaseAdapter):
             (prefix + ("command",), [self.executable, "mcp", "stdio"]),
             (prefix + ("type",), "local"),
             (prefix + ("environment", "AIRBRIDGE_AGENT_ID"), agent_id),
+            (prefix + ("protocol",), "2026-07-28"),
             (prefix + ("disabled",), not enabled),
         ]
