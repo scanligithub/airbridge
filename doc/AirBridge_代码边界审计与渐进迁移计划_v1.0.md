@@ -329,5 +329,5 @@ GitHub Actions [Runtime Session CI Run 43347480171](https://github.com/scanligit
 - [eda_engine.py — 旧 EDA Engine、Polyfill 与 Cadence 发现](../eda_engine.py)
 - [process_supervisor.py — 通用进程监督](../process_supervisor.py)
 - [scripts/capture_session_e2e.py — Host-A E2E harness](../scripts/capture_session_e2e.py)
-- [skill/orcad-pdf-export — Capture 专业 Skill](../skill/orcad-pdf-export/)
+- `skill/orcad-pdf-export/`（已迁入 [skill/orcad-capture](../skill/orcad-capture/) 并移除）
 
