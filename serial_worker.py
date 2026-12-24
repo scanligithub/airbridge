@@ -18,6 +18,7 @@ import time
 import uuid
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
+from artifact_download import ArtifactDownloadError, ArtifactDownloadManager
 from build_identity import evaluate_build_identity, get_build_identity
 from capture_tcl_bridge import CaptureTclAdapter
 from eda_engine import CadenceVersionManager, EDAExecutor
@@ -32,6 +33,7 @@ from rfs_engine import (
     WORKSPACE_OPERATIONS,
     dispatch_brokered_rfs_request,
     dispatch_brokered_workspace_request,
+    validate_relative_path,
 )
 from request_tracker import (
     RequestTracker,
@@ -162,6 +164,7 @@ class SerialWorker(threading.Thread):
     # startup, so a missing/invalid security inventory fails closed per request.
     self.workspace_registry = WorkspaceRegistry()
     self.workspace_service = WorkspaceService(self.workspace_registry)
+    self.artifact_download_manager = ArtifactDownloadManager()
 
     # Runtime Session protocol negotiation state. This is transport-level
     # capability discovery only; it does not create or manage Runtime Sessions.
@@ -1651,6 +1654,82 @@ class SerialWorker(threading.Thread):
           if self.sliding_window_size > 4:
             self.sliding_window_size = 4
 
+  def pull_workspace_artifact_async(
+      self,
+      *,
+      request_id: str,
+      workspace_id: str,
+      relative_path: str,
+      owner_agent_id: str,
+      target_path: str,
+      local_root_id: str,
+      local_relative_path: str,
+      expected_sha256: Optional[str] = None,
+      max_file_bytes: Optional[int] = None,
+      overwrite: bool = False,
+  ) -> Dict[str, Any]:
+    """Initiate a fast binary Artifact download from a Host-B Workspace into Host-A staging."""
+    self._ensure_shutdown_state()
+    with self._shutdown_condition:
+      if self.shutting_down:
+        return self._worker_shutting_down_result("artifact.download")
+      if self.rx_file_handle is not None:
+        return {
+            "success": False,
+            "state": "not_submitted",
+            "error": {
+                "code": "ARTIFACT_TRANSFER_BUSY",
+                "message": "another file receive is currently active",
+            },
+        }
+      try:
+        self.artifact_download_manager.start(
+            request_id=request_id,
+            local_root_id=local_root_id,
+            local_relative_path=local_relative_path,
+            target_path=target_path,
+            expected_sha256=expected_sha256,
+            max_file_bytes=max_file_bytes,
+            overwrite=overwrite,
+        )
+      except ArtifactDownloadError as exc:
+        return {
+            "success": False,
+            "state": "not_submitted",
+            "error": exc.as_error(),
+        }
+      try:
+        self.request_tracker.register(request_id, "artifact.download")
+      except RequestTrackerError as exc:
+        self.artifact_download_manager.on_abort(str(exc))
+        return {
+            "success": False,
+            "state": "not_submitted",
+            "error": {"code": "INVALID_REQUEST_ID", "message": str(exc)},
+        }
+      try:
+        payload = json.dumps({
+            "request_id": request_id,
+            "workspace_id": workspace_id,
+            "owner_agent_id": owner_agent_id,
+            "relative_path": relative_path,
+        }).encode("utf-8")
+        self.send_frame(FrameType.FILE_PULL_REQ, payload)
+      except Exception as exc:
+        self.artifact_download_manager.on_abort(str(exc))
+        self.request_tracker.fail(request_id, f"ARTIFACT_SEND_FAILED: {exc}")
+        return {
+            "success": False,
+            "state": "failed",
+            "error": {"code": "ARTIFACT_SEND_FAILED", "message": str(exc)},
+        }
+    return {
+        "success": True,
+        "request_id": request_id,
+        "state": "accepted",
+        "kind": "artifact.download",
+    }
+
   def pull_file_async(self, remote_file_path: str):
     """向对端发起反向拉取文件请求."""
     self._ensure_shutdown_state()
@@ -2104,21 +2183,58 @@ class SerialWorker(threading.Thread):
     elif frame.frame_type == FrameType.FILE_PULL_REQ:
       try:
         p_data = json.loads(frame.payload.decode("utf-8"))
-        target_path = p_data.get("remote_path", "")
-        self.sig.sig_rx_log.emit(
-            "INFO", f"对端请求拉取本地文件: {target_path}，正在准备推流..."
-        )
-        if os.path.exists(target_path):
-          result = self.send_file_async(target_path)
-          if not isinstance(result, dict) or not result.get("success"):
-            self.send_frame(FrameType.FILE_ABORT, b"WORKER_SHUTTING_DOWN")
+        if "workspace_id" in p_data:
+          workspace_id = p_data.get("workspace_id")
+          owner_agent_id = p_data.get("owner_agent_id")
+          rel_path = p_data.get("relative_path", "")
+          try:
+            validated_rel = validate_relative_path(rel_path, allow_empty=False)
+            with self.workspace_service.registry.lease(workspace_id, owner_agent_id) as record:
+              root_real = os.path.realpath(record.root.path)
+              candidate = os.path.join(root_real, *validated_rel.split("/"))
+              if os.path.islink(candidate):
+                raise RFSException("SYMLINK_FORBIDDEN", "symlinks are not allowed in Artifact downloads")
+              candidate_real = os.path.realpath(candidate)
+              if os.path.commonpath([root_real, candidate_real]) != root_real:
+                raise RFSException("PATH_TRAVERSAL", "resolved path escapes workspace root")
+              if not os.path.isfile(candidate_real):
+                raise RFSException("NOT_FOUND", "workspace file does not exist")
+              target_path = candidate_real
+            result = self.send_file_async(target_path)
+            if not isinstance(result, dict) or not result.get("success"):
+              self.send_frame(FrameType.FILE_ABORT, b"WORKER_SHUTTING_DOWN")
+          except RFSException as exc:
+            self.sig.sig_rx_log.emit("ERROR", f"Workspace Artifact 拉取被拒绝: {exc.code}: {exc.message}")
+            self.send_frame(FrameType.FILE_ABORT, exc.code.encode("utf-8", errors="ignore"))
         else:
-          self.sig.sig_rx_log.emit("ERROR", f"被请求的文件不存在: {target_path}")
+          target_path = p_data.get("remote_path", "")
+          self.sig.sig_rx_log.emit(
+              "INFO", f"对端请求拉取本地文件: {target_path}，正在准备推流..."
+          )
+          if os.path.exists(target_path):
+            result = self.send_file_async(target_path)
+            if not isinstance(result, dict) or not result.get("success"):
+              self.send_frame(FrameType.FILE_ABORT, b"WORKER_SHUTTING_DOWN")
+          else:
+            self.sig.sig_rx_log.emit("ERROR", f"被请求的文件不存在: {target_path}")
       except Exception as e:
         self.sig.sig_rx_log.emit("ERROR", f"处理拉取请求失败: {e}")
+        self.send_frame(FrameType.FILE_ABORT, b"PULL_REQ_ERROR")
 
     elif frame.frame_type == FrameType.FILE_START:
       meta = json.loads(frame.payload.decode("utf-8"))
+      artifact_mgr = getattr(self, "artifact_download_manager", None)
+      if artifact_mgr is not None and artifact_mgr.has_active():
+        try:
+          info = artifact_mgr.on_file_start(meta)
+          self.sig.sig_file_progress.emit(0, info["total_chunks"])
+          self.send_frame(FrameType.ACK, b"START_ACK")
+        except ArtifactDownloadError as exc:
+          aborted = artifact_mgr.active_request_id
+          if aborted:
+            self.request_tracker.fail(aborted, f"{exc.code}: {exc.message}")
+          self.send_frame(FrameType.FILE_ABORT, exc.code.encode("utf-8", errors="ignore"))
+        return
       rx_file_name = meta["filename"]
       rx_filesize = meta.get("filesize", 0)
       rx_chunk_size = meta.get("chunk_size", 4096)
@@ -2169,6 +2285,26 @@ class SerialWorker(threading.Thread):
       self.send_frame(FrameType.ACK, b"START_ACK")
 
     elif frame.frame_type == FrameType.FILE_CHUNK:
+      artifact_mgr = getattr(self, "artifact_download_manager", None)
+      if artifact_mgr is not None and artifact_mgr.has_active():
+        chunk_header = frame.payload[:2]
+        chunk_idx = int.from_bytes(chunk_header, byteorder="big")
+        chunk_data = frame.payload[2:]
+        try:
+          info = artifact_mgr.on_file_chunk(chunk_idx, chunk_data)
+          if info["nak_idx"] is not None:
+            self.send_frame(FrameType.NACK, info["nak_idx"].to_bytes(2, byteorder="big"))
+          if info["handled"]:
+            self.sig.sig_file_progress.emit(info["received"], info["total"])
+          self.send_frame(FrameType.ACK, b"CHUNK_" + chunk_header)
+          if len(self.pending_dup_acks) < 16:
+            self.pending_dup_acks.append((b"CHUNK_" + chunk_header, time.time() + 0.008))
+        except ArtifactDownloadError as exc:
+          aborted = artifact_mgr.active_request_id
+          if aborted:
+            self.request_tracker.fail(aborted, f"{exc.code}: {exc.message}")
+          self.send_frame(FrameType.FILE_ABORT, exc.code.encode("utf-8", errors="ignore"))
+        return
       if self.rx_file_handle:
         chunk_header = frame.payload[:2]
         chunk_idx = int.from_bytes(chunk_header, byteorder="big")
@@ -2200,6 +2336,26 @@ class SerialWorker(threading.Thread):
           self.pending_dup_acks.append((b"CHUNK_" + chunk_header, time.time() + 0.008))
 
     elif frame.frame_type == FrameType.FILE_END:
+      artifact_mgr = getattr(self, "artifact_download_manager", None)
+      if artifact_mgr is not None and artifact_mgr.has_active():
+        req_id = artifact_mgr.active_request_id
+        try:
+          result = artifact_mgr.on_file_end()
+          self.request_tracker.complete(
+              result["request_id"],
+              success=True,
+              result=result,
+          )
+          self.send_frame(FrameType.ACK, b"END_ACK")
+        except ArtifactDownloadError as exc:
+          if req_id:
+            self.request_tracker.fail(req_id, f"{exc.code}: {exc.message}")
+          self.send_frame(FrameType.FILE_ABORT, exc.code.encode("utf-8", errors="ignore"))
+        except Exception as exc:
+          if req_id:
+            self.request_tracker.fail(req_id, f"ARTIFACT_FINALIZE_FAILED: {exc}")
+          self.send_frame(FrameType.FILE_ABORT, b"ARTIFACT_FINALIZE_FAILED")
+        return
       if self.rx_file_handle:
         with self._shutdown_condition:
           self._rx_file_finalizing = True
@@ -2237,6 +2393,13 @@ class SerialWorker(threading.Thread):
             self._shutdown_condition.notify_all()
 
     elif frame.frame_type == FrameType.FILE_ABORT:
+      artifact_mgr = getattr(self, "artifact_download_manager", None)
+      if artifact_mgr is not None and artifact_mgr.has_active():
+        reason = frame.payload.decode("utf-8", errors="ignore").strip() or "TRANSFER_ABORTED"
+        aborted = artifact_mgr.on_abort(reason)
+        if aborted:
+          self.request_tracker.fail(aborted["request_id"], aborted["reason"])
+        return
       with self._shutdown_condition:
         self._rx_file_finalizing = True
       try:

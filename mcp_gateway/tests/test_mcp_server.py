@@ -51,6 +51,15 @@ class _FakeGateway:
             "roots": [{"local_root_id": "local-download"}],
         }
 
+    def artifact_download(self, **kwargs):
+        self.rfs_calls.append(("artifact_download", kwargs))
+        return {
+            "success": True,
+            "request_id": kwargs["request_id"],
+            "state": "accepted",
+            "kind": "artifact.download",
+        }
+
     def rfs_roots(self, request_id):
         self.rfs_calls.append(("roots", {"request_id": request_id}))
         return {"request_id": request_id, "request_state": "completed", "roots": []}
@@ -132,6 +141,7 @@ class McpServerRegistrationTests(unittest.TestCase):
                 "airbridge_rfs_read",
                 "airbridge_artifact_upload_roots",
                 "airbridge_artifact_download_roots",
+                "airbridge_artifact_download",
                 "airbridge_workspace_open",
                 "airbridge_workspace_close",
                 "airbridge_workspace_stat",
@@ -163,6 +173,7 @@ class McpServerRegistrationTests(unittest.TestCase):
                 "airbridge_rfs_read",
                 "airbridge_artifact_upload_roots",
                 "airbridge_artifact_download_roots",
+                "airbridge_artifact_download",
                 "airbridge_workspace_open",
                 "airbridge_workspace_close",
                 "airbridge_workspace_stat",

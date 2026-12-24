@@ -143,6 +143,11 @@ class AirBridgeHttpClient:
             "GET", "/api/v1/artifact-staging/roots/download"
         )
 
+    def artifact_download(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request_json(
+            "POST", "/api/v1/artifacts/download", payload=payload
+        )
+
     def workspace_open(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self.request_json("POST", "/api/v1/workspace/open", payload=payload)
 
