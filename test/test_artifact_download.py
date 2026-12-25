@@ -119,6 +119,64 @@ class ArtifactDownloadManagerTests(unittest.TestCase):
         self.assertFalse(self.manager.has_active())
         self.assertEqual(target.read_bytes(), b"old")
 
+    def test_validate_relative_path_and_request_tracker_complete_contract(self) -> None:
+        from request_tracker import RequestTracker
+        from rfs_engine import RFSException, validate_relative_path
+
+        remote_parts = validate_relative_path("pdf_out_gs/demo.pdf", allow_root=False)
+        local_parts = validate_relative_path("abcd1234_demo.pdf", allow_root=False)
+        self.assertEqual(remote_parts, ("pdf_out_gs", "demo.pdf"))
+        self.assertEqual("/".join(remote_parts), "pdf_out_gs/demo.pdf")
+        with self.assertRaises(RFSException):
+            validate_relative_path("", allow_root=False)
+
+        data = b"%PDF-1.4\nfast"
+        rid = "66666666-6666-4666-8666-666666666666"
+        target = self.root.joinpath(*local_parts)
+        tracker = RequestTracker()
+        tracker.register(rid, "artifact.download")
+        self.manager.start(
+            request_id=rid,
+            local_root_id="default-downloads",
+            local_relative_path="/".join(local_parts),
+            target_path=str(target),
+        )
+        self.manager.on_file_start(
+            {"filesize": len(data), "chunk_size": 64, "total_chunks": 1}
+        )
+        self.manager.on_file_chunk(0, data)
+        result = self.manager.on_file_end()
+        self.assertTrue(tracker.complete(result["request_id"], result))
+        snap = tracker.get(rid)
+        self.assertEqual(snap["state"], "completed")
+        self.assertEqual(snap["result"]["size_bytes"], len(data))
+
+    def test_http_api_and_serial_worker_call_real_signatures(self) -> None:
+        import ast
+
+        repo = Path(__file__).resolve().parents[1]
+        for filename in ("http_api.py", "serial_worker.py"):
+            tree = ast.parse((repo / filename).read_text(encoding="utf-8"), filename=filename)
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                kws = {kw.arg for kw in node.keywords if kw.arg}
+                if isinstance(node.func, ast.Name) and node.func.id == "validate_relative_path":
+                    self.assertNotIn(
+                        "allow_empty", kws,
+                        f"{filename}:{node.lineno} must pass allow_root, not allow_empty",
+                    )
+                if (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "complete"
+                    and isinstance(node.func.value, ast.Attribute)
+                    and node.func.value.attr == "request_tracker"
+                ):
+                    self.assertNotIn(
+                        "success", kws,
+                        f"{filename}:{node.lineno} RequestTracker.complete does not accept success=",
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

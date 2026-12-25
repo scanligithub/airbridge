@@ -424,6 +424,7 @@ def try_artifact_download_pdf(
             "STAGING_DIRECTION_DENIED",
             "GATEWAY_DISABLED",
             "TOOL_DISABLED",
+            "AIRBRIDGE_UNAVAILABLE",
         ):
             return None
         raise RuntimeError(f"Artifact download rejected ({err_code or start_resp.reason}): {err.get('message', '')}")

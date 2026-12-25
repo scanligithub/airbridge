@@ -699,23 +699,24 @@ class CapturePdfExportTests(TestCase):
             )
         )
 
-        # Scope denied -> returns None (graceful fallback)
-        denied = SimpleNamespace(
-            success=False,
-            status=SimpleNamespace(value="completed"),
-            error_detail={"code": "AGENT_SCOPE_DENIED", "message": "denied"},
-            reason="denied",
-        )
-        self.assertIsNone(
-            export_pdf_cli.try_artifact_download_pdf(
-                _FakeArtifactProvider(start_resp=denied),
-                workspace_root=r"E:\_airbridge_temp",
-                workspace_id="ws-1",
-                remote_pdf_path=r"E:\_airbridge_temp\pdf_out_gs\demo.pdf",
-                local_root_id="dl-exports",
-                local_relative_path="demo.pdf",
+        # Scope denied or transient AIRBRIDGE_UNAVAILABLE -> returns None (graceful fallback)
+        for code in ("AGENT_SCOPE_DENIED", "AIRBRIDGE_UNAVAILABLE"):
+            denied = SimpleNamespace(
+                success=False,
+                status=SimpleNamespace(value="completed"),
+                error_detail={"code": code, "message": code},
+                reason=code,
             )
-        )
+            self.assertIsNone(
+                export_pdf_cli.try_artifact_download_pdf(
+                    _FakeArtifactProvider(start_resp=denied),
+                    workspace_root=r"E:\_airbridge_temp",
+                    workspace_id="ws-1",
+                    remote_pdf_path=r"E:\_airbridge_temp\pdf_out_gs\demo.pdf",
+                    local_root_id="dl-exports",
+                    local_relative_path="demo.pdf",
+                )
+            )
 
         # Accepted -> polled -> completed
         accepted = SimpleNamespace(

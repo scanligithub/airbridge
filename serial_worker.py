@@ -2188,10 +2188,10 @@ class SerialWorker(threading.Thread):
           owner_agent_id = p_data.get("owner_agent_id")
           rel_path = p_data.get("relative_path", "")
           try:
-            validated_rel = validate_relative_path(rel_path, allow_empty=False)
+            rel_parts = validate_relative_path(rel_path, allow_root=False)
             with self.workspace_service.registry.lease(workspace_id, owner_agent_id) as record:
               root_real = os.path.realpath(record.root.path)
-              candidate = os.path.join(root_real, *validated_rel.split("/"))
+              candidate = os.path.join(root_real, *rel_parts)
               if os.path.islink(candidate):
                 raise RFSException("SYMLINK_FORBIDDEN", "symlinks are not allowed in Artifact downloads")
               candidate_real = os.path.realpath(candidate)
@@ -2225,14 +2225,14 @@ class SerialWorker(threading.Thread):
       meta = json.loads(frame.payload.decode("utf-8"))
       artifact_mgr = getattr(self, "artifact_download_manager", None)
       if artifact_mgr is not None and artifact_mgr.has_active():
+        req_id = artifact_mgr.active_request_id
         try:
           info = artifact_mgr.on_file_start(meta)
           self.sig.sig_file_progress.emit(0, info["total_chunks"])
           self.send_frame(FrameType.ACK, b"START_ACK")
         except ArtifactDownloadError as exc:
-          aborted = artifact_mgr.active_request_id
-          if aborted:
-            self.request_tracker.fail(aborted, f"{exc.code}: {exc.message}")
+          if req_id:
+            self.request_tracker.fail(req_id, f"{exc.code}: {exc.message}")
           self.send_frame(FrameType.FILE_ABORT, exc.code.encode("utf-8", errors="ignore"))
         return
       rx_file_name = meta["filename"]
@@ -2287,6 +2287,7 @@ class SerialWorker(threading.Thread):
     elif frame.frame_type == FrameType.FILE_CHUNK:
       artifact_mgr = getattr(self, "artifact_download_manager", None)
       if artifact_mgr is not None and artifact_mgr.has_active():
+        req_id = artifact_mgr.active_request_id
         chunk_header = frame.payload[:2]
         chunk_idx = int.from_bytes(chunk_header, byteorder="big")
         chunk_data = frame.payload[2:]
@@ -2300,9 +2301,8 @@ class SerialWorker(threading.Thread):
           if len(self.pending_dup_acks) < 16:
             self.pending_dup_acks.append((b"CHUNK_" + chunk_header, time.time() + 0.008))
         except ArtifactDownloadError as exc:
-          aborted = artifact_mgr.active_request_id
-          if aborted:
-            self.request_tracker.fail(aborted, f"{exc.code}: {exc.message}")
+          if req_id:
+            self.request_tracker.fail(req_id, f"{exc.code}: {exc.message}")
           self.send_frame(FrameType.FILE_ABORT, exc.code.encode("utf-8", errors="ignore"))
         return
       if self.rx_file_handle:
@@ -2343,8 +2343,7 @@ class SerialWorker(threading.Thread):
           result = artifact_mgr.on_file_end()
           self.request_tracker.complete(
               result["request_id"],
-              success=True,
-              result=result,
+              result,
           )
           self.send_frame(FrameType.ACK, b"END_ACK")
         except ArtifactDownloadError as exc:

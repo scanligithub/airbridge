@@ -1111,8 +1111,10 @@ class AntigravityIPCServer:
             return
           try:
             from rfs_engine import RFSException, validate_relative_path
-            remote_rel = validate_relative_path(body.get("relative_path"), allow_empty=False)
-            local_rel = validate_relative_path(body.get("local_relative_path"), allow_empty=False)
+            remote_parts = validate_relative_path(body.get("relative_path"), allow_root=False)
+            local_parts = validate_relative_path(body.get("local_relative_path"), allow_root=False)
+            remote_rel = "/".join(remote_parts)
+            local_rel = "/".join(local_parts)
           except RFSException as exc:
             self._reply_json(400, {"success": False, "request_id": rid, "state": "not_submitted", "error": {"code": exc.code, "message": exc.message}})
             return
@@ -1137,7 +1139,7 @@ class AntigravityIPCServer:
               staging_root_path = staging_root.path
               staging_max_bytes = staging_root.max_file_bytes
             root_real = os.path.realpath(staging_root_path)
-            target_path = os.path.realpath(os.path.join(root_real, *local_rel.split("/")))
+            target_path = os.path.realpath(os.path.join(root_real, *local_parts))
             if os.path.commonpath([root_real, target_path]) != root_real or target_path == root_real:
               raise ArtifactStagingError("STAGING_PATH_TRAVERSAL", "local_relative_path escapes staging root")
           except ArtifactStagingError as exc:
