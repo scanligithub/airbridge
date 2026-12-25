@@ -386,8 +386,8 @@ def try_artifact_download_pdf(
     local_root_id: str,
     local_relative_path: str,
     overwrite: bool = False,
-    timeout_seconds: float = 180.0,
-    poll_interval_seconds: float = 1.0,
+    timeout_seconds: float = 600.0,
+    poll_interval_seconds: float = 2.0,
 ) -> Optional[dict]:
     """Attempt fast binary Artifact-RFS download; return None when unavailable so caller can fall back."""
     supports = getattr(provider, "supports_artifact_download", None)
@@ -416,7 +416,8 @@ def try_artifact_download_pdf(
 
     err = start_resp.error_detail if isinstance(getattr(start_resp, "error_detail", None), dict) else {}
     err_code = str(err.get("code", ""))
-    if not start_resp.success and start_resp.status.value != "accepted":
+    start_status = str(getattr(start_resp.status, "value", start_resp.status)).lower()
+    if not start_resp.success and start_status != "accepted":
         if err_code in (
             "AGENT_SCOPE_DENIED",
             "STAGING_REGISTRY_UNAVAILABLE",
@@ -432,11 +433,12 @@ def try_artifact_download_pdf(
     deadline = time.monotonic() + float(timeout_seconds)
     while time.monotonic() < deadline:
         status_resp = provider.get_operation(rid)
-        if status_resp.status.value == "completed":
+        op_status = str(getattr(status_resp.status, "value", status_resp.status)).lower()
+        if op_status == "completed":
             if not status_resp.success:
                 raise RuntimeError(f"Artifact download failed: {status_resp.error_detail or status_resp.reason}")
             return dict(status_resp.result or {})
-        if status_resp.status.value == "unknown":
+        if op_status == "unknown":
             time.sleep(poll_interval_seconds)
             continue
         time.sleep(poll_interval_seconds)
@@ -599,6 +601,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     f"using Artifact-RFS fast download ({effective_root_id})...",
                     flush=True,
                 )
+                download_timeout = max(
+                    600.0,
+                    float(args.export_timeout),
+                    float(pdf_res.pdf_size) / 6000.0,
+                )
                 fast_res = try_artifact_download_pdf(
                     provider,
                     workspace_root=resolved["workspace_root"],
@@ -607,7 +614,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     local_root_id=effective_root_id,
                     local_relative_path=local_rel,
                     overwrite=True if is_default_root else bool(args.local_overwrite),
-                    timeout_seconds=float(args.export_timeout),
+                    timeout_seconds=download_timeout,
                 )
                 if fast_res is not None:
                     if is_default_root and args.local_out:

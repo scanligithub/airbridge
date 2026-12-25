@@ -718,16 +718,15 @@ class CapturePdfExportTests(TestCase):
                 )
             )
 
-        # Accepted -> polled -> completed
-        accepted = SimpleNamespace(
-            success=True,
-            status=SimpleNamespace(value="accepted"),
-            error_detail=None,
-            reason=None,
-        )
-        done = SimpleNamespace(
-            success=True,
-            status=SimpleNamespace(value="completed"),
+        # Accepted -> polled -> completed (using real uppercase OperationStatus values)
+        from transport.contract import OperationResponse, OperationStatus
+        rid = "11111111-1111-4111-8111-111111111111"
+        accepted = OperationResponse.accepted(rid)
+        self.assertEqual(accepted.status, OperationStatus.ACCEPTED)
+        self.assertFalse(accepted.success)
+        done = OperationResponse.completed(
+            rid,
+            True,
             result={
                 "local_root_id": "dl-exports",
                 "local_relative_path": "demo.pdf",
@@ -735,9 +734,8 @@ class CapturePdfExportTests(TestCase):
                 "sha256": "abc",
                 "elapsed_seconds": 1.2,
             },
-            error_detail=None,
-            reason=None,
         )
+        self.assertEqual(done.status, OperationStatus.COMPLETED)
         res = export_pdf_cli.try_artifact_download_pdf(
             _FakeArtifactProvider(start_resp=accepted, op_resp=done),
             workspace_root=r"E:\_airbridge_temp",
