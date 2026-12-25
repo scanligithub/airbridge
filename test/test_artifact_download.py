@@ -177,6 +177,127 @@ class ArtifactDownloadManagerTests(unittest.TestCase):
                         f"{filename}:{node.lineno} RequestTracker.complete does not accept success=",
                     )
 
+    def test_zlib_compressed_download_round_trip_and_cleanup(self) -> None:
+        import math
+        import zlib
+
+        raw = (b"%PDF-1.4\nvector schematic line draw commands\n" * 1500) + b"%%EOF\n"
+        raw_sha = hashlib.sha256(raw).hexdigest()
+        wire = zlib.compress(raw, level=6)
+        self.assertLess(len(wire), len(raw) // 5)
+        chunk_size = 4096
+        total_chunks = math.ceil(len(wire) / chunk_size)
+        target = self.root / "sch_zlib.pdf"
+        self.manager.start(
+            request_id="77777777-7777-4777-8777-777777777777",
+            local_root_id="default-downloads",
+            local_relative_path="sch_zlib.pdf",
+            target_path=str(target),
+            max_file_bytes=len(raw) + 1024,
+        )
+        self.manager.on_file_start(
+            {
+                "filesize": len(raw),
+                "wire_size": len(wire),
+                "compression": "zlib",
+                "raw_sha256": raw_sha,
+                "chunk_size": chunk_size,
+                "total_chunks": total_chunks,
+            }
+        )
+        for idx in range(total_chunks):
+            self.manager.on_file_chunk(idx, wire[idx * chunk_size : (idx + 1) * chunk_size])
+        res = self.manager.on_file_end()
+        self.assertEqual(res["size_bytes"], len(raw))
+        self.assertEqual(res["wire_bytes"], len(wire))
+        self.assertEqual(res["compression"], "zlib")
+        self.assertEqual(res["sha256"], raw_sha)
+        self.assertEqual(target.read_bytes(), raw)
+        self.assertEqual(list(self.root.glob("*.part")), [])
+
+    def test_zlib_rejects_unsupported_corrupt_and_oversized_decompression(self) -> None:
+        import zlib
+
+        # Unsupported compression rejected cleanly.
+        target = self.root / "bad_comp.pdf"
+        self.manager.start(
+            request_id="88888888-8888-4888-8888-888888888888",
+            local_root_id="default-downloads",
+            local_relative_path="bad_comp.pdf",
+            target_path=str(target),
+        )
+        with self.assertRaises(ArtifactDownloadError) as ctx:
+            self.manager.on_file_start(
+                {"filesize": 100, "wire_size": 50, "compression": "lz4", "chunk_size": 64, "total_chunks": 1}
+            )
+        self.assertEqual(ctx.exception.code, "UNSUPPORTED_COMPRESSION")
+        self.assertFalse(self.manager.has_active())
+
+        # Corrupt zlib stream fails and cleans up both temp files.
+        bad_wire = b"not-a-valid-zlib-stream"
+        self.manager.start(
+            request_id="99999999-9999-4999-8999-999999999999",
+            local_root_id="default-downloads",
+            local_relative_path="corrupt.pdf",
+            target_path=str(self.root / "corrupt.pdf"),
+        )
+        self.manager.on_file_start(
+            {"filesize": 100, "wire_size": len(bad_wire), "compression": "zlib", "chunk_size": 64, "total_chunks": 1}
+        )
+        self.manager.on_file_chunk(0, bad_wire)
+        with self.assertRaises(ArtifactDownloadError) as ctx2:
+            self.manager.on_file_end()
+        self.assertEqual(ctx2.exception.code, "ARTIFACT_DECOMPRESS_FAILED")
+        self.assertFalse((self.root / "corrupt.pdf").exists())
+        self.assertEqual(list(self.root.glob("*.part")), [])
+
+        # Zip-bomb guard: decompressed size exceeds declared max_file_bytes.
+        bomb_raw = b"A" * 100_000
+        bomb_wire = zlib.compress(bomb_raw, level=9)
+        self.assertLess(len(bomb_wire), 1024)
+        self.manager.start(
+            request_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            local_root_id="default-downloads",
+            local_relative_path="bomb.pdf",
+            target_path=str(self.root / "bomb.pdf"),
+            max_file_bytes=4096,
+        )
+        self.manager.on_file_start(
+            {"filesize": len(bomb_wire), "wire_size": len(bomb_wire), "compression": "zlib", "chunk_size": 4096, "total_chunks": 1}
+        )
+        self.manager.on_file_chunk(0, bomb_wire)
+        with self.assertRaises(ArtifactDownloadError) as ctx3:
+            self.manager.on_file_end()
+        self.assertEqual(ctx3.exception.code, "ARTIFACT_SIZE_LIMIT_EXCEEDED")
+        self.assertFalse((self.root / "bomb.pdf").exists())
+        self.assertEqual(list(self.root.glob("*.part")), [])
+
+        # Raw SHA-256 mismatch rejects and removes temp files.
+        ok_raw = b"hello zlib world" * 100
+        ok_wire = zlib.compress(ok_raw, level=6)
+        self.manager.start(
+            request_id="bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            local_root_id="default-downloads",
+            local_relative_path="badsha.pdf",
+            target_path=str(self.root / "badsha.pdf"),
+        )
+        self.manager.on_file_start(
+            {
+                "filesize": len(ok_raw),
+                "wire_size": len(ok_wire),
+                "compression": "zlib",
+                "raw_sha256": "0" * 64,
+                "chunk_size": 4096,
+                "total_chunks": 1,
+            }
+        )
+        self.manager.on_file_chunk(0, ok_wire)
+        with self.assertRaises(ArtifactDownloadError) as ctx4:
+            self.manager.on_file_end()
+        self.assertEqual(ctx4.exception.code, "ARTIFACT_SHA256_MISMATCH")
+        self.assertFalse((self.root / "badsha.pdf").exists())
+        self.assertEqual(list(self.root.glob("*.part")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

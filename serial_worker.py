@@ -1713,6 +1713,7 @@ class SerialWorker(threading.Thread):
             "workspace_id": workspace_id,
             "owner_agent_id": owner_agent_id,
             "relative_path": relative_path,
+            "accept_compression": "zlib",
         }).encode("utf-8")
         self.send_frame(FrameType.FILE_PULL_REQ, payload)
       except Exception as exc:
@@ -1743,19 +1744,19 @@ class SerialWorker(threading.Thread):
       self.send_frame(FrameType.FILE_PULL_REQ, payload)
     return {"success": True, "state": "accepted"}
 
-  def send_file_async(self, file_path: str, remote_dest_dir: str = ""):
+  def send_file_async(self, file_path: str, remote_dest_dir: str = "", compress: bool = False):
     thread = self._start_background_task(
         self._send_file_worker_managed,
-        args=(file_path, remote_dest_dir),
+        args=(file_path, remote_dest_dir, bool(compress)),
         name="AirBridgeSendFile",
     )
     if thread is None:
       return self._worker_shutting_down_result("file.send")
     return {"success": True, "state": "started"}
 
-  def _send_file_worker_managed(self, file_path: str, remote_dest_dir: str = ""):
+  def _send_file_worker_managed(self, file_path: str, remote_dest_dir: str = "", compress: bool = False):
     try:
-      self._send_file_worker(file_path, remote_dest_dir)
+      self._send_file_worker(file_path, remote_dest_dir, compress=compress)
     finally:
       self.is_sending_file = False
       if self._is_shutting_down():
@@ -1781,7 +1782,7 @@ class SerialWorker(threading.Thread):
         )
     return False
 
-  def _send_file_worker(self, file_path: str, remote_dest_dir: str = ""):
+  def _send_file_worker(self, file_path: str, remote_dest_dir: str = "", compress: bool = False):
     self._ensure_shutdown_state()
     with self._shutdown_condition:
       if self.shutting_down:
@@ -1796,21 +1797,81 @@ class SerialWorker(threading.Thread):
     filename = os.path.basename(file_path)
     filesize = os.path.getsize(file_path)
     chunk_size = 4096  # 方案2：固定 4KB 高抗干扰分片
-    total_chunks = math.ceil(filesize / chunk_size) if filesize > 0 else 1
+    wire_size = filesize
+    compression = ""
+    raw_sha256: Optional[str] = None
+    stream_obj = None
 
-    self.sig.sig_rx_log.emit(
-        "INFO",
-        f"启动大文件传输 [流水线模式]: {filename} ({filesize/1024/1024:.2f} MB, 共"
-        f" {total_chunks} 包, 单包 4KB, 窗口深度 {self.sliding_window_size})...",
-    )
+    if compress and filesize >= 16 * 1024:
+      import hashlib
+      import tempfile
+      import zlib
 
-    meta = json.dumps({
+      try:
+        comp = zlib.compressobj(level=6)
+        digest = hashlib.sha256()
+        spooled = tempfile.SpooledTemporaryFile(max_size=16 * 1024 * 1024)
+        z_size = 0
+        with open(file_path, "rb") as raw_fp:
+          while True:
+            block = raw_fp.read(65536)
+            if not block:
+              break
+            digest.update(block)
+            out = comp.compress(block)
+            if out:
+              spooled.write(out)
+              z_size += len(out)
+          tail = comp.flush()
+          if tail:
+            spooled.write(tail)
+            z_size += len(tail)
+        if z_size > 0 and z_size < int(filesize * 0.95):
+          spooled.seek(0)
+          stream_obj = spooled
+          wire_size = z_size
+          compression = "zlib"
+          raw_sha256 = digest.hexdigest()
+        else:
+          spooled.close()
+      except Exception as exc:
+        self.sig.sig_rx_log.emit("WARN", f"zlib 压缩跳过，回退原始流: {exc}")
+        if stream_obj is not None:
+          try:
+            stream_obj.close()
+          except OSError:
+            pass
+          stream_obj = None
+
+    total_chunks = math.ceil(wire_size / chunk_size) if wire_size > 0 else 1
+
+    if compression == "zlib":
+      ratio = (wire_size / filesize * 100.0) if filesize > 0 else 100.0
+      self.sig.sig_rx_log.emit(
+          "INFO",
+          f"启动大文件传输 [zlib 流水线模式]: {filename} (原始 {filesize/1024/1024:.2f} MB -> "
+          f"压缩 {wire_size/1024/1024:.2f} MB [{ratio:.1f}%], 共 {total_chunks} 包, "
+          f"单包 4KB, 窗口深度 {self.sliding_window_size})...",
+      )
+    else:
+      self.sig.sig_rx_log.emit(
+          "INFO",
+          f"启动大文件传输 [流水线模式]: {filename} ({filesize/1024/1024:.2f} MB, 共"
+          f" {total_chunks} 包, 单包 4KB, 窗口深度 {self.sliding_window_size})...",
+      )
+
+    meta_dict: Dict[str, Any] = {
         "filename": filename,
         "filesize": filesize,
         "chunk_size": chunk_size,
         "total_chunks": total_chunks,
         "dest_dir": remote_dest_dir,
-    }).encode("utf-8")
+    }
+    if compression == "zlib":
+      meta_dict["compression"] = "zlib"
+      meta_dict["wire_size"] = wire_size
+      meta_dict["raw_sha256"] = raw_sha256
+    meta = json.dumps(meta_dict).encode("utf-8")
 
     handshake_ok = False
     for _ in range(3):
@@ -1822,6 +1883,11 @@ class SerialWorker(threading.Thread):
         break
 
     if not handshake_ok:
+      if stream_obj is not None:
+        try:
+          stream_obj.close()
+        except OSError:
+          pass
       self.sig.sig_rx_log.emit(
           "ERROR", "【超时熔断】对端未响应传输握手，传输已终止！"
       )
@@ -1841,7 +1907,10 @@ class SerialWorker(threading.Thread):
     chunk_timeout = 2.5      # 单分片物理重传超时 (仅计算真实出厂后的耗时，彻底排除队列排队延时)
     max_chunk_retries = 5    # 单分片最大重试次数
 
-    with open(file_path, "rb") as f:
+    from contextlib import nullcontext
+    ctx = nullcontext(stream_obj) if stream_obj is not None else open(file_path, "rb")
+    try:
+     with ctx as f:
       next_seq = 0
       while len(self.acked_chunks) < total_chunks:
         if self.file_transfer_abort:
@@ -1909,17 +1978,23 @@ class SerialWorker(threading.Thread):
           if need_wait and not self.file_transfer_abort:
             self.window_cv.wait(timeout=0.03)  # 30ms 细粒度轮转兼顾 ACK 唤醒与超时扫描
 
-    self.send_frame(FrameType.FILE_END, filename.encode("utf-8"))
-    if self._wait_for_ack(b"END_ACK", timeout=3.0, max_retries=2):
-      self.sig.sig_rx_log.emit(
-          "SUCCESS", f"大文件 [{filename}] 双端校验通过，全量安全落盘！"
-      )
-      self.sig.sig_file_done.emit(filename)
-    else:
-      self.sig.sig_rx_log.emit(
-          "WARN", f"文件 [{filename}] 已传完，落盘确认超时。"
-      )
-      self.sig.sig_file_aborted.emit("落盘确认超时")
+     self.send_frame(FrameType.FILE_END, filename.encode("utf-8"))
+     if self._wait_for_ack(b"END_ACK", timeout=3.0, max_retries=2):
+       self.sig.sig_rx_log.emit(
+           "SUCCESS", f"大文件 [{filename}] 双端校验通过，全量安全落盘！"
+       )
+       self.sig.sig_file_done.emit(filename)
+     else:
+       self.sig.sig_rx_log.emit(
+           "WARN", f"文件 [{filename}] 已传完，落盘确认超时。"
+       )
+       self.sig.sig_file_aborted.emit("落盘确认超时")
+    finally:
+      if stream_obj is not None:
+        try:
+          stream_obj.close()
+        except OSError:
+          pass
     self.is_sending_file = False
 
   def run(self):
@@ -2200,7 +2275,8 @@ class SerialWorker(threading.Thread):
               if not os.path.isfile(candidate_real):
                 raise RFSException("NOT_FOUND", "workspace file does not exist")
               target_path = candidate_real
-            result = self.send_file_async(target_path)
+            accept_zlib = p_data.get("accept_compression") == "zlib"
+            result = self.send_file_async(target_path, compress=accept_zlib)
             if not isinstance(result, dict) or not result.get("success"):
               self.send_frame(FrameType.FILE_ABORT, b"WORKER_SHUTTING_DOWN")
           except RFSException as exc:
@@ -2212,7 +2288,8 @@ class SerialWorker(threading.Thread):
               "INFO", f"对端请求拉取本地文件: {target_path}，正在准备推流..."
           )
           if os.path.exists(target_path):
-            result = self.send_file_async(target_path)
+            accept_zlib = p_data.get("accept_compression") == "zlib"
+            result = self.send_file_async(target_path, compress=accept_zlib)
             if not isinstance(result, dict) or not result.get("success"):
               self.send_frame(FrameType.FILE_ABORT, b"WORKER_SHUTTING_DOWN")
           else:

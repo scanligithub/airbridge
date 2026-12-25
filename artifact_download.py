@@ -13,6 +13,7 @@ import hashlib
 import os
 import threading
 import time
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Optional, Set
@@ -57,11 +58,15 @@ class _ActiveDownload:
     local_relative_path: str
     target_path: str
     temp_path: str
+    decompress_temp_path: Optional[str] = None
     expected_sha256: Optional[str] = None
+    raw_sha256: Optional[str] = None
     max_file_bytes: Optional[int] = None
     overwrite: bool = False
     file_handle: Any = None
     filesize: int = 0
+    wire_size: int = 0
+    compression: str = ""
     chunk_size: int = 4096
     total_chunks: int = 0
     received_set: Set[int] = field(default_factory=set)
@@ -117,6 +122,9 @@ class ArtifactDownloadManager:
         temp_path = os.path.join(
             target_dir, f".airbridge_artifact_{request_id}.part"
         )
+        decompress_temp_path = os.path.join(
+            target_dir, f".airbridge_artifact_{request_id}.raw.part"
+        )
 
         with self._lock:
             if self._active is not None:
@@ -136,6 +144,7 @@ class ArtifactDownloadManager:
                 local_relative_path=local_relative_path,
                 target_path=target_path,
                 temp_path=temp_path,
+                decompress_temp_path=decompress_temp_path,
                 expected_sha256=normalized_sha,
                 max_file_bytes=max_file_bytes,
                 overwrite=bool(overwrite),
@@ -152,12 +161,34 @@ class ArtifactDownloadManager:
             filesize = int(meta.get("filesize", 0) or 0)
             chunk_size = int(meta.get("chunk_size", 4096) or 4096)
             total_chunks = int(meta.get("total_chunks", 0) or 0)
-            if filesize < 0 or chunk_size <= 0 or total_chunks < 0:
+            compression = str(meta.get("compression") or "").strip().lower()
+            if compression not in ("", "zlib"):
+                self._cleanup_locked(session)
+                raise ArtifactDownloadError(
+                    "UNSUPPORTED_COMPRESSION",
+                    f"unsupported artifact compression: {compression!r}",
+                )
+            wire_size = int(meta.get("wire_size", filesize) or 0) if compression == "zlib" else filesize
+            raw_sha256 = meta.get("raw_sha256")
+            if raw_sha256 is not None:
+                if (
+                    not isinstance(raw_sha256, str)
+                    or len(raw_sha256) != 64
+                    or any(ch not in "0123456789abcdefABCDEF" for ch in raw_sha256)
+                ):
+                    self._cleanup_locked(session)
+                    raise ArtifactDownloadError(
+                        "INVALID_TRANSFER_METADATA", "FILE_START raw_sha256 is invalid"
+                    )
+                raw_sha256 = raw_sha256.lower()
+            if filesize < 0 or wire_size < 0 or chunk_size <= 0 or total_chunks < 0:
                 self._cleanup_locked(session)
                 raise ArtifactDownloadError(
                     "INVALID_TRANSFER_METADATA", "FILE_START metadata is invalid"
                 )
-            if session.max_file_bytes is not None and filesize > session.max_file_bytes:
+            if session.max_file_bytes is not None and (
+                filesize > session.max_file_bytes or wire_size > session.max_file_bytes
+            ):
                 self._cleanup_locked(session)
                 raise ArtifactDownloadError(
                     "ARTIFACT_SIZE_LIMIT_EXCEEDED",
@@ -176,6 +207,9 @@ class ArtifactDownloadManager:
                     "STAGING_WRITE_FAILED", f"cannot open staging temp file: {exc}"
                 ) from exc
             session.filesize = filesize
+            session.wire_size = wire_size
+            session.compression = compression
+            session.raw_sha256 = raw_sha256
             session.chunk_size = chunk_size
             session.total_chunks = total_chunks
             session.received_set.clear()
@@ -184,6 +218,8 @@ class ArtifactDownloadManager:
             return {
                 "request_id": session.request_id,
                 "filesize": filesize,
+                "wire_size": wire_size,
+                "compression": compression,
                 "total_chunks": total_chunks,
             }
 
@@ -228,7 +264,7 @@ class ArtifactDownloadManager:
             }
 
     def on_file_end(self) -> Dict[str, Any]:
-        """Finalize temp file, verify size & SHA-256, and atomically move into place."""
+        """Finalize temp file, verify size & SHA-256, decompress if zlib, and atomically move into place."""
         with self._lock:
             session = self._active
             if session is None or session.file_handle is None:
@@ -241,45 +277,132 @@ class ArtifactDownloadManager:
         temp_path = session.temp_path
         target_path = session.target_path
         try:
-            if session.filesize > 0:
-                session.file_handle.truncate(session.filesize)
+            expected_wire = session.wire_size if session.compression == "zlib" else session.filesize
+            if expected_wire > 0:
+                session.file_handle.truncate(expected_wire)
             else:
                 session.file_handle.truncate(0)
             session.file_handle.flush()
             session.file_handle.close()
             session.file_handle = None
 
-            actual_size = os.path.getsize(temp_path)
-            if session.filesize > 0 and actual_size != session.filesize:
+            actual_wire = os.path.getsize(temp_path)
+            if expected_wire > 0 and actual_wire != expected_wire:
                 raise ArtifactDownloadError(
                     "ARTIFACT_SIZE_MISMATCH",
-                    f"expected {session.filesize} bytes, received {actual_size}",
+                    f"expected {expected_wire} wire bytes, received {actual_wire}",
                 )
-            if session.max_file_bytes is not None and actual_size > session.max_file_bytes:
-                raise ArtifactDownloadError(
-                    "ARTIFACT_SIZE_LIMIT_EXCEEDED",
-                    f"received size {actual_size} exceeds limit {session.max_file_bytes}",
-                )
-            actual_sha256 = _sha256_file(temp_path)
-            if session.expected_sha256 and actual_size >= 0 and actual_sha256 != session.expected_sha256:
+
+            if session.compression == "zlib":
+                out_path = session.decompress_temp_path or (temp_path + ".raw")
+                max_bytes = session.max_file_bytes
+                decomp = zlib.decompressobj()
+                digest = hashlib.sha256()
+                actual_size = 0
+                try:
+                    with open(temp_path, "rb") as src, open(out_path, "wb") as dst:
+                        while True:
+                            block = src.read(65536)
+                            if not block:
+                                break
+                            remaining_limit = (
+                                (max_bytes - actual_size + 1)
+                                if max_bytes is not None
+                                else (session.filesize - actual_size + 1 if session.filesize > 0 else 0)
+                            )
+                            chunk = decomp.decompress(block, remaining_limit)
+                            if chunk:
+                                actual_size += len(chunk)
+                                if max_bytes is not None and actual_size > max_bytes:
+                                    raise ArtifactDownloadError(
+                                        "ARTIFACT_SIZE_LIMIT_EXCEEDED",
+                                        f"decompressed size exceeds limit {max_bytes}",
+                                    )
+                                if session.filesize > 0 and actual_size > session.filesize:
+                                    raise ArtifactDownloadError(
+                                        "ARTIFACT_SIZE_MISMATCH",
+                                        f"decompressed size exceeds expected {session.filesize} bytes",
+                                    )
+                                digest.update(chunk)
+                                dst.write(chunk)
+                            if decomp.unconsumed_tail:
+                                raise ArtifactDownloadError(
+                                    "ARTIFACT_SIZE_LIMIT_EXCEEDED"
+                                    if max_bytes is not None and actual_size >= max_bytes
+                                    else "ARTIFACT_SIZE_MISMATCH",
+                                    "decompressed stream exceeded declared size limit",
+                                )
+                        tail = decomp.flush()
+                        if tail:
+                            actual_size += len(tail)
+                            if max_bytes is not None and actual_size > max_bytes:
+                                raise ArtifactDownloadError(
+                                    "ARTIFACT_SIZE_LIMIT_EXCEEDED",
+                                    f"decompressed size exceeds limit {max_bytes}",
+                                )
+                            digest.update(tail)
+                            dst.write(tail)
+                except zlib.error as exc:
+                    raise ArtifactDownloadError(
+                        "ARTIFACT_DECOMPRESS_FAILED",
+                        f"zlib decompression failed: {exc}",
+                    ) from exc
+                if not decomp.eof or decomp.unused_data:
+                    raise ArtifactDownloadError(
+                        "ARTIFACT_DECOMPRESS_FAILED",
+                        "zlib stream is truncated or contains trailing data",
+                    )
+                if session.filesize > 0 and actual_size != session.filesize:
+                    raise ArtifactDownloadError(
+                        "ARTIFACT_SIZE_MISMATCH",
+                        f"expected {session.filesize} decompressed bytes, got {actual_size}",
+                    )
+                actual_sha256 = digest.hexdigest()
+                finalize_src = out_path
+            else:
+                actual_size = actual_wire
+                if session.max_file_bytes is not None and actual_size > session.max_file_bytes:
+                    raise ArtifactDownloadError(
+                        "ARTIFACT_SIZE_LIMIT_EXCEEDED",
+                        f"received size {actual_size} exceeds limit {session.max_file_bytes}",
+                    )
+                actual_sha256 = _sha256_file(temp_path)
+                finalize_src = temp_path
+
+            if session.expected_sha256 and actual_sha256 != session.expected_sha256:
                 raise ArtifactDownloadError(
                     "ARTIFACT_SHA256_MISMATCH",
                     f"expected sha256 {session.expected_sha256}, got {actual_sha256}",
+                )
+            if session.raw_sha256 and actual_sha256 != session.raw_sha256:
+                raise ArtifactDownloadError(
+                    "ARTIFACT_SHA256_MISMATCH",
+                    f"expected raw sha256 {session.raw_sha256}, got {actual_sha256}",
                 )
             if not session.overwrite and os.path.exists(target_path):
                 raise ArtifactDownloadError(
                     "FILE_EXISTS",
                     "destination file appeared before finalization",
                 )
-            os.replace(temp_path, target_path)
-            return {
+            os.replace(finalize_src, target_path)
+            if finalize_src != temp_path:
+                try:
+                    if os.path.exists(temp_path):
+                        os.remove(temp_path)
+                except OSError:
+                    pass
+            result = {
                 "request_id": request_id,
                 "local_root_id": session.local_root_id,
                 "local_relative_path": session.local_relative_path,
                 "size_bytes": actual_size,
+                "wire_bytes": actual_wire,
                 "sha256": actual_sha256,
                 "elapsed_seconds": round(max(0.0, time.monotonic() - session.started_at), 3),
             }
+            if session.compression:
+                result["compression"] = session.compression
+            return result
         except Exception:
             self._close_and_remove(session)
             raise
@@ -307,8 +430,11 @@ class ArtifactDownloadManager:
             except OSError:
                 pass
             session.file_handle = None
-        try:
-            if os.path.exists(session.temp_path):
-                os.remove(session.temp_path)
-        except OSError:
-            pass
+        for path in (session.temp_path, session.decompress_temp_path):
+            if not path:
+                continue
+            try:
+                if os.path.exists(path):
+                    os.remove(path)
+            except OSError:
+                pass
