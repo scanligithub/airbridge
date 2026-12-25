@@ -636,6 +636,38 @@ class CapturePdfExportTests(TestCase):
         ])
         self.assertEqual(export_pdf_cli.resolve_defaults(args_no_local)["pdf_name"], "yt9218m_official_sch.pdf")
 
+    def test_resolve_airbridge_exe_reads_mcp_config(self):
+        import json
+        import export_pdf_cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            fake_exe = home / "AirBridge.exe"
+            fake_exe.write_bytes(b"MZ")
+            opencode_cfg = home / ".config" / "opencode" / "opencode.json"
+            opencode_cfg.parent.mkdir(parents=True)
+            opencode_cfg.write_text(
+                json.dumps({
+                    "mcp": {
+                        "servers": {
+                            "airbridge-opencode": {
+                                "type": "local",
+                                "command": [str(fake_exe), "mcp", "stdio"],
+                            }
+                        }
+                    }
+                }),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                export_pdf_cli.resolve_airbridge_exe(None, "opencode", home=home),
+                str(fake_exe),
+            )
+            self.assertEqual(
+                export_pdf_cli.resolve_airbridge_exe("C:\\custom\\AirBridge.exe", "opencode", home=home),
+                "C:\\custom\\AirBridge.exe",
+            )
+
 
 if __name__ == "__main__":
     main()

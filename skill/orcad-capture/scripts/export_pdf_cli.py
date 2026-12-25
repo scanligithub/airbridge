@@ -13,6 +13,7 @@ Example:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import time
@@ -54,6 +55,77 @@ DEFAULT_AIRBRIDGE_EXE = (
 )
 
 
+def _exe_from_mcp_config(agent_id: str, home: Optional[Path] = None) -> Optional[str]:
+    """Read the AirBridge.exe path from the current user's MCP client config (no secrets)."""
+    base_home = home or Path.home()
+    normalized = (agent_id or "").strip().lower()
+    if normalized == "opencode":
+        candidates = (
+            base_home / ".config" / "opencode" / "opencode.json",
+            base_home / ".config" / "opencode" / "opencode.jsonc",
+        )
+        container_keys = ("mcp", "servers")
+        entry_name = f"airbridge-{normalized}"
+    elif normalized == "antigravity":
+        candidates = (base_home / ".gemini" / "config" / "mcp_config.json",)
+        container_keys = ("mcpServers",)
+        entry_name = f"airbridge-{normalized}"
+    else:
+        return None
+
+    for cfg_path in candidates:
+        if not cfg_path.is_file():
+            continue
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        node = data
+        for key in container_keys:
+            if not isinstance(node, dict):
+                node = None
+                break
+            node = node.get(key)
+        if not isinstance(node, dict):
+            continue
+        entry = node.get(entry_name)
+        if not isinstance(entry, dict):
+            continue
+        cmd = entry.get("command")
+        exe: Optional[str] = None
+        if isinstance(cmd, list) and cmd and isinstance(cmd[0], str):
+            exe = cmd[0]
+        elif isinstance(cmd, str):
+            exe = cmd
+        if exe and Path(exe).is_file():
+            return exe
+    return None
+
+
+def resolve_airbridge_exe(
+    explicit_path: Optional[str],
+    agent_id: str,
+    *,
+    home: Optional[Path] = None,
+) -> str:
+    """Resolve Host-A AirBridge.exe without hardcoding a single commit directory."""
+    if explicit_path and explicit_path.strip():
+        return explicit_path.strip()
+    env_path = os.environ.get("AIRBRIDGE_EXE_PATH", "").strip()
+    if env_path:
+        return env_path
+    discovered = _exe_from_mcp_config(agent_id, home=home)
+    if discovered:
+        return discovered
+    # Try the other known local MCP client config as a convenience fallback.
+    for other_agent in ("opencode", "antigravity"):
+        if other_agent != (agent_id or "").strip().lower():
+            discovered = _exe_from_mcp_config(other_agent, home=home)
+            if discovered:
+                return discovered
+    return DEFAULT_AIRBRIDGE_EXE
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Export a Host-B OrCAD Capture OPJ to PDF (open-source Ghostscript) and optionally pull it to Host A."
@@ -86,8 +158,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--airbridge-exe",
-        default=os.environ.get("AIRBRIDGE_EXE_PATH", DEFAULT_AIRBRIDGE_EXE),
-        help="Host-A AirBridge.exe path (or set AIRBRIDGE_EXE_PATH)",
+        default=None,
+        help="Host-A AirBridge.exe path (defaults to AIRBRIDGE_EXE_PATH or current user's MCP config)",
     )
     parser.add_argument(
         "--agent-id",
@@ -316,8 +388,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     manifest_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = manifest_dir / f"capture_pdf_{uuid.uuid4().hex[:8]}.json"
 
+    airbridge_exe = resolve_airbridge_exe(args.airbridge_exe, args.agent_id)
     provider = AirBridgeProvider(
-        executable_path=args.airbridge_exe,
+        executable_path=airbridge_exe,
         agent_id=args.agent_id,
         timeout_seconds=120.0,
     )
