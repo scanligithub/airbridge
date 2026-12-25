@@ -56,11 +56,11 @@ Choose the narrowest safe tool family (full parameter & Scope matrix: [reference
 
 | Profile | Scopes | Intended Use |
 | --- | --- | --- |
-| **基础只读 (6)** | `runtime.read`, `eda.versions.read`, `request.read`, `fs.roots.read`, `fs.workspace.open`, `fs.read` | Default for `Provision`; read-only inspection & `ro` Workspace |
-| **Workspace 读写 (9)** | Above + `fs.write`, `fs.move`, `fs.delete` | Full controlled file management inside Agent-owned `rw` Workspaces |
-| **Shell + EDA 执行 (11)** | Above + `shell.execute`, `eda.execute` | Remote Shell tasks (and legacy EDA only if server flag enabled) |
+| **Shell + EDA 执行 (11)** | `runtime.read`, `eda.versions.read`, `request.read`, `fs.roots.read`, `fs.workspace.open`, `fs.read`, `fs.write`, `fs.move`, `fs.delete`, `shell.execute`, `eda.execute` | **Default for `Provision`**; auto-enables Gateway & Agent (legacy `eda.execute` still gated by server/Gateway env flags) |
+| **Workspace 读写 (9)** | Above without `shell.execute` / `eda.execute` | Legacy profile (CLI `update-scopes` only) |
+| **基础只读 (6)** | `runtime.read`, `eda.versions.read`, `request.read`, `fs.roots.read`, `fs.workspace.open`, `fs.read` | Legacy profile; upgradeable in place from `01 · Agent 接入与凭据` |
 
-Scope updates in the Host A GUI take effect immediately on the next request—no MCP STDIO restart is required.
+In-place Scope upgrades take effect immediately on the next request—no MCP STDIO restart is required.
 
 ## Legacy Reference
 

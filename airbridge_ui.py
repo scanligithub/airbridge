@@ -500,6 +500,11 @@ GATEWAY_SCOPE_PROFILES = (
     ),
 )
 
+_GATEWAY_FULL_PROFILE_NAME = "Shell + EDA 执行"
+_GATEWAY_FULL_SCOPES = _GATEWAY_READ_SCOPES + (
+    "fs.write", "fs.move", "fs.delete", "shell.execute", "eda.execute"
+)
+
 _GATEWAY_AGENT_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]{1,63}$")
 
 
@@ -993,14 +998,24 @@ class AirBridgeMainWindow(QMainWindow):
     self.lbl_gateway_token_summary.setWordWrap(True)
     self.lbl_gateway_token_summary.setMinimumWidth(0)
     credential_actions.addWidget(self.lbl_gateway_token_summary, stretch=1)
-    self.btn_gateway_provision = QPushButton("Provision（基础只读）")
+    self.btn_gateway_provision = QPushButton("Provision（Shell + EDA 执行）")
+    self.btn_gateway_upgrade_scopes = QPushButton("升级为 Shell + EDA 执行")
+    self.btn_gateway_upgrade_scopes.setVisible(False)
     self.btn_gateway_revoke = QPushButton("Revoke 全部凭据")
     credential_actions.addWidget(self.btn_gateway_provision)
+    credential_actions.addWidget(self.btn_gateway_upgrade_scopes)
     credential_actions.addWidget(self.btn_gateway_revoke)
     credential_layout.addLayout(credential_actions)
+    self.lbl_gateway_authorization_status = QLabel("")
+    self.lbl_gateway_authorization_status.setWordWrap(True)
+    self.lbl_gateway_authorization_status.setMinimumWidth(0)
+    credential_layout.addWidget(self.lbl_gateway_authorization_status)
     self.lbl_gateway_credential_note = QLabel(
-        "Provision 创建当前 Agent 的 90 天凭据并写入 Windows Credential Manager；"
-        "不会显示 Secret。Revoke 会先关闭该 Agent 的持久化策略，再撤销服务端凭据并清理本机条目。"
+        "Provision 创建当前 Agent 的 90 天凭据（Shell + EDA 执行，11 项 Scope）并写入 "
+        "Windows Credential Manager（不显示 Secret）；成功后自动开启本机 Gateway 与该 Agent "
+        "并同步已安装 Adapter。其中 eda.execute 仍受 AIRBRIDGE_ALLOW_EDA_EXECUTE / "
+        "AIRBRIDGE_ENABLE_EDA_EXECUTE 环境变量双开关约束（默认关闭），Shell 与 Workspace 可直接生效。"
+        "Revoke 会先关闭策略并禁用 Adapter，再撤销服务端凭据并清理本机条目。"
     )
     self.lbl_gateway_credential_note.setWordWrap(True)
     self.lbl_gateway_credential_note.setMinimumWidth(0)
@@ -1010,71 +1025,8 @@ class AirBridgeMainWindow(QMainWindow):
     self.gateway_scroll = credential_scroll
     self.gateway_sections_splitter.addWidget(self.gateway_credential_group)
 
-    # 02 · Scope profiles update the selected existing token in place.
-    self.gateway_authorization_group = QGroupBox("02 · Scope 权限管理")
-    authorization_body = QWidget()
-    authorization_layout = QVBoxLayout(authorization_body)
-    authorization_layout.setContentsMargins(2, 2, 2, 2)
-    token_row = QHBoxLayout()
-    token_row.addWidget(QLabel("活动 Token:"))
-    self.lbl_gateway_scope_token_single = QLabel("无活动 Token")
-    self.lbl_gateway_scope_token_single.setWordWrap(True)
-    self.lbl_gateway_scope_token_single.setMinimumWidth(0)
-    self.lbl_gateway_scope_token_single.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-    token_row.addWidget(self.lbl_gateway_scope_token_single, stretch=1)
-    self.cmb_gateway_scope_token = QComboBox()
-    self.cmb_gateway_scope_token.setMinimumContentsLength(20)
-    self.cmb_gateway_scope_token.setSizeAdjustPolicy(
-        QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
-    )
-    self.cmb_gateway_scope_token.setVisible(False)
-    token_row.addWidget(self.cmb_gateway_scope_token, stretch=1)
-    self.btn_gateway_authorization_refresh = QPushButton("刷新 Token")
-    token_row.addWidget(self.btn_gateway_authorization_refresh)
-    authorization_layout.addLayout(token_row)
-
-    profile_row = QHBoxLayout()
-    profile_row.addWidget(QLabel("授权档位:"))
-    self.cmb_gateway_scope_profile = QComboBox()
-    self.cmb_gateway_scope_profile.addItem("选择目标档位…", "__current__")
-    for display_name, profile_id, _scopes in GATEWAY_SCOPE_PROFILES:
-      self.cmb_gateway_scope_profile.addItem(display_name, profile_id)
-    profile_row.addWidget(self.cmb_gateway_scope_profile, stretch=1)
-    self.btn_gateway_apply_scope_profile = QPushButton("应用授权")
-    profile_row.addWidget(self.btn_gateway_apply_scope_profile)
-    authorization_layout.addLayout(profile_row)
-
-    self.lbl_gateway_current_scopes = QLabel("当前生效 Scopes：尚未读取")
-    self.lbl_gateway_current_scopes.setWordWrap(True)
-    self.lbl_gateway_current_scopes.setMinimumWidth(0)
-    self.lbl_gateway_current_scopes.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-    authorization_layout.addWidget(self.lbl_gateway_current_scopes)
-    self.lbl_gateway_scope_preview = QLabel("权限差异：请选择活动 Token 和目标档位")
-    self.lbl_gateway_scope_preview.setWordWrap(True)
-    self.lbl_gateway_scope_preview.setMinimumWidth(0)
-    self.lbl_gateway_scope_preview.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-    authorization_layout.addWidget(self.lbl_gateway_scope_preview)
-    self.lbl_gateway_authorization_status = QLabel("Token Scope 更新原地生效；无需重启 MCP STDIO。")
-    self.lbl_gateway_authorization_status.setWordWrap(True)
-    self.lbl_gateway_authorization_status.setMinimumWidth(0)
-    authorization_layout.addWidget(self.lbl_gateway_authorization_status)
-    authorization_note = QLabel(
-        "基础只读包含 fs.workspace.open（允许 Workspace 会话打开/关闭），并非零生命周期操作。"
-        "不授予 api.admin、通配符或 fs.delete_recursive；eda.execute 仍受 "
-        "AIRBRIDGE_ENABLE_EDA_EXECUTE 服务端开关约束。下一次 HTTP 请求即时采用新 Scope。"
-    )
-    authorization_note.setWordWrap(True)
-    authorization_note.setMinimumWidth(0)
-    authorization_note.setStyleSheet("color: #A8A8A8;")
-    authorization_layout.addWidget(authorization_note)
-    authorization_layout.addStretch()
-    self.gateway_authorization_scroll = _wrap_gateway_group(
-        self.gateway_authorization_group, authorization_body
-    )
-    self.gateway_sections_splitter.addWidget(self.gateway_authorization_group)
-
-    # 03 · Built-in adapters are available only for the two implemented clients.
-    self.gateway_client_group = QGroupBox("03 · MCP 客户端接入")
+    # 02 · Built-in adapters are available only for the two implemented clients.
+    self.gateway_client_group = QGroupBox("02 · MCP 客户端接入")
     client_body = QWidget()
     client_layout = QVBoxLayout(client_body)
     client_layout.setContentsMargins(2, 2, 2, 2)
@@ -1174,8 +1126,7 @@ class AirBridgeMainWindow(QMainWindow):
     gateway_tab_shell_layout.addWidget(self.lbl_gateway_policy_status)
     self.gateway_sections_splitter.setStretchFactor(0, 1)
     self.gateway_sections_splitter.setStretchFactor(1, 2)
-    self.gateway_sections_splitter.setStretchFactor(2, 2)
-    self.gateway_sections_splitter.setSizes([145, 220, 180])
+    self.gateway_sections_splitter.setSizes([190, 260])
 
     # Compatibility aliases for existing in-module callers/tests; these point
     # at the current selected-Agent controls, not separate hard-coded agents.
@@ -1242,11 +1193,8 @@ class AirBridgeMainWindow(QMainWindow):
     self.btn_gateway_copy_toml.clicked.connect(lambda: self._copy_manual_stdio_snippet("toml"))
     self.btn_gateway_copy_cli.clicked.connect(lambda: self._copy_manual_stdio_snippet("cli"))
     self.btn_gateway_ai_prompt.clicked.connect(self._show_gateway_ai_prompt_dialog)
-    self.cmb_gateway_scope_token.currentIndexChanged.connect(self._on_gateway_scope_token_changed)
-    self.cmb_gateway_scope_profile.currentIndexChanged.connect(self._on_gateway_scope_profile_changed)
-    self.btn_gateway_authorization_refresh.clicked.connect(self.refresh_gateway_authorization_controls)
-    self.btn_gateway_apply_scope_profile.clicked.connect(self.apply_gateway_scope_profile)
     self.btn_gateway_provision.clicked.connect(lambda: self.provision_gateway_agent(self._selected_gateway_agent_id()))
+    self.btn_gateway_upgrade_scopes.clicked.connect(lambda: self.upgrade_gateway_agent_scopes(self._selected_gateway_agent_id()))
     self.btn_gateway_revoke.clicked.connect(lambda: self.revoke_gateway_agent(self._selected_gateway_agent_id()))
     self.btn_gateway_antigravity_install.clicked.connect(lambda: self.install_gateway_adapter("antigravity"))
     self.btn_gateway_antigravity_remove.clicked.connect(lambda: self.remove_gateway_adapter("antigravity"))
@@ -1402,31 +1350,35 @@ class AirBridgeMainWindow(QMainWindow):
         and isinstance(item.get("scopes"), (list, tuple))
     ]
 
+  @staticmethod
+  def _gateway_token_profile_label(scopes) -> str:
+    scope_set = set(scopes or [])
+    for display_name, _profile_id, profile_scopes in GATEWAY_SCOPE_PROFILES:
+      if scope_set == set(profile_scopes):
+        return f"{display_name}（{len(scope_set)} 项）"
+    return f"自定义权限（{len(scope_set)} 项）"
+
+  @staticmethod
+  def _gateway_token_needs_upgrade(token: dict) -> bool:
+    return not set(_GATEWAY_FULL_SCOPES).issubset(set(token.get("scopes") or []))
+
   def _gateway_selected_token(self):
-    token_id = self.cmb_gateway_scope_token.currentData()
-    if not isinstance(token_id, str) or not re.fullmatch(r"[0-9a-f]{32}", token_id):
-      return None
     agent_id = self._selected_gateway_agent_id()
     if not agent_id or self.gateway_security_store is None:
       return None
     try:
-      return next(
-          (
-              item for item in self._gateway_active_tokens(agent_id)
-              if item.get("token_id") == token_id
-          ),
-          None,
-      )
+      active_tokens = self._gateway_active_tokens(agent_id)
     except Exception:
       return None
+    if not active_tokens:
+      return None
+    active_tokens.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
+    return active_tokens[0]
 
   def _refresh_selected_agent_controls(self):
     agent_id = self._selected_gateway_agent_id()
     self.gateway_credential_group.setTitle(
         f"01 · Agent 接入与凭据 — {agent_id or '无效 Agent ID'}"
-    )
-    self.gateway_authorization_group.setTitle(
-        f"02 · Scope 权限管理 — {agent_id or '无效 Agent ID'}"
     )
     self.chk_gateway_agent_enabled.blockSignals(True)
     self.chk_gateway_agent_enabled.setChecked(
@@ -1435,8 +1387,9 @@ class AirBridgeMainWindow(QMainWindow):
     self.chk_gateway_agent_enabled.blockSignals(False)
     self.chk_gateway_agent_enabled.setEnabled(bool(agent_id))
     self.btn_gateway_provision.setEnabled(False)
+    self.btn_gateway_upgrade_scopes.setVisible(False)
+    self.btn_gateway_upgrade_scopes.setEnabled(False)
     self.btn_gateway_revoke.setEnabled(False)
-    self.btn_gateway_apply_scope_profile.setEnabled(False)
 
     if not agent_id:
       self.lbl_gateway_agent_credential.setText("Agent ID 无效；凭据管理已 fail-closed。")
@@ -1444,15 +1397,12 @@ class AirBridgeMainWindow(QMainWindow):
       self.lbl_gateway_authorization_status.setText(
           "Agent ID 无效：必须为 2–64 位小写字母、数字、点、下划线或连字符。"
       )
-      self.lbl_gateway_current_scopes.setText("当前生效 Scopes：不可用")
-      self.lbl_gateway_scope_preview.setText("权限差异：Agent ID 无效")
       self._refresh_gateway_client_panel()
       self._update_gateway_dirty_state()
       return
 
     self._update_gateway_dirty_state()
     self._refresh_gateway_credential_status(agent_id)
-    self.refresh_gateway_authorization_controls()
     self._refresh_gateway_client_panel()
 
   def _refresh_gateway_credential_status(self, agent_id: str):
@@ -1461,6 +1411,7 @@ class AirBridgeMainWindow(QMainWindow):
     vault_present = self._gateway_agent_credential_present(agent_id)
     try:
       active_tokens = self._gateway_active_tokens(agent_id)
+      active_tokens.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
       registry_available = self.gateway_security_store is not None
     except Exception:
       active_tokens = []
@@ -1483,13 +1434,32 @@ class AirBridgeMainWindow(QMainWindow):
     if active_tokens:
       selected = active_tokens[0]
       expiry = selected.get("expires_at") or "永不过期"
+      profile_label = self._gateway_token_profile_label(selected.get("scopes"))
       self.lbl_gateway_token_summary.setText(
-          f"Token {selected['token_id'][:12]}… · 到期 {expiry}"
+          f"Token {selected['token_id'][:12]}… · {profile_label} · 到期 {expiry}"
       )
+      needs_upgrade = self._gateway_token_needs_upgrade(selected)
+      self.btn_gateway_upgrade_scopes.setVisible(needs_upgrade)
+      self.btn_gateway_upgrade_scopes.setEnabled(needs_upgrade and registry_available)
+      if needs_upgrade:
+        self.lbl_gateway_authorization_status.setText(
+            f"检测到 {agent_id} 的活动 Token 权限低于 Shell + EDA 执行；"
+            "可点击“升级为 Shell + EDA 执行”原地升级（不轮换 Secret、无需重启 MCP STDIO）。"
+        )
+      else:
+        self.lbl_gateway_authorization_status.setText("")
     elif registry_available:
+      self.btn_gateway_upgrade_scopes.setVisible(False)
+      self.btn_gateway_upgrade_scopes.setEnabled(False)
       self.lbl_gateway_token_summary.setText("活动 Token：无")
+      self.lbl_gateway_authorization_status.setText("")
     else:
+      self.btn_gateway_upgrade_scopes.setVisible(False)
+      self.btn_gateway_upgrade_scopes.setEnabled(False)
       self.lbl_gateway_token_summary.setText("活动 Token：状态不可读取")
+      self.lbl_gateway_authorization_status.setText(
+          "Agent Security Registry 不可用；凭据与权限操作已 fail-closed。"
+      )
 
   def _gateway_agent_credential_present(self, agent_id: str) -> bool:
     if self.gateway_credential_store is None:
@@ -1572,180 +1542,57 @@ class AirBridgeMainWindow(QMainWindow):
       self._refresh_gateway_credential_status(agent_id)
 
   def refresh_gateway_authorization_controls(self):
-    if not hasattr(self, "cmb_gateway_scope_token"):
-      return
     agent_id = self._selected_gateway_agent_id()
-    self.cmb_gateway_scope_token.blockSignals(True)
-    self.cmb_gateway_scope_token.clear()
-    if not agent_id or self.gateway_security_store is None:
-      self.cmb_gateway_scope_token.blockSignals(False)
-      self.cmb_gateway_scope_token.setVisible(False)
-      self.lbl_gateway_scope_token_single.setText(
-          "不可读取" if agent_id else "Agent ID 无效"
-      )
-      self.lbl_gateway_scope_token_single.setVisible(True)
-      self.lbl_gateway_current_scopes.setText("当前生效 Scopes：尚未读取")
-      self.lbl_gateway_scope_preview.setText("权限差异：Registry 不可用或 Agent ID 无效")
-      self.btn_gateway_apply_scope_profile.setEnabled(False)
-      if agent_id:
-        self.lbl_gateway_authorization_status.setText(
-            "Agent Security Registry 不可用；Scope 管理已 fail-closed。"
-        )
+    if agent_id:
+      self._refresh_gateway_credential_status(agent_id)
+
+  def upgrade_gateway_agent_scopes(self, agent_id: str):
+    agent_id = (agent_id or "").strip().lower()
+    if not _GATEWAY_AGENT_ID_PATTERN.fullmatch(agent_id):
+      self.lbl_gateway_authorization_status.setText("Agent ID 无效；未执行权限升级。")
+      return
+    if self.gateway_security_store is None:
+      self.lbl_gateway_authorization_status.setText("Agent Security Registry 不可用；未执行权限升级。")
       return
     try:
       active_tokens = self._gateway_active_tokens(agent_id)
     except Exception as exc:
-      self.cmb_gateway_scope_token.blockSignals(False)
-      self.cmb_gateway_scope_token.setVisible(False)
-      self.lbl_gateway_scope_token_single.setText("读取失败")
-      self.lbl_gateway_scope_token_single.setVisible(True)
-      self.lbl_gateway_authorization_status.setText(
-          f"无法读取 {agent_id} 的 Token 元数据：{exc}；未执行权限变更。"
-      )
-      self.btn_gateway_apply_scope_profile.setEnabled(False)
+      self.lbl_gateway_authorization_status.setText(f"无法读取 {agent_id} 的 Token 元数据：{exc}；未执行权限升级。")
+      return
+    if not active_tokens:
+      self.lbl_gateway_authorization_status.setText(f"{agent_id} 没有活动 Token；请直接点击 Provision。")
+      self._refresh_selected_agent_controls()
       return
     active_tokens.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
-    for token in active_tokens:
-      token_id = token["token_id"]
-      expiry = str(token.get("expires_at") or "永不过期")
-      self.cmb_gateway_scope_token.addItem(f"{token_id[:12]}… · {expiry}", token_id)
-    self.cmb_gateway_scope_token.blockSignals(False)
-    multi_tokens = len(active_tokens) > 1
-    self.cmb_gateway_scope_token.setVisible(multi_tokens)
-    self.lbl_gateway_scope_token_single.setVisible(not multi_tokens)
-    if not active_tokens:
-      self.lbl_gateway_scope_token_single.setText("无活动 Token")
-      self.lbl_gateway_token_summary.setText("活动 Token：无")
-      self.lbl_gateway_current_scopes.setText("当前生效 Scopes：无活动 Token")
-      self.lbl_gateway_scope_preview.setText("权限差异：Provision 后可选择授权档位")
-      self.lbl_gateway_authorization_status.setText(
-          f"{agent_id} 没有未过期的活动 Token；不会自动创建或轮换凭据。"
-      )
-      self.btn_gateway_apply_scope_profile.setEnabled(False)
-      return
-    selected_id = self.cmb_gateway_scope_token.currentData()
-    token = next(
-        (item for item in active_tokens if item.get("token_id") == selected_id),
-        active_tokens[0],
-    )
-    if selected_id != token.get("token_id"):
-      index = self.cmb_gateway_scope_token.findData(token["token_id"])
-      if index >= 0:
-        self.cmb_gateway_scope_token.setCurrentIndex(index)
-    expiry = token.get("expires_at") or "永不过期"
-    self.lbl_gateway_scope_token_single.setText(f"{token['token_id'][:12]}… · {expiry}")
-    self.lbl_gateway_token_summary.setText(
-        f"Token {token['token_id'][:12]}… · 到期 {expiry}"
-    )
-    self._display_gateway_token_scopes(token)
-
-  def _display_gateway_token_scopes(self, token: dict):
-    scopes = tuple(sorted(set(token.get("scopes") or [])))
-    self.lbl_gateway_current_scopes.setText(
-        f"当前生效 Scopes（Token {token['token_id'][:12]}…）："
-        + ("、".join(scopes) if scopes else "（无有效 Scope）")
-    )
-    exact_profile = next(
-        (
-            profile_id for _name, profile_id, profile_scopes in GATEWAY_SCOPE_PROFILES
-            if set(profile_scopes) == set(scopes)
-        ),
-        "__current__",
-    )
-    self.cmb_gateway_scope_profile.blockSignals(True)
-    index = self.cmb_gateway_scope_profile.findData(exact_profile)
-    self.cmb_gateway_scope_profile.setCurrentIndex(max(0, index))
-    self.cmb_gateway_scope_profile.blockSignals(False)
-    self._update_gateway_scope_preview()
-    self.btn_gateway_apply_scope_profile.setEnabled(
-        self.gateway_security_store is not None and len(GATEWAY_SCOPE_PROFILES) > 0
-    )
-    self.lbl_gateway_authorization_status.setText(
-        "仅读取 Token 元数据，不读取 Credential Manager Secret；应用档位会原地更新所选 token_id。"
-    )
-
-  def _on_gateway_scope_token_changed(self, *_args):
-    token = self._gateway_selected_token()
-    if token is None:
-      self.btn_gateway_apply_scope_profile.setEnabled(False)
-      self.lbl_gateway_authorization_status.setText("所选 Token 已失效或不可读取，请刷新 Token 元数据。")
-      return
-    self._display_gateway_token_scopes(token)
-
-  def _on_gateway_scope_profile_changed(self, *_args):
-    self._update_gateway_scope_preview()
-
-  def _update_gateway_scope_preview(self):
-    token = self._gateway_selected_token()
-    profile_id = self.cmb_gateway_scope_profile.currentData()
-    if token is None:
-      self.lbl_gateway_scope_preview.setText("权限差异：没有可用的活动 Token。")
-      return
+    token = active_tokens[0]
+    token_id = token["token_id"]
     current = set(token.get("scopes") or [])
-    profiles = [
-        (name, set(scopes), key)
-        for name, key, scopes in GATEWAY_SCOPE_PROFILES
-    ]
-    if profile_id == "__current__":
-      profile = min(
-          profiles,
-          key=lambda item: len(item[1] - current) + len(current - item[1]),
-      )
-      target_name, target, _target_id = profile
-      heading = f"当前为自定义组合；最接近档位：{target_name}"
-    else:
-      profile = next((item for item in profiles if item[2] == profile_id), None)
-      if profile is None:
-        self.lbl_gateway_scope_preview.setText("权限差异：请选择一个目标档位。")
-        return
-      target_name, target, _target_id = profile
-      heading = f"目标档位：{target_name}"
+    target = set(_GATEWAY_FULL_SCOPES)
     missing = sorted(target - current)
     extra = sorted(current - target)
-    if not missing and not extra:
-      diff = "与目标档位完全一致，无权限差异。"
-    else:
-      diff = (
-          "应用后将新增：" + ("、".join(missing) if missing else "无")
-          + "；将移除：" + ("、".join(extra) if extra else "无")
-      )
-    self.lbl_gateway_scope_preview.setText(f"{heading}。{diff}")
-    self.btn_gateway_apply_scope_profile.setEnabled(
-        profile_id != "__current__" and self.gateway_security_store is not None
-    )
-
-  def apply_gateway_scope_profile(self):
-    agent_id = self._selected_gateway_agent_id()
-    token = self._gateway_selected_token()
-    profile_id = self.cmb_gateway_scope_profile.currentData()
-    profile = next(
-        ((name, tuple(scopes)) for name, key, scopes in GATEWAY_SCOPE_PROFILES if key == profile_id),
-        None,
-    )
-    if not agent_id or token is None or profile is None:
-      self.lbl_gateway_authorization_status.setText(
-          "未应用授权：请先选择合法 Agent、有效 Token 和明确的目标档位。"
-      )
+    if not missing:
+      self._refresh_selected_agent_controls()
       return
-    if self.gateway_security_store is None:
-      self.lbl_gateway_authorization_status.setText("Agent Security Registry 不可用；未执行权限变更。")
-      return
-    profile_name, scopes = profile
-    token_id = token["token_id"]
+    diff_lines = ["将新增：" + "、".join(missing)]
+    if extra:
+      diff_lines.append("将移除：" + "、".join(extra))
     answer = QMessageBox.question(
         self,
-        "确认原地更新 Agent Scope",
-        f"Agent：{agent_id}\nToken ID：{token_id}\n档位：{profile_name}\n"
-        f"将把该活动 Token 的 Scope 原地替换为：\n"
-        + "、".join(scopes)
-        + "\n\n不创建新 Token、不轮换 Secret。下一次 HTTP 请求即时生效。是否继续？",
+        f"升级 {self._gateway_agent_display_name(agent_id)} 权限",
+        f"Agent：{agent_id}\nToken ID：{token_id}\n"
+        f"将把该活动 Token 原地升级为「{_GATEWAY_FULL_PROFILE_NAME}（{len(_GATEWAY_FULL_SCOPES)} 项）」：\n"
+        + "\n".join(diff_lines)
+        + "\n\n不创建新 Token、不轮换 Secret，下一次 HTTP 请求即时生效。"
+        "其中 eda.execute 仍受 AIRBRIDGE_ALLOW_EDA_EXECUTE / AIRBRIDGE_ENABLE_EDA_EXECUTE "
+        "环境变量双开关约束（默认关闭）。是否继续？",
         QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         QMessageBox.StandardButton.No,
     )
     if answer != QMessageBox.StandardButton.Yes:
       return
+    scopes = list(_GATEWAY_FULL_SCOPES)
     try:
-      result = self.gateway_security_store.update_token_scopes(token_id, list(scopes))
+      result = self.gateway_security_store.update_token_scopes(token_id, scopes)
       if result.get("token_id") != token_id or result.get("agent_id") != agent_id:
         raise RuntimeError("Agent Security Registry returned a mismatched token identity")
       actual = next(
@@ -1755,14 +1602,15 @@ class AirBridgeMainWindow(QMainWindow):
       if actual is None or set(actual.get("scopes") or []) != set(scopes):
         raise RuntimeError("Scope 更新后回读值与目标档位不一致")
     except Exception as exc:
-      self.lbl_gateway_authorization_status.setText(f"Scope 更新失败或回读不一致：{exc}")
-      self.refresh_gateway_authorization_controls()
+      self.lbl_gateway_authorization_status.setText(f"Scope 升级失败或回读不一致：{exc}")
+      self._refresh_selected_agent_controls()
       return
-    self.refresh_gateway_authorization_controls()
+    self._refresh_selected_agent_controls()
     self.lbl_gateway_authorization_status.setText(
-        f"{agent_id} 的 Token {token_id[:12]}… 已原地更新为 {profile_name}；下一次 HTTP 请求即时生效，无需重启 STDIO。"
+        f"{agent_id} 的 Token {token_id[:12]}… 已原地升级为 {_GATEWAY_FULL_PROFILE_NAME}；"
+        "下一次 HTTP 请求即时生效，无需重启 STDIO。"
     )
-    self.append_log("INFO", f"Agent {agent_id} token_id={token_id[:12]}… scopes updated in place")
+    self.append_log("INFO", f"Agent {agent_id} token_id={token_id[:12]}… upgraded to {_GATEWAY_FULL_PROFILE_NAME}")
 
   def refresh_local_workspace_status(self):
     label = getattr(self, "lbl_gateway_workspace_status", None)
@@ -1781,6 +1629,33 @@ class AirBridgeMainWindow(QMainWindow):
       return
     state = "ACTIVE" if count else "IDLE"
     label.setText(f"{state} / {count}（只读）")
+
+  def _persist_agent_enabled_after_provision(self, agent_id: str) -> tuple[bool, dict]:
+    """Persist global Gateway ON and this Agent ON atomically after Provision succeeds."""
+    _enabled, agents = self.gateway_policy_store.read_snapshot()
+    agents = dict(agents)
+    agents[agent_id] = True
+    self.gateway_policy_store.write(enabled=True, agents=agents)
+    actual_enabled, actual_agents = self.gateway_policy_store.read_snapshot()
+    if not actual_enabled or not actual_agents.get(agent_id, False):
+      raise RuntimeError("gateway.json 回读未能确认 Gateway 与该 Agent 均为 ON")
+    self._gateway_persisted_enabled = bool(actual_enabled)
+    self._gateway_persisted_agents = dict(actual_agents)
+    self._gateway_policy_agents = dict(actual_agents)
+    # Preserve unrelated draft edits on other Agents while syncing the newly enabled Agent.
+    self._gateway_draft_enabled = True
+    self._gateway_draft_agents[agent_id] = True
+    self._gateway_policy_invalid = False
+    self.chk_gateway_enabled.blockSignals(True)
+    self.chk_gateway_enabled.setChecked(True)
+    self.chk_gateway_enabled.blockSignals(False)
+    self.chk_gateway_agent_enabled.blockSignals(True)
+    if self._selected_gateway_agent_id() == agent_id:
+      self.chk_gateway_agent_enabled.setChecked(True)
+    self.chk_gateway_agent_enabled.blockSignals(False)
+    self._refresh_gateway_agent_badges()
+    self._update_gateway_dirty_state()
+    return actual_enabled, actual_agents
 
   def provision_gateway_agent(self, agent_id: str):
     agent_id = (agent_id or "").strip().lower()
@@ -1804,14 +1679,17 @@ class AirBridgeMainWindow(QMainWindow):
       self._refresh_selected_agent_controls()
       return
     display = self._gateway_agent_display_name(agent_id)
-    scopes = list(_GATEWAY_READ_SCOPES)
+    scopes = list(_GATEWAY_FULL_SCOPES)
     answer = QMessageBox.question(
         self,
         f"Provision {display}",
         "将为该 Agent 创建 90 天服务端凭据并写入当前 Windows 用户 Credential Manager。\n"
-        f"基础只读 Scope（{len(scopes)} 项）：\n"
+        f"{_GATEWAY_FULL_PROFILE_NAME} Scope（{len(scopes)} 项）：\n"
         + "、".join(scopes)
-        + "\n其中 fs.workspace.open 允许 Workspace 会话打开/关闭。\n"
+        + "\n成功后将同时开启本机 MCP Gateway 并允许该 Agent 接入（原子写入 gateway.json "
+        "并同步已安装的内置 Adapter）。\n"
+        "其中 eda.execute 仍受 AIRBRIDGE_ALLOW_EDA_EXECUTE / AIRBRIDGE_ENABLE_EDA_EXECUTE "
+        "环境变量双开关约束（默认关闭），Shell 与 Workspace 可直接生效。\n"
         "Secret 不会显示，也不会写入 MCP 配置。是否继续？",
         QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         QMessageBox.StandardButton.No,
@@ -1822,7 +1700,7 @@ class AirBridgeMainWindow(QMainWindow):
       from types import SimpleNamespace
       args = SimpleNamespace(
           agent_id=agent_id,
-          scope=list(_GATEWAY_READ_SCOPES),
+          scope=list(_GATEWAY_FULL_SCOPES),
           label=f"{agent_id} local MCP",
           expires_days=90,
       )
@@ -1837,17 +1715,45 @@ class AirBridgeMainWindow(QMainWindow):
       QMessageBox.warning(self, f"{display} Provision 失败", str(exc))
       self._refresh_selected_agent_controls()
       return
+    adapter_outcomes: list[str] = []
+    policy_error: str = ""
+    try:
+      gateway_enabled, agents = self._persist_agent_enabled_after_provision(agent_id)
+      adapter_outcomes = self._sync_installed_gateway_adapters(
+          gateway_enabled, agents, only_agent=agent_id
+      )
+    except Exception as exc:
+      policy_error = str(exc)
     self._refresh_gateway_agent_badges()
     self._refresh_selected_agent_controls()
-    self.lbl_gateway_authorization_status.setText(
-        f"{agent_id} 已创建基础只读 Token；实际权限已从 Agent Security Registry 回读。"
+    self.refresh_gateway_adapter_statuses()
+    self._update_gateway_dirty_state()
+    if policy_error:
+      self.lbl_gateway_authorization_status.setText(
+          f"{agent_id} 凭据已创建，但自动启用策略/同步 Adapter 失败：{policy_error}"
+      )
+      QMessageBox.warning(
+          self,
+          f"{display} Provision 部分完成",
+          f"Token ID：{result.get('token_id')}\n"
+          f"{_GATEWAY_FULL_PROFILE_NAME}（{len(scopes)} 项）凭据已写入，但自动启用策略失败：\n"
+          f"{policy_error}\n请手工检查开关并保存设置。",
+      )
+      return
+    status_note = (
+        f"{agent_id} 已创建 {_GATEWAY_FULL_PROFILE_NAME} Token，已自动开启 Gateway 与该 Agent 并保存。"
     )
-    QMessageBox.information(
-        self,
-        f"{display} Provision 成功",
+    if adapter_outcomes:
+      status_note += " Adapter 同步：" + "；".join(adapter_outcomes)
+    self.lbl_gateway_authorization_status.setText(status_note)
+    detail = (
         f"Token ID：{result.get('token_id')}\n"
-        "六项基础只读 Scope 已写入；Secret 只保存在 Credential Manager，未显示。"
+        f"{_GATEWAY_FULL_PROFILE_NAME}（{len(scopes)} 项）已写入，已自动开启本机 Gateway 与该 Agent 并保存。\n"
+        "Secret 只保存在 Credential Manager，未显示。"
     )
+    if adapter_outcomes:
+      detail += "\nAdapter 同步：" + "；".join(adapter_outcomes)
+    QMessageBox.information(self, f"{display} Provision 成功", detail)
 
   def _persist_agent_disabled_for_immediate_operation(self, agent_id: str) -> tuple[bool, dict]:
     """Persist an Agent OFF state before Revoke or Adapter removal."""

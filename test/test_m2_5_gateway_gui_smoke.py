@@ -338,33 +338,27 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                         window.cmb_gateway_agent.findData("codex")
                     )
                     token_id = registry.tokens[0]["token_id"]
-                    self.assertEqual(window.cmb_gateway_scope_token.currentData(), token_id)
-                    self.assertTrue(window.cmb_gateway_scope_token.isHidden())
-                    self.assertFalse(window.lbl_gateway_scope_token_single.isHidden())
-                    self.assertIn(token_id[:12], window.lbl_gateway_scope_token_single.text())
-                    window.cmb_gateway_scope_profile.setCurrentIndex(
-                        window.cmb_gateway_scope_profile.findData("workspace_rw")
-                    )
+                    self.assertFalse(window.btn_gateway_upgrade_scopes.isHidden())
+                    self.assertTrue(window.btn_gateway_upgrade_scopes.isEnabled())
+                    self.assertIn(token_id[:12], window.lbl_gateway_token_summary.text())
                     with patch.object(
                         airbridge_ui.QMessageBox,
                         "question",
                         return_value=airbridge_ui.QMessageBox.StandardButton.Yes,
                     ):
-                        window.apply_gateway_scope_profile()
+                        window.upgrade_gateway_agent_scopes("codex")
 
                     self.assertEqual(len(registry.update_calls), 1)
                     self.assertEqual(registry.update_calls[0][0], token_id)
-                    expected_scopes = sorted({
-                        "runtime.read", "eda.versions.read", "request.read",
-                        "fs.roots.read", "fs.workspace.open", "fs.read",
-                        "fs.write", "fs.move", "fs.delete",
-                    })
+                    expected_scopes = sorted(airbridge_ui._GATEWAY_FULL_SCOPES)
                     self.assertEqual(registry.update_calls[0][1], expected_scopes)
                     self.assertEqual(registry.tokens[0]["token_id"], token_id)
                     self.assertEqual(registry.audit_events[0]["reason_code"], "AGENT_TOKEN_SCOPES_UPDATED")
                     self.assertNotIn("*", expected_scopes)
                     self.assertNotIn("api.admin", expected_scopes)
                     self.assertNotIn("fs.delete_recursive", expected_scopes)
+                    self.assertTrue(window.btn_gateway_upgrade_scopes.isHidden())
+                    self.assertIn("Shell + EDA 执行（11 项）", window.lbl_gateway_token_summary.text())
                     self.assertIn("无需重启", window.lbl_gateway_authorization_status.text())
                     visible_text = " ".join(
                         widget.text() for widget in window.findChildren(airbridge_ui.QLabel)
@@ -410,13 +404,15 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                     window.ipt_gateway_custom_agent_id.setText(" My-Custom-Agent ")
                     window.refresh_gateway_authorization_controls()
                     self.assertEqual(window._selected_gateway_agent_id(), "my-custom-agent")
-                    self.assertEqual(window.cmb_gateway_scope_token.currentData(), "b" * 32)
-                    self.assertTrue(window.btn_gateway_apply_scope_profile.isEnabled())
+                    self.assertIn("b" * 12, window.lbl_gateway_token_summary.text())
+                    self.assertFalse(window.btn_gateway_upgrade_scopes.isHidden())
+                    self.assertTrue(window.btn_gateway_upgrade_scopes.isEnabled())
 
                     window.ipt_gateway_custom_agent_id.setText("invalid agent id")
                     window.refresh_gateway_authorization_controls()
                     self.assertEqual(window._selected_gateway_agent_id(), "")
-                    self.assertFalse(window.btn_gateway_apply_scope_profile.isEnabled())
+                    self.assertTrue(window.btn_gateway_upgrade_scopes.isHidden())
+                    self.assertFalse(window.btn_gateway_upgrade_scopes.isEnabled())
                     self.assertIn("Agent ID 无效", window.lbl_gateway_authorization_status.text())
 
                     self.assertTrue(window._gateway_workspace_status_timer.isActive())
@@ -505,8 +501,8 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                     self.assertTrue(window._shutdown_completed)
 
 
-    def test_provision_uses_exact_six_read_only_scopes(self):
-        with tempfile.TemporaryDirectory(prefix="airbridge-gateway-provision-six-") as temp:
+    def test_provision_uses_full_automation_scopes_and_enables_agent(self):
+        with tempfile.TemporaryDirectory(prefix="airbridge-gateway-provision-full-") as temp:
             env = _isolated_user_environment(temp)
             credential_store = _CredentialStoreProbe()
             calls = []
@@ -543,24 +539,30 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                     from types import SimpleNamespace
                     window.gateway_agent_admin = SimpleNamespace(_provision_agent=provision)
                     window.cmb_gateway_agent.setCurrentIndex(window.cmb_gateway_agent.findData("codex"))
+                    self.assertFalse(window.chk_gateway_enabled.isChecked())
+                    self.assertFalse(window.chk_gateway_agent_enabled.isChecked())
+                    self.assertFalse(window._gateway_policy_is_dirty())
                     with (
                         patch.object(airbridge_ui.QMessageBox, "question", return_value=airbridge_ui.QMessageBox.StandardButton.Yes),
                         patch.object(airbridge_ui.QMessageBox, "information"),
                     ):
                         window.provision_gateway_agent("codex")
 
-                    expected = [
-                        "runtime.read", "eda.versions.read", "request.read",
-                        "fs.roots.read", "fs.workspace.open", "fs.read",
-                    ]
+                    expected = list(airbridge_ui._GATEWAY_FULL_SCOPES)
+                    self.assertEqual(len(expected), 11)
                     self.assertEqual(calls, [("codex", expected, 90)])
                     self.assertEqual(set(registry.tokens[0]["scopes"]), set(expected))
-                    self.assertEqual(window.cmb_gateway_scope_profile.currentData(), "read_only")
-                    self.assertIn("完全一致", window.lbl_gateway_scope_preview.text())
-                    self.assertIn("fs.workspace.open", window.lbl_gateway_current_scopes.text())
+                    self.assertTrue(window.chk_gateway_enabled.isChecked())
+                    self.assertTrue(window.chk_gateway_agent_enabled.isChecked())
+                    self.assertFalse(window._gateway_policy_is_dirty())
+                    enabled, agents = window.gateway_policy_store.read_snapshot()
+                    self.assertTrue(enabled)
+                    self.assertTrue(agents["codex"])
+                    self.assertTrue(window.btn_gateway_upgrade_scopes.isHidden())
+                    self.assertIn("Shell + EDA 执行（11 项）", window.lbl_gateway_token_summary.text())
                     codex_idx = window.cmb_gateway_agent.findData("codex")
                     self.assertGreaterEqual(codex_idx, 0)
-                    self.assertIn("[已配置·未启用]", window.cmb_gateway_agent.itemText(codex_idx))
+                    self.assertIn("[已启用]", window.cmb_gateway_agent.itemText(codex_idx))
                 finally:
                     window.close()
                     deadline = __import__("time").monotonic() + 2.0
@@ -791,25 +793,29 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                 window = airbridge_ui.AirBridgeMainWindow()
                 registry = _ScopeRegistryProbe(
                     "codex", "e" * 32,
-                    ["runtime.read", "eda.versions.read", "request.read", "shell.execute"],
+                    ["runtime.read", "eda.versions.read", "request.read", "artifact.download"],
                 )
                 try:
                     window.gateway_security_store = registry
                     window.cmb_gateway_agent.setCurrentIndex(window.cmb_gateway_agent.findData("codex"))
-                    self.assertEqual(window.cmb_gateway_scope_profile.currentData(), "__current__")
-                    window.cmb_gateway_scope_profile.setCurrentIndex(
-                        window.cmb_gateway_scope_profile.findData("read_only")
-                    )
-                    diff = window.lbl_gateway_scope_preview.text()
-                    self.assertIn("fs.workspace.open", diff)
-                    self.assertIn("shell.execute", diff)
-                    with (
-                        patch.object(airbridge_ui.QMessageBox, "question", return_value=airbridge_ui.QMessageBox.StandardButton.Yes),
-                    ):
-                        window.apply_gateway_scope_profile()
+                    self.assertFalse(window.btn_gateway_upgrade_scopes.isHidden())
+                    self.assertIn("自定义权限（4 项）", window.lbl_gateway_token_summary.text())
+                    captured = []
+
+                    def fake_question(_parent, _title, text, *_args):
+                        captured.append(text)
+                        return airbridge_ui.QMessageBox.StandardButton.Yes
+
+                    with patch.object(airbridge_ui.QMessageBox, "question", side_effect=fake_question):
+                        window.upgrade_gateway_agent_scopes("codex")
+                    self.assertEqual(len(captured), 1)
+                    self.assertIn("fs.workspace.open", captured[0])
+                    self.assertIn("eda.execute", captured[0])
+                    self.assertIn("将移除：artifact.download", captured[0])
                     self.assertEqual(registry.tokens[0]["token_id"], "e" * 32)
-                    self.assertEqual(set(registry.tokens[0]["scopes"]), set(airbridge_ui._GATEWAY_READ_SCOPES))
+                    self.assertEqual(set(registry.tokens[0]["scopes"]), set(airbridge_ui._GATEWAY_FULL_SCOPES))
                     self.assertEqual(registry.audit_events[0]["reason_code"], "AGENT_TOKEN_SCOPES_UPDATED")
+                    self.assertTrue(window.btn_gateway_upgrade_scopes.isHidden())
                 finally:
                     window.close()
                     deadline = __import__("time").monotonic() + 2.0
@@ -1122,39 +1128,36 @@ class GatewayGuiSmokeTests(unittest.TestCase):
                         window.gateway_sections_splitter.orientation(),
                         airbridge_ui.Qt.Orientation.Vertical,
                     )
-                    self.assertEqual(window.gateway_sections_splitter.count(), 3)
+                    self.assertEqual(window.gateway_sections_splitter.count(), 2)
                     self.assertFalse(window.gateway_sections_splitter.childrenCollapsible())
                     # Section group box headers must stay fixed outside their inner scroll areas.
                     self.assertIs(window.gateway_sections_splitter.widget(0), window.gateway_credential_group)
-                    self.assertIs(window.gateway_sections_splitter.widget(1), window.gateway_authorization_group)
-                    self.assertIs(window.gateway_sections_splitter.widget(2), window.gateway_client_group)
+                    self.assertIs(window.gateway_sections_splitter.widget(1), window.gateway_client_group)
                     self.assertTrue(window.gateway_credential_group.isAncestorOf(window.gateway_scroll))
-                    self.assertTrue(window.gateway_authorization_group.isAncestorOf(window.gateway_authorization_scroll))
                     self.assertTrue(window.gateway_client_group.isAncestorOf(window.gateway_client_scroll))
 
-                    # Switching Agents resets the 03 client panel scroll position to the top.
+                    # Switching Agents resets the 02 client panel scroll position to the top.
                     window.cmb_gateway_agent.setCurrentIndex(window.cmb_gateway_agent.findData("codex"))
-                    window.gateway_sections_splitter.setSizes([80, 120, 100])
+                    window.gateway_sections_splitter.setSizes([120, 100])
                     self.qt_app.processEvents()
                     window.gateway_client_scroll.verticalScrollBar().setValue(50)
                     window.cmb_gateway_agent.setCurrentIndex(window.cmb_gateway_agent.findData("claude-code"))
                     self.qt_app.processEvents()
                     self.assertEqual(window.gateway_client_scroll.verticalScrollBar().value(), 0)
 
-                    window.gateway_sections_splitter.setSizes([80, 320, 120])
+                    window.gateway_sections_splitter.setSizes([120, 320])
                     self.qt_app.processEvents()
                     section_sizes = window.gateway_sections_splitter.sizes()
                     self.assertGreater(section_sizes[1], section_sizes[0])
-                    self.assertGreater(section_sizes[1], section_sizes[2])
 
-                    # Line spacing inside 01/02 must remain fixed when dragged taller.
-                    window.gateway_sections_splitter.setSizes([280, 120, 120])
+                    # Line spacing inside 01 must remain fixed when dragged taller.
+                    window.gateway_sections_splitter.setSizes([280, 120])
                     self.qt_app.processEvents()
                     cred_gap_tall = (
                         window.lbl_gateway_token_summary.y()
                         - window.chk_gateway_agent_enabled.geometry().bottom()
                     )
-                    window.gateway_sections_splitter.setSizes([120, 280, 120])
+                    window.gateway_sections_splitter.setSizes([120, 280])
                     self.qt_app.processEvents()
                     cred_gap_short = (
                         window.lbl_gateway_token_summary.y()

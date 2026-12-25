@@ -55,7 +55,7 @@ Requires administrator-configured roots on Host B (`HKLM\SOFTWARE\AirBridge\RFS\
 
 | Code | Meaning | Action |
 | --- | --- | --- |
-| `AGENT_SCOPE_DENIED` | Agent token lacks required Scope | Upgrade profile in Host A GUI (`02 · Scope 权限管理`) |
+| `AGENT_SCOPE_DENIED` | Agent token lacks required Scope | Click `升级为 Shell + EDA 执行` in Host A GUI (`01 · Agent 接入与凭据`) |
 | `AGENT_DISABLED` | Agent switch is OFF in `gateway.json` | Enable Agent and save in Host A GUI |
 | `WORKSPACE_PATH_PROTECTED` | Target overlaps system/security directory | Choose a regular project directory |
 | `WORKSPACE_PATH_INVALID` | Non-canonical / UNC / invalid local path | Use canonical local fixed-drive directory path |
