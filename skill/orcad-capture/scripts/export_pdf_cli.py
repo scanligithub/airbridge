@@ -29,7 +29,7 @@ for _p in (str(_SKILLS_ROOT), str(_SCRIPTS_DIR)):
 
 from capture_design import CaptureDesignCoordinator  # noqa: E402
 from capture_exit import CaptureExitCoordinator  # noqa: E402
-from capture_pdf_export import CapturePdfExporter  # noqa: E402
+from capture_pdf_export import CapturePdfExporter, pull_remote_file  # noqa: E402
 from capture_process import CaptureProcessInspector  # noqa: E402
 from capture_requests import CaptureTclQueue  # noqa: E402
 from capture_session import (  # noqa: E402
@@ -135,6 +135,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--local-out",
         default=None,
         help="Optional Host-A destination .pdf path (auto-pulls with 429 backoff + SHA-256 check)",
+    )
+    parser.add_argument(
+        "--artifact-local-root-id",
+        default=os.environ.get("AIRBRIDGE_ARTIFACT_LOCAL_ROOT_ID") or None,
+        help="Optional Host-A Artifact Staging download root ID to use fast binary airbridge_artifact_download",
+    )
+    parser.add_argument(
+        "--artifact-local-relative-path",
+        default=None,
+        help="Optional relative filename inside --artifact-local-root-id (defaults to --local-out basename or remote pdf_name)",
     )
     parser.add_argument(
         "--out-dir",
@@ -359,6 +369,71 @@ def remote_pdf_exists(adapter: TransportClientAdapter, remote_pdf_path: str) -> 
     raise RuntimeError(f"Could not determine remote PDF existence for {remote_pdf_path}: stdout={stdout!r}")
 
 
+def try_artifact_download_pdf(
+    provider: Any,
+    *,
+    workspace_root: str,
+    workspace_id: str,
+    remote_pdf_path: str,
+    local_root_id: str,
+    local_relative_path: str,
+    overwrite: bool = False,
+    timeout_seconds: float = 180.0,
+    poll_interval_seconds: float = 1.0,
+) -> Optional[dict]:
+    """Attempt fast binary Artifact-RFS download; return None when unavailable so caller can fall back."""
+    supports = getattr(provider, "supports_artifact_download", None)
+    if callable(supports) and not supports():
+        return None
+    if not callable(getattr(provider, "artifact_download", None)):
+        return None
+    ws_norm = workspace_root.rstrip("\\/")
+    pdf_norm = remote_pdf_path.replace("/", "\\")
+    if not pdf_norm.lower().startswith(ws_norm.lower() + "\\"):
+        return None
+    remote_rel = pdf_norm[len(ws_norm) + 1 :].replace("\\", "/")
+
+    rid = str(uuid.uuid4())
+    try:
+        start_resp = provider.artifact_download(
+            workspace_id=workspace_id,
+            relative_path=remote_rel,
+            local_root_id=local_root_id,
+            local_relative_path=local_relative_path,
+            request_id=rid,
+            overwrite=bool(overwrite),
+        )
+    except Exception:
+        return None
+
+    err = start_resp.error_detail if isinstance(getattr(start_resp, "error_detail", None), dict) else {}
+    err_code = str(err.get("code", ""))
+    if not start_resp.success and start_resp.status.value != "accepted":
+        if err_code in (
+            "AGENT_SCOPE_DENIED",
+            "STAGING_REGISTRY_UNAVAILABLE",
+            "LOCAL_ROOT_NOT_FOUND",
+            "STAGING_DIRECTION_DENIED",
+            "GATEWAY_DISABLED",
+            "TOOL_DISABLED",
+        ):
+            return None
+        raise RuntimeError(f"Artifact download rejected ({err_code or start_resp.reason}): {err.get('message', '')}")
+
+    deadline = time.monotonic() + float(timeout_seconds)
+    while time.monotonic() < deadline:
+        status_resp = provider.get_operation(rid)
+        if status_resp.status.value == "completed":
+            if not status_resp.success:
+                raise RuntimeError(f"Artifact download failed: {status_resp.error_detail or status_resp.reason}")
+            return dict(status_resp.result or {})
+        if status_resp.status.value == "unknown":
+            time.sleep(poll_interval_seconds)
+            continue
+        time.sleep(poll_interval_seconds)
+    raise TimeoutError(f"Artifact download timed out after {timeout_seconds}s (request_id={rid})")
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -484,6 +559,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             flush=True,
         )
         exporter = CapturePdfExporter(adapter, queue, session)
+        use_artifact = bool(args.artifact_local_root_id)
         pdf_res = exporter.export_active_design(
             out_dir=resolved["out_dir"],
             pdf_name=resolved["pdf_name"],
@@ -492,11 +568,44 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             overwrite=bool(args.overwrite),
             user_authorized=True,
             timeout_seconds=float(args.export_timeout),
-            local_output_path=args.local_out,
+            local_output_path=None if use_artifact else args.local_out,
             local_overwrite=bool(args.local_overwrite),
         )
         print(f"[OK] Remote PDF: {pdf_res.pdf_path} ({pdf_res.pdf_size} bytes)", flush=True)
-        if pdf_res.local_path:
+        if use_artifact:
+            local_rel = args.artifact_local_relative_path or (
+                Path(args.local_out).name if args.local_out else resolved["pdf_name"]
+            )
+            fast_res = try_artifact_download_pdf(
+                provider,
+                workspace_root=resolved["workspace_root"],
+                workspace_id=ws_id,
+                remote_pdf_path=pdf_res.pdf_path,
+                local_root_id=args.artifact_local_root_id,
+                local_relative_path=local_rel,
+                overwrite=bool(args.local_overwrite),
+                timeout_seconds=float(args.export_timeout),
+            )
+            if fast_res is not None:
+                print(
+                    f"[OK] Pulled via Artifact-RFS: root={fast_res.get('local_root_id')} "
+                    f"rel={fast_res.get('local_relative_path')} size={fast_res.get('size_bytes')} "
+                    f"sha256={fast_res.get('sha256')} elapsed={fast_res.get('elapsed_seconds')}s",
+                    flush=True,
+                )
+            elif args.local_out:
+                print("[INFO] Artifact-RFS unavailable; falling back to chunked workspace_read...", flush=True)
+                pull_res = pull_remote_file(
+                    adapter,
+                    remote_path=pdf_res.pdf_path,
+                    local_path=args.local_out,
+                    overwrite=bool(args.local_overwrite),
+                )
+                print(
+                    f"[OK] Pulled to Host A: {pull_res['local_path']} (sha256={pull_res['sha256']})",
+                    flush=True,
+                )
+        elif pdf_res.local_path:
             print(f"[OK] Pulled to Host A: {pdf_res.local_path} (sha256={pdf_res.local_sha256})", flush=True)
         return 0
     finally:

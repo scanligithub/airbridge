@@ -668,6 +668,87 @@ class CapturePdfExportTests(TestCase):
                 "C:\\custom\\AirBridge.exe",
             )
 
+    def test_try_artifact_download_pdf_success_and_fallback(self):
+        from types import SimpleNamespace
+        import export_pdf_cli
+
+        class _FakeArtifactProvider:
+            def __init__(self, *, supported=True, start_resp=None, op_resp=None):
+                self._supported = supported
+                self._start_resp = start_resp
+                self._op_resp = op_resp
+
+            def supports_artifact_download(self):
+                return self._supported
+
+            def artifact_download(self, **_kwargs):
+                return self._start_resp
+
+            def get_operation(self, _rid):
+                return self._op_resp
+
+        # Unsupported gateway -> returns None (graceful fallback)
+        self.assertIsNone(
+            export_pdf_cli.try_artifact_download_pdf(
+                _FakeArtifactProvider(supported=False),
+                workspace_root=r"E:\_airbridge_temp",
+                workspace_id="ws-1",
+                remote_pdf_path=r"E:\_airbridge_temp\pdf_out_gs\demo.pdf",
+                local_root_id="dl-exports",
+                local_relative_path="demo.pdf",
+            )
+        )
+
+        # Scope denied -> returns None (graceful fallback)
+        denied = SimpleNamespace(
+            success=False,
+            status=SimpleNamespace(value="completed"),
+            error_detail={"code": "AGENT_SCOPE_DENIED", "message": "denied"},
+            reason="denied",
+        )
+        self.assertIsNone(
+            export_pdf_cli.try_artifact_download_pdf(
+                _FakeArtifactProvider(start_resp=denied),
+                workspace_root=r"E:\_airbridge_temp",
+                workspace_id="ws-1",
+                remote_pdf_path=r"E:\_airbridge_temp\pdf_out_gs\demo.pdf",
+                local_root_id="dl-exports",
+                local_relative_path="demo.pdf",
+            )
+        )
+
+        # Accepted -> polled -> completed
+        accepted = SimpleNamespace(
+            success=True,
+            status=SimpleNamespace(value="accepted"),
+            error_detail=None,
+            reason=None,
+        )
+        done = SimpleNamespace(
+            success=True,
+            status=SimpleNamespace(value="completed"),
+            result={
+                "local_root_id": "dl-exports",
+                "local_relative_path": "demo.pdf",
+                "size_bytes": 1234,
+                "sha256": "abc",
+                "elapsed_seconds": 1.2,
+            },
+            error_detail=None,
+            reason=None,
+        )
+        res = export_pdf_cli.try_artifact_download_pdf(
+            _FakeArtifactProvider(start_resp=accepted, op_resp=done),
+            workspace_root=r"E:\_airbridge_temp",
+            workspace_id="ws-1",
+            remote_pdf_path=r"E:\_airbridge_temp\pdf_out_gs\demo.pdf",
+            local_root_id="dl-exports",
+            local_relative_path="demo.pdf",
+            poll_interval_seconds=0.0,
+        )
+        self.assertEqual(res["size_bytes"], 1234)
+        self.assertEqual(res["sha256"], "abc")
+
 
 if __name__ == "__main__":
     main()

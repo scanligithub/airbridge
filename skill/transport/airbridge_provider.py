@@ -621,6 +621,78 @@ class AirBridgeProvider:
             canonical_id,
         )
 
+    def supports_artifact_download(self) -> bool:
+        """Return True when the connected Gateway exposes airbridge_artifact_download."""
+        self._ensure_open()
+        return "airbridge_artifact_download" in self._client.tool_names
+
+    def artifact_download_roots(self) -> OperationResponse:
+        """List validated Host-A Artifact staging roots permitted for download."""
+        self._ensure_open()
+        if "airbridge_artifact_download_roots" not in self._client.tool_names:
+            raise UnsupportedCapabilityError(
+                "airbridge_artifact_download_roots is not exposed by Gateway"
+            )
+        request_id = str(uuid.uuid4())
+        try:
+            payload = self._client.call_tool(
+                "airbridge_artifact_download_roots",
+                {},
+                timeout_seconds=self.timeout_seconds,
+            )
+        except McpStdioError as exc:
+            return OperationResponse.unknown(
+                request_id,
+                str(exc),
+                error_detail={"code": "MCP_RESPONSE_UNCONFIRMED", "message": str(exc)},
+                contract_version=LEGACY_CONTRACT_VERSION,
+            )
+        return self._workspace_to_operation_response(payload, request_id)
+
+    def artifact_download(
+        self,
+        *,
+        workspace_id: str,
+        relative_path: str,
+        local_root_id: str,
+        local_relative_path: str,
+        request_id: str,
+        expected_sha256: str | None = None,
+        overwrite: bool = False,
+    ) -> OperationResponse:
+        """Start an asynchronous binary Artifact download from a Host-B Workspace."""
+        self._ensure_open()
+        canonical_ws = normalize_request_id(workspace_id)
+        canonical_id = normalize_request_id(request_id)
+        if "airbridge_artifact_download" not in self._client.tool_names:
+            raise UnsupportedCapabilityError(
+                "airbridge_artifact_download is not exposed by Gateway"
+            )
+        arguments: dict[str, Any] = {
+            "request_id": canonical_id,
+            "workspace_id": canonical_ws,
+            "relative_path": str(relative_path),
+            "local_root_id": str(local_root_id),
+            "local_relative_path": str(local_relative_path),
+            "overwrite": bool(overwrite),
+        }
+        if expected_sha256 is not None:
+            arguments["expected_sha256"] = str(expected_sha256)
+        try:
+            payload = self._client.call_tool(
+                "airbridge_artifact_download",
+                arguments,
+                timeout_seconds=self.timeout_seconds,
+            )
+        except McpStdioError as exc:
+            return OperationResponse.unknown(
+                canonical_id,
+                str(exc),
+                error_detail={"code": "MCP_RESPONSE_UNCONFIRMED", "message": str(exc)},
+                contract_version=LEGACY_CONTRACT_VERSION,
+            )
+        return self._workspace_to_operation_response(payload, canonical_id)
+
     def close(self) -> None:
         if self._closed:
             return
