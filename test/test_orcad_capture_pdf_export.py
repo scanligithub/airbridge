@@ -748,6 +748,46 @@ class CapturePdfExportTests(TestCase):
         self.assertEqual(res["size_bytes"], 1234)
         self.assertEqual(res["sha256"], "abc")
 
+    def test_pages_spec_validation_and_tcl_template_page_flags(self):
+        from capture_pdf_export import CapturePdfExportError, validate_pages_spec
+
+        self.assertIsNone(validate_pages_spec(None))
+        self.assertIsNone(validate_pages_spec("  "))
+        self.assertEqual(validate_pages_spec("3"), (3, 3))
+        self.assertEqual(validate_pages_spec(" 1 - 4 "), (1, 4))
+        for bad in ("0", "3-1", "1-10001", "abc", "1;rm -rf /", "1,3"):
+            with self.assertRaises(CapturePdfExportError):
+                validate_pages_spec(bad)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            out_dir = tmp_path / "out"
+            gs_fake = tmp_path / "gswin64c.exe"
+            gs_fake.write_bytes(b"MZ")
+            base_cfg = [
+                str(out_dir).replace("\\", "/"),
+                "page3.pdf",
+                str(gs_fake).replace("\\", "/"),
+                "OrCADPS_17.2",
+                "0",
+            ]
+            parsed, _, captured_cfg = self._run_template_in_tcl(
+                out_dir=out_dir,
+                pdf_name="page3.pdf",
+                config_lines=base_cfg + ["3-3"],
+            )
+            self.assertEqual(parsed["STATUS"], "OK")
+            self.assertIn("-dFirstPage=3 -dLastPage=3", captured_cfg)
+            self.assertIn("-sOutputFile=$::capPdfUtil::mPdfFilePath", captured_cfg)
+
+            parsed_bad, _, _ = self._run_template_in_tcl(
+                out_dir=out_dir,
+                pdf_name="badp.pdf",
+                config_lines=base_cfg[:1] + ["badp.pdf"] + base_cfg[2:] + ["5-2"],
+            )
+            self.assertEqual(parsed_bad["STATUS"], "ERROR")
+            self.assertIn("must not exceed", parsed_bad["MESSAGE"])
+
 
 if __name__ == "__main__":
     main()

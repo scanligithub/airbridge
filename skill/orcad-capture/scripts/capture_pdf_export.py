@@ -102,6 +102,27 @@ def tcl_quote(value: str) -> str:
     return '"{}"'.format(escaped)
 
 
+def validate_pages_spec(pages: Optional[str]) -> Optional[tuple[int, int]]:
+    """Validate an optional 1-based schematic page or contiguous range (e.g. '3' or '1-3')."""
+    if pages is None:
+        return None
+    text = str(pages).strip()
+    if not text:
+        return None
+    match = re.fullmatch(r"([1-9][0-9]*)(?:\s*-\s*([1-9][0-9]*))?", text)
+    if not match:
+        raise CapturePdfExportError(
+            "pages must be a positive 1-based page number or range (e.g. '3' or '1-3')"
+        )
+    first = int(match.group(1))
+    last = int(match.group(2)) if match.group(2) else first
+    if first > last or last > 10000:
+        raise CapturePdfExportError(
+            "pages range must satisfy 1 <= first <= last <= 10000"
+        )
+    return first, last
+
+
 def validate_export_inputs(
     out_dir: str,
     pdf_name: str,
@@ -385,6 +406,7 @@ class CapturePdfExporter:
         gs_exe: str,
         ps_driver: str = "OrCADPS_17.2",
         overwrite: bool = False,
+        pages: Optional[str] = None,
         user_authorized: bool = False,
         timeout_seconds: float = 600.0,
         job_id: Optional[str] = None,
@@ -449,19 +471,21 @@ class CapturePdfExporter:
                 )
 
         # 2. Write UTF-8 config sidecar inside the bound Capture Session directory.
+        page_range = validate_pages_spec(pages)
         export_dir = ntpath.join(session_dir, "pdf_export")
         config_file = ntpath.join(export_dir, "config_{}.txt".format(selected_job_id))
         result_file = ntpath.join(export_dir, "result_{}.txt".format(selected_job_id))
         self._rfs_mkdir(export_dir)
-        config_text = "\n".join(
-            [
-                _tcl_forward_path(clean_out_dir),
-                clean_pdf_name,
-                _tcl_forward_path(clean_gs_exe),
-                clean_ps_driver,
-                "1" if overwrite else "0",
-            ]
-        )
+        config_lines = [
+            _tcl_forward_path(clean_out_dir),
+            clean_pdf_name,
+            _tcl_forward_path(clean_gs_exe),
+            clean_ps_driver,
+            "1" if overwrite else "0",
+        ]
+        if page_range is not None:
+            config_lines.append(f"{page_range[0]}-{page_range[1]}")
+        config_text = "\n".join(config_lines)
         self._rfs_write_utf8(config_file, config_text)
 
         template_text = self.template_path.read_text(encoding="utf-8")

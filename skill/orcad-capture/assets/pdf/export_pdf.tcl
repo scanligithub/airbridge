@@ -4,12 +4,13 @@
 # Does NOT depend on AirBridge's legacy _polyfill (e.g. is_dbo_null), does NOT
 # open/close Capture, and does NOT call exit or WM_CLOSE.
 #
-# The UTF-8 config sidecar contains exactly five lines:
+# The UTF-8 config sidecar contains five lines (or six with optional pages range):
 #   1. output directory
 #   2. PDF file name
 #   3. Ghostscript executable (gswin64c.exe)
 #   4. OrCAD PostScript printer name
 #   5. overwrite flag ("1" to allow replacing an existing PDF, "0" otherwise)
+#   6. optional page range "first-last" (1-based positive integers, e.g. "3-3" or "1-3")
 
 namespace eval ::AirBridgePdfExport {}
 
@@ -77,6 +78,7 @@ proc ::AirBridgePdfExport::run {} {
     set gs_exe ""
     set ps_driver ""
     set overwrite_flag "0"
+    set pages_spec ""
     set pdf_path ""
     set pdf_size 0
 
@@ -93,8 +95,9 @@ proc ::AirBridgePdfExport::run {} {
         close $config_fp
     }
 
-    if {[llength $config_values] != 5} {
-        return [::AirBridgePdfExport::finish "ERROR" "" 0 "PDF configuration sidecar must contain exactly five lines."]
+    set config_len [llength $config_values]
+    if {$config_len != 5 && $config_len != 6} {
+        return [::AirBridgePdfExport::finish "ERROR" "" 0 "PDF configuration sidecar must contain five lines (or six with optional pages range)."]
     }
 
     set out_dir [lindex $config_values 0]
@@ -102,12 +105,25 @@ proc ::AirBridgePdfExport::run {} {
     set gs_exe [lindex $config_values 2]
     set ps_driver [lindex $config_values 3]
     set overwrite_flag [lindex $config_values 4]
+    if {$config_len == 6} {
+        set pages_spec [string trim [lindex $config_values 5]]
+    }
 
     if {$out_dir eq "" || $pdf_name eq "" || $gs_exe eq "" || $ps_driver eq ""} {
         return [::AirBridgePdfExport::finish "ERROR" "" 0 "PDF configuration contains an empty required value."]
     }
     if {$overwrite_flag ne "0" && $overwrite_flag ne "1"} {
         return [::AirBridgePdfExport::finish "ERROR" "" 0 "PDF overwrite flag must be 0 or 1."]
+    }
+    set gs_page_args ""
+    if {$pages_spec ne ""} {
+        if {![regexp {^([1-9][0-9]*)-([1-9][0-9]*)$} $pages_spec _ first_page last_page]} {
+            return [::AirBridgePdfExport::finish "ERROR" "" 0 "PDF pages range must be first-last positive integers."]
+        }
+        if {$first_page > $last_page} {
+            return [::AirBridgePdfExport::finish "ERROR" "" 0 "PDF pages range start must not exceed end."]
+        }
+        set gs_page_args [format " -dFirstPage=%d -dLastPage=%d" $first_page $last_page]
     }
 
     if {[catch {file mkdir $out_dir} err]} {
@@ -165,7 +181,7 @@ proc ::AirBridgePdfExport::run {} {
     # Quote only the Ghostscript executable path (in case it contains spaces);
     # do NOT wrap the $::capPdfUtil::* variable arguments in braces (which [list]
     # would do), otherwise Tcl will not expand them at printPdfFromPS runtime.
-    set gs_cmd [format "{%s} -sDEVICE=pdfwrite -sOutputFile=\$::capPdfUtil::mPdfFilePath -dBATCH -dNOPAUSE -dSAFER \$::capPdfUtil::mPSFilePath" $gs_exe]
+    set gs_cmd [format "{%s} -sDEVICE=pdfwrite%s -sOutputFile=\$::capPdfUtil::mPdfFilePath -dBATCH -dNOPAUSE -dSAFER \$::capPdfUtil::mPSFilePath" $gs_exe $gs_page_args]
 
     set cfg_items [list \
         [format "\"outputDirectory\":%s" [::AirBridgePdfExport::json_quote $out_dir]] \

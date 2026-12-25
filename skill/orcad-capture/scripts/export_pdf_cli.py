@@ -165,6 +165,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Remote PDF filename (defaults to <OPJ stem>.pdf)",
     )
     parser.add_argument(
+        "--pages",
+        default=None,
+        help="Optional 1-based page number or contiguous range to export via Ghostscript (e.g. '3' or '1-3')",
+    )
+    parser.add_argument(
         "--workspace-root",
         default=DEFAULT_WORKSPACE_ROOT,
         help="Host-B root directory to bind as a Workspace",
@@ -564,8 +569,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         open_res = design.open_project(resolved["opj_path"], user_authorized=True, timeout_seconds=120.0)
         print(f"[OK] Active design: {open_res.active_design_name}", flush=True)
 
+        pages_label = f" (pages={args.pages})" if args.pages else ""
         print(
-            f"[3/4] Exporting PDF via '{args.ps_driver}' + Ghostscript -> "
+            f"[3/4] Exporting PDF via '{args.ps_driver}' + Ghostscript{pages_label} -> "
             f"{resolved['out_dir']}\\{resolved['pdf_name']}",
             flush=True,
         )
@@ -577,6 +583,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             gs_exe=args.gs,
             ps_driver=args.ps_driver,
             overwrite=bool(args.overwrite),
+            pages=args.pages,
             user_authorized=True,
             timeout_seconds=float(args.export_timeout),
             local_output_path=None if defer_pull else args.local_out,

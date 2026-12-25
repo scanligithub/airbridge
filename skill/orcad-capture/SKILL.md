@@ -18,6 +18,7 @@ python "<SKILL_DIR>\scripts\export_pdf_cli.py" --opj "<HOST_B_OPJ_PATH>" --local
 
 Default behavior (all overridable via CLI flags; run `--help` to see every option):
 - Uses the open-source **`Ghostscript PDF`** PostScript driver (`ghostpdf.inf`, `FILE:` port) and **`gswin64c.exe`** (no `MS Publisher Color Printer`).
+- Supports optional **`--pages "<N|N-M>"`** (e.g. `--pages 3` or `--pages 1-3`) to render only the requested 1-based page or contiguous range via Ghostscript `-dFirstPage` / `-dLastPage`.
 - Writes the remote PDF to `<workspace-root>\pdf_out_gs\<local-out basename>.pdf` when `--local-out` ends in `.pdf` (otherwise `<OPJ stem>.pdf`); pass `--pdf-name` / `--out-dir` to customize.
 - Fails fast **before** launching Capture if either the local `--local-out` file or the remote Host-B PDF already exists (unless `--local-overwrite` / `--overwrite` is explicitly passed).
 - When `--local-out` is provided, downloads the PDF to Host A in `<= 40 KiB` chunks with automatic HTTP `429 AGENT_RATE_LIMITED` backoff (same `request_id`), atomic `.part` write, and **SHA-256 verification** against Host B.
