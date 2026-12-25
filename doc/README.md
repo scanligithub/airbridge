@@ -1,6 +1,6 @@
 # AirBridge 文档索引
 
-当前发布基线：[`v2.4.0`](https://github.com/scanligithub/airbridge/releases/tag/v2.4.0)（`main@a71f1f31a5`）。
+当前发布基线：[`v2.5.0`](https://github.com/scanligithub/airbridge/releases/tag/v2.5.0)（[发布说明](RELEASE_NOTES_v2.5.0.md)）。
 
 > 本目录只保留**当前有效规范、核心架构决策（ADR）、里程碑验收报告与必要参考资料**。早期 `v0.1/v0.2` 草稿、已取消的 HTTPS/OAuth（G-01）方案、已被取代的旧过程文档及一次性 Runbook 已在 `v2.4.0` 之后清理（仍可在 [`v2.4.0` Tag](https://github.com/scanligithub/airbridge/tree/v2.4.0/doc) 历史快照中完整查阅）。
 
@@ -69,6 +69,7 @@
 | [P1.5-03：拆包前行为等价测试基线 v1.0](AirBridge_P1.5-03_拆包前行为等价测试基线_v1.0.md) | 拆包等价测试基线 |
 | [Phase 1.5 收口归档 v1.0](AirBridge_Phase1.5_收口归档_v1.0.md) | Phase 1.5 收口归档 |
 | [GitHub Actions Runtime Session 云端 A/B 验收配置](GitHub_Actions_Runtime_Session_AB验收配置.md) | 云端 CI 仿真双端验收说明 |
+| [AirBridge v2.5.0 Release Notes](RELEASE_NOTES_v2.5.0.md) | v2.5.0 正式发布说明与实机性能基线 |
 
 ---
 

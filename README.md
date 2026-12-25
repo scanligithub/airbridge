@@ -1,6 +1,6 @@
 # AirBridge
 
-物理网闸通用中继器 & EDA 自动化中枢 + 远程 Shell（v2.4）
+物理网闸通用中继器 & EDA 自动化中枢 + 远程 Shell（v2.5）
 
 ## 能力概览
 
@@ -61,7 +61,8 @@ build.bat
 
 ## 版本与下载
 
-- **最新正式版本**：[`v2.4.0`](https://github.com/scanligithub/airbridge/releases/tag/v2.4.0)（含官方 Windows x64 构建包与 `BUILD_INFO.txt` 校验）
+- **最新正式版本**：[`v2.5.0`](https://github.com/scanligithub/airbridge/releases/tag/v2.5.0)（[发布说明](doc/RELEASE_NOTES_v2.5.0.md)，含官方 Windows x64 构建包与 `BUILD_INFO.txt` 校验）
+- v2.5：MCP Gateway 一键 `Shell + EDA` Provision、零配置透明 Artifact-RFS zlib 快传、OrCAD Capture Ghostscript PDF 导出与原生 `--pages`
 - v2.4：远程 Shell、P2-03C Dynamic Workspace 与统一多 Agent MCP Gateway
 - v2.3：多版本 Cadence + 大文件吞吐
 
