@@ -424,7 +424,11 @@ class AntigravityIPCServer:
 
         self._principal = principal
         required_scope = self._required_scope(method, path)
-        if not principal.allows(required_scope):
+        if not principal.allows(required_scope) and not (
+            method == "POST"
+            and path == "/api/v1/artifacts/download"
+            and principal.allows("fs.read")
+        ):
           self._audit_reason = "AGENT_SCOPE_DENIED"
           self._reply_json(403, {
               "success": False,
@@ -1113,11 +1117,26 @@ class AntigravityIPCServer:
             self._reply_json(400, {"success": False, "request_id": rid, "state": "not_submitted", "error": {"code": exc.code, "message": exc.message}})
             return
           try:
-            from artifact_staging import ArtifactStagingError, ArtifactStagingService
-            staging_root = ArtifactStagingService().registry.get(
-                body.get("local_root_id"), "download"
+            from artifact_download import (
+                DEFAULT_LOCAL_ROOT_ID,
+                DEFAULT_MAX_FILE_BYTES,
+                default_artifact_download_dir,
             )
-            root_real = os.path.realpath(staging_root.path)
+            from artifact_staging import ArtifactStagingError, ArtifactStagingService
+            requested_root_id = body.get("local_root_id")
+            if requested_root_id == DEFAULT_LOCAL_ROOT_ID:
+              staging_root_id = DEFAULT_LOCAL_ROOT_ID
+              staging_root_path = default_artifact_download_dir()
+              staging_max_bytes = DEFAULT_MAX_FILE_BYTES
+              os.makedirs(staging_root_path, exist_ok=True)
+            else:
+              staging_root = ArtifactStagingService().registry.get(
+                  requested_root_id, "download"
+              )
+              staging_root_id = staging_root.local_root_id
+              staging_root_path = staging_root.path
+              staging_max_bytes = staging_root.max_file_bytes
+            root_real = os.path.realpath(staging_root_path)
             target_path = os.path.realpath(os.path.join(root_real, *local_rel.split("/")))
             if os.path.commonpath([root_real, target_path]) != root_real or target_path == root_real:
               raise ArtifactStagingError("STAGING_PATH_TRAVERSAL", "local_relative_path escapes staging root")
@@ -1136,10 +1155,10 @@ class AntigravityIPCServer:
               relative_path=remote_rel,
               owner_agent_id=agent,
               target_path=target_path,
-              local_root_id=staging_root.local_root_id,
+              local_root_id=staging_root_id,
               local_relative_path=local_rel,
               expected_sha256=body.get("expected_sha256"),
-              max_file_bytes=staging_root.max_file_bytes,
+              max_file_bytes=staging_max_bytes,
               overwrite=overwrite,
           )
           if not result.get("success"):

@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
 import time
 import uuid
@@ -53,6 +54,13 @@ DEFAULT_AGENT_ID = "antigravity"
 DEFAULT_AIRBRIDGE_EXE = (
     r"E:\download\AirBridge-Windows-x64-a71f1f31a514cb776e81d70ea6131b786c28d913\AirBridge.exe"
 )
+FAST_TRANSFER_THRESHOLD_BYTES = 100 * 1024  # < 100 KiB: small-chunk workspace_read; >= 100 KiB: Artifact-RFS fast download
+DEFAULT_ARTIFACT_LOCAL_ROOT_ID = "default-downloads"
+
+
+def default_artifact_download_dir() -> Path:
+    """Host-A per-user default download staging directory matching Core's default-downloads root."""
+    return Path.home() / "Downloads" / "AirBridgeDownloads"
 
 
 def _exe_from_mcp_config(agent_id: str, home: Optional[Path] = None) -> Optional[str]:
@@ -559,7 +567,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             flush=True,
         )
         exporter = CapturePdfExporter(adapter, queue, session)
-        use_artifact = bool(args.artifact_local_root_id)
+        defer_pull = bool(args.local_out) or bool(args.artifact_local_root_id)
         pdf_res = exporter.export_active_design(
             out_dir=resolved["out_dir"],
             pdf_name=resolved["pdf_name"],
@@ -568,33 +576,68 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             overwrite=bool(args.overwrite),
             user_authorized=True,
             timeout_seconds=float(args.export_timeout),
-            local_output_path=None if use_artifact else args.local_out,
+            local_output_path=None if defer_pull else args.local_out,
             local_overwrite=bool(args.local_overwrite),
         )
         print(f"[OK] Remote PDF: {pdf_res.pdf_path} ({pdf_res.pdf_size} bytes)", flush=True)
-        if use_artifact:
-            local_rel = args.artifact_local_relative_path or (
-                Path(args.local_out).name if args.local_out else resolved["pdf_name"]
+        if defer_pull:
+            should_use_fast = bool(args.artifact_local_root_id) or (
+                pdf_res.pdf_size >= FAST_TRANSFER_THRESHOLD_BYTES
             )
-            fast_res = try_artifact_download_pdf(
-                provider,
-                workspace_root=resolved["workspace_root"],
-                workspace_id=ws_id,
-                remote_pdf_path=pdf_res.pdf_path,
-                local_root_id=args.artifact_local_root_id,
-                local_relative_path=local_rel,
-                overwrite=bool(args.local_overwrite),
-                timeout_seconds=float(args.export_timeout),
-            )
-            if fast_res is not None:
+            fast_res = None
+            if should_use_fast:
+                effective_root_id = args.artifact_local_root_id or DEFAULT_ARTIFACT_LOCAL_ROOT_ID
+                is_default_root = effective_root_id == DEFAULT_ARTIFACT_LOCAL_ROOT_ID and not args.artifact_local_root_id
+                local_rel = args.artifact_local_relative_path or (
+                    f"{uuid.uuid4().hex[:8]}_{Path(args.local_out).name}"
+                    if (is_default_root and args.local_out)
+                    else (Path(args.local_out).name if args.local_out else resolved["pdf_name"])
+                )
                 print(
-                    f"[OK] Pulled via Artifact-RFS: root={fast_res.get('local_root_id')} "
-                    f"rel={fast_res.get('local_relative_path')} size={fast_res.get('size_bytes')} "
-                    f"sha256={fast_res.get('sha256')} elapsed={fast_res.get('elapsed_seconds')}s",
+                    f"[INFO] Size {pdf_res.pdf_size} bytes >= {FAST_TRANSFER_THRESHOLD_BYTES}; "
+                    f"using Artifact-RFS fast download ({effective_root_id})...",
                     flush=True,
                 )
-            elif args.local_out:
-                print("[INFO] Artifact-RFS unavailable; falling back to chunked workspace_read...", flush=True)
+                fast_res = try_artifact_download_pdf(
+                    provider,
+                    workspace_root=resolved["workspace_root"],
+                    workspace_id=ws_id,
+                    remote_pdf_path=pdf_res.pdf_path,
+                    local_root_id=effective_root_id,
+                    local_relative_path=local_rel,
+                    overwrite=True if is_default_root else bool(args.local_overwrite),
+                    timeout_seconds=float(args.export_timeout),
+                )
+                if fast_res is not None:
+                    if is_default_root and args.local_out:
+                        staged_path = default_artifact_download_dir() / local_rel
+                        dest_path = Path(args.local_out)
+                        dest_path.parent.mkdir(parents=True, exist_ok=True)
+                        if dest_path.exists() and not args.local_overwrite:
+                            raise FileExistsError(f"Local output already exists: {dest_path}")
+                        shutil.move(str(staged_path), str(dest_path))
+                        print(
+                            f"[OK] Pulled to Host A via Artifact-RFS: {dest_path} "
+                            f"(size={fast_res.get('size_bytes')}, sha256={fast_res.get('sha256')}, "
+                            f"elapsed={fast_res.get('elapsed_seconds')}s)",
+                            flush=True,
+                        )
+                    else:
+                        print(
+                            f"[OK] Pulled via Artifact-RFS: root={fast_res.get('local_root_id')} "
+                            f"rel={fast_res.get('local_relative_path')} size={fast_res.get('size_bytes')} "
+                            f"sha256={fast_res.get('sha256')} elapsed={fast_res.get('elapsed_seconds')}s",
+                            flush=True,
+                        )
+            if fast_res is None and args.local_out:
+                if should_use_fast:
+                    print("[INFO] Artifact-RFS unavailable; falling back to chunked workspace_read...", flush=True)
+                else:
+                    print(
+                        f"[INFO] Size {pdf_res.pdf_size} bytes < {FAST_TRANSFER_THRESHOLD_BYTES}; "
+                        "using chunked workspace_read...",
+                        flush=True,
+                    )
                 pull_res = pull_remote_file(
                     adapter,
                     remote_path=pdf_res.pdf_path,

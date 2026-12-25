@@ -14,7 +14,17 @@ import os
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Dict, Optional, Set
+
+
+DEFAULT_LOCAL_ROOT_ID = "default-downloads"
+DEFAULT_MAX_FILE_BYTES = 512 * 1024 * 1024  # 512 MiB
+
+
+def default_artifact_download_dir() -> str:
+    """Return a safe per-user default download staging dir (outside AirBridge control dir)."""
+    return str(Path.home() / "Downloads" / "AirBridgeDownloads")
 
 
 class ArtifactDownloadError(ValueError):
