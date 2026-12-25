@@ -9,6 +9,7 @@ on:
       - "skill/orcad-capture/**"
       - "test/test_orcad_capture_skill.py"
       - "test/test_orcad_capture_probe.py"
+      - "test/test_orcad_capture_phase1.py"
       - ".github/workflows/capture-skill-ci.yml"
   pull_request:
     branches:
@@ -18,6 +19,7 @@ on:
       - "skill/orcad-capture/**"
       - "test/test_orcad_capture_skill.py"
       - "test/test_orcad_capture_probe.py"
+      - "test/test_orcad_capture_phase1.py"
       - ".github/workflows/capture-skill-ci.yml"
   workflow_dispatch:
 
@@ -47,7 +49,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           python --version
-          python -m py_compile skill/orcad-capture/scripts/airbridge_client.py skill/orcad-capture/scripts/capture_session.py skill/orcad-capture/scripts/capture_probe.py skill/orcad-capture/scripts/probe_capabilities_cli.py
+          python -m py_compile skill/orcad-capture/scripts/airbridge_client.py skill/orcad-capture/scripts/capture_session.py skill/orcad-capture/scripts/capture_probe.py skill/orcad-capture/scripts/probe_capabilities_cli.py skill/orcad-capture/scripts/capture_xml.py skill/orcad-capture/scripts/schematic_ir.py skill/orcad-capture/scripts/schematic_xml.py
 
       - name: Run Capture Skill HTTP and session-model tests
         shell: pwsh
@@ -55,3 +57,4 @@ jobs:
           $ErrorActionPreference = "Stop"
           python -m unittest discover -s test -p "test_orcad_capture_skill.py" -v
           python -m unittest discover -s test -p "test_orcad_capture_probe.py" -v
+          python -m unittest discover -s test -p "test_orcad_capture_phase1.py" -v
