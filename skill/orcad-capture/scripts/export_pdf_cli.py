@@ -660,7 +660,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     overwrite=bool(args.local_overwrite),
                 )
                 print(
-                    f"[OK] Pulled to Host A: {pull_res['local_path']} (sha256={pull_res['sha256']})",
+                    f"[OK] Pulled to Host A: {pull_res.local_path} "
+                    f"(size={pull_res.size}, sha256={pull_res.sha256}, chunks={pull_res.chunk_count})",
                     flush=True,
                 )
         elif pdf_res.local_path:
