@@ -539,6 +539,60 @@ class CaptureStartupCoordinatorTests(TestCase):
         ]
         self.assertEqual(len(starts), 1)
 
+    def test_wait_for_started_process_retries_incomplete_metadata_until_ready(self):
+        class _FlakyInspector:
+            def __init__(self, first, second):
+                self._items = [first, second]
+                self.calls = 0
+
+            def inspect(self):
+                idx = min(self.calls, len(self._items) - 1)
+                self.calls += 1
+                return self._items[idx]
+
+        incomplete = CaptureProcessCandidate(
+            pid=4840,
+            executable_path=self.config.capture_exe_path,
+            file_version=None,
+            started_at_utc="2026-12-28T01:07:26.471916Z",
+        )
+        complete = CaptureProcessCandidate(
+            pid=4840,
+            executable_path=self.config.capture_exe_path,
+            file_version=self.config.expected_capture_version,
+            started_at_utc="2026-12-28T01:07:26.471916Z",
+        )
+        inspector = _FlakyInspector([incomplete], [complete])
+        coord = CaptureStartupCoordinator(
+            self.client,
+            self.config,
+            inspector=inspector,
+            process_discovery_timeout_seconds=10.0,
+            sleep_fn=lambda _s: None,
+        )
+        cand = coord._wait_for_started_process(4840, "2026-12-28T01:07:26.000000Z")
+        self.assertEqual(cand.file_version, self.config.expected_capture_version)
+        self.assertEqual(inspector.calls, 2)
+
+        # Wrong (non-empty) version must still fail closed immediately without retrying
+        wrong = CaptureProcessCandidate(
+            pid=4840,
+            executable_path=self.config.capture_exe_path,
+            file_version="16.6-2012",
+            started_at_utc="2026-12-28T01:07:26.471916Z",
+        )
+        bad_inspector = _FlakyInspector([wrong], [complete])
+        bad_coord = CaptureStartupCoordinator(
+            self.client,
+            self.config,
+            inspector=bad_inspector,
+            process_discovery_timeout_seconds=10.0,
+            sleep_fn=lambda _s: None,
+        )
+        with self.assertRaises(CaptureStartupOutcomeUnknown):
+            bad_coord._wait_for_started_process(4840, "2026-12-28T01:07:26.000000Z")
+        self.assertEqual(bad_inspector.calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
