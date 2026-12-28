@@ -90,8 +90,8 @@ The HTTP client rejects non-loopback API origins so that a Bearer token cannot b
 1. Export/reuse a real Design Cache or `.olb` XML via `XMATIC_DSN2XML` / `XMATIC_OLB2XML` and load with `CacheSymbolLibrary.from_xml()`.
 2. Describe the circuit semantically in JSON/IR and lay out via `layout_power_module_json()` (or explicit `PageIR`).
 3. Emit single/multi-page XML via `build_design_xml()` / `build_multi_page_design_xml()` and validate against official `dsn.xsd`.
-4. Convert to `.dsn` via `CaptureXmlCoordinator.xml_to_dsn()` (copy-on-write new directory), open with `CaptureDesignCoordinator.open_project()`, verify `IS_MODIFIED=0` and `reconcile_ir_with_inspect_json()`.
-5. Export PDF via `export_pdf_cli.py` (Ghostscript PDF) for visual inspection, optionally run `CaptureDrcCoordinator.run_drc()` and `CaptureBomCoordinator.export_bom()`, then exit gracefully.
+4. Upload XML/OPJ files to Host B strictly via `capture_pdf_export.push_remote_file()` (never write ad-hoc chunked upload loops; it enforces `mode="w"`→`"a"`, HTTP `429` backoff with identical `request_id`, cumulative chunk size checks, and final SHA-256 verification). Convert to `.dsn` via `CaptureXmlCoordinator.xml_to_dsn()` (copy-on-write new directory), open with `CaptureDesignCoordinator.open_project()`, verify `IS_MODIFIED=0` and `reconcile_ir_with_inspect_json()`.
+5. Export PDF via `export_pdf_cli.py` (Ghostscript PDF) for visual inspection, optionally run `CaptureDrcCoordinator.run_drc()` and `CaptureBomCoordinator.export_bom()`, download artifacts via `pull_remote_file()` (or Artifact-RFS for `>= 100 KiB`), then exit gracefully and close all opened Workspaces in a `finally` block.
 
 ### Core Session, Transport & PDF Export
 
