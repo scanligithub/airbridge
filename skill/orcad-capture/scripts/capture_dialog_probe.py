@@ -34,6 +34,10 @@ DIALOG_KEYWORDS = (
     "error",
 )
 
+# Capture 17.2 may expose its benign About/splash window as class #32770 during
+# startup even while the Tcl Bridge queue is healthy and responsive.
+BENIGN_DIALOG_TITLES = frozenset({"about orcad capture"})
+
 
 class CaptureDialogProbeError(RuntimeError):
     """Raised when the read-only Win32 dialog probe itself fails."""
@@ -95,11 +99,13 @@ class DialogProbeResult:
 
 
 def is_modal_dialog_window(class_name: str, title: str) -> bool:
-    """Return True for Win32 ``#32770`` dialogs or known blocking titles."""
+    """Return True for blocking Win32 ``#32770`` dialogs or known blocking titles."""
+    clean_title = str(title or "").strip().lower()
+    if clean_title in BENIGN_DIALOG_TITLES:
+        return False
     if str(class_name or "").strip() == "#32770":
         return True
-    lowered = str(title or "").lower()
-    return any(kw in lowered for kw in DIALOG_KEYWORDS)
+    return any(kw in clean_title for kw in DIALOG_KEYWORDS)
 
 
 def build_dialog_probe_command(pid: int) -> str:
@@ -208,8 +214,15 @@ def inspect_capture_dialogs(
 ) -> DialogProbeResult:
     """Run a read-only Win32 dialog scan against ``pid`` on Host B."""
     cmd = build_dialog_probe_command(pid)
+    rid = str(uuid.uuid4())
     resp = call_with_rate_limit_backoff(
-        lambda: adapter.shell_execute(cmd, request_id=str(uuid.uuid4()), timeout=int(timeout_seconds))
+        lambda: adapter.shell_execute(
+            cmd,
+            shell="powershell",
+            task_timeout_seconds=int(timeout_seconds),
+            async_mode=False,
+            request_id=rid,
+        )
     )
     return parse_dialog_probe_response(resp, expected_pid=pid)
 

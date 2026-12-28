@@ -76,8 +76,24 @@ class _FakeAdapter:
         self.responses = list(responses)
         self.commands = []
 
-    def shell_execute(self, command, *, request_id=None, timeout=30):
-        self.commands.append(command)
+    def shell_execute(
+        self,
+        command,
+        *,
+        shell="powershell",
+        task_timeout_seconds=30,
+        async_mode=False,
+        request_id=None,
+    ):
+        self.commands.append(
+            {
+                "command": command,
+                "shell": shell,
+                "task_timeout_seconds": task_timeout_seconds,
+                "async_mode": async_mode,
+                "request_id": request_id,
+            }
+        )
         return self.responses.pop(0)
 
 
@@ -468,6 +484,7 @@ class CaptureDialogProbeTests(TestCase):
     def test_modal_dialog_detection_and_fail_fast(self):
         self.assertTrue(is_modal_dialog_window("#32770", "OrCAD Capture"))
         self.assertTrue(is_modal_dialog_window("CustomDlg", "Missing Library Warning"))
+        self.assertFalse(is_modal_dialog_window("#32770", "About OrCAD Capture"))
         self.assertFalse(is_modal_dialog_window("Afx:00400000", "OrCAD Capture CIS - [RK3588.DSN]"))
 
         cmd = build_dialog_probe_command(4321)
