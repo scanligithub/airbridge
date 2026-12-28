@@ -262,6 +262,31 @@ def build_capture_result_envelope(
     return ("\n".join(lines) + "\n").encode("ascii")
 
 
+DEFAULT_MAX_RATE_LIMIT_RETRIES = 5
+
+
+def _rate_limit_retry_after(exc: AirBridgeHTTPError) -> Optional[float]:
+    """Return bounded wait seconds for HTTP 429 AGENT_RATE_LIMITED, else None."""
+    if getattr(exc, "status_code", None) != 429:
+        return None
+    payload = getattr(exc, "payload", None)
+    err = payload.get("error") if isinstance(payload, Mapping) else payload
+    code = ""
+    raw_delay: Any = None
+    if isinstance(err, Mapping):
+        code = str(err.get("code") or "").strip().upper()
+        raw_delay = err.get("retry_after_seconds")
+    elif isinstance(err, str):
+        code = err.strip().upper()
+    if code and code != "AGENT_RATE_LIMITED":
+        return None
+    try:
+        delay = float(raw_delay) if raw_delay is not None else 5.0
+    except (TypeError, ValueError):
+        delay = 5.0
+    return max(0.1, min(delay, 60.0))
+
+
 class CaptureTclQueue:
     """Submit one authorized Tcl script and reconcile only by its original ID."""
 
@@ -275,6 +300,7 @@ class CaptureTclQueue:
         inspector: Optional[CaptureProcessInspector] = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         monotonic_fn: Callable[[], float] = time.monotonic,
+        max_rate_limit_retries: int = DEFAULT_MAX_RATE_LIMIT_RETRIES,
     ):
         if client is None or not callable(getattr(client, "filesystem", None)):
             raise TypeError("client must provide filesystem()")
@@ -295,6 +321,24 @@ class CaptureTclQueue:
         )
         self.sleep_fn = sleep_fn
         self.monotonic_fn = monotonic_fn
+        self.max_rate_limit_retries = max(0, int(max_rate_limit_retries))
+
+    def _call_with_rate_limit_backoff(self, fn: Callable[[], Any]) -> Any:
+        """Retry only gateway-rejected HTTP 429 AGENT_RATE_LIMITED calls.
+
+        Each caller passes a fixed idempotent ``request_id`` so retries never
+        mint a new identity or duplicate a published Tcl request.
+        """
+        attempts = 0
+        while True:
+            try:
+                return fn()
+            except AirBridgeHTTPError as exc:
+                delay = _rate_limit_retry_after(exc)
+                if delay is None or attempts >= self.max_rate_limit_retries:
+                    raise
+                attempts += 1
+                self.sleep_fn(delay)
 
     def _assert_exit_intent_allows_submit(
         self, request_id: str, exit_intent_request_id: Optional[str]
@@ -428,12 +472,14 @@ class CaptureTclQueue:
 
         try:
             create_command = build_create_request_staging_command(staging_path)
-            create_response = self.client.shell_execute(
-                create_command,
-                shell="powershell",
-                task_timeout_seconds=self.config.shell_timeout_seconds,
-                async_mode=False,
-                request_id=create_staging_request_id,
+            create_response = self._call_with_rate_limit_backoff(
+                lambda: self.client.shell_execute(
+                    create_command,
+                    shell="powershell",
+                    task_timeout_seconds=self.config.shell_timeout_seconds,
+                    async_mode=False,
+                    request_id=create_staging_request_id,
+                )
             )
             self._unwrap_create_staging_response(
                 create_response, create_staging_request_id, staging_path
@@ -442,16 +488,19 @@ class CaptureTclQueue:
             uploaded_length = 0
             for index, chunk in enumerate(envelope_chunks):
                 chunk_request_id = upload_chunk_request_ids[index]
-                upload_receipt = self.client.filesystem(
-                    "write",
-                    {
-                        "path": staging_path,
-                        "content": base64.b64encode(chunk).decode("ascii"),
-                        "is_base64": True,
-                        "mode": "a",
-                        "request_id": chunk_request_id,
-                    },
-                    timeout_seconds=self.config.shell_timeout_seconds + 10,
+                chunk_b64 = base64.b64encode(chunk).decode("ascii")
+                upload_receipt = self._call_with_rate_limit_backoff(
+                    lambda b64=chunk_b64, cid=chunk_request_id: self.client.filesystem(
+                        "write",
+                        {
+                            "path": staging_path,
+                            "content": b64,
+                            "is_base64": True,
+                            "mode": "a",
+                            "request_id": cid,
+                        },
+                        timeout_seconds=self.config.shell_timeout_seconds + 10,
+                    )
                 )
                 uploaded_length += len(chunk)
                 if not isinstance(upload_receipt, Mapping) or upload_receipt.get("success") is not True:
@@ -493,12 +542,14 @@ class CaptureTclQueue:
                 envelope_sha256,
                 len(envelope),
             )
-            shell_response = self.client.shell_execute(
-                publish_command,
-                shell="powershell",
-                task_timeout_seconds=self.config.shell_timeout_seconds,
-                async_mode=False,
-                request_id=publish_request_id,
+            shell_response = self._call_with_rate_limit_backoff(
+                lambda: self.client.shell_execute(
+                    publish_command,
+                    shell="powershell",
+                    task_timeout_seconds=self.config.shell_timeout_seconds,
+                    async_mode=False,
+                    request_id=publish_request_id,
+                )
             )
             receipt = self._unwrap_publish_response(
                 shell_response,

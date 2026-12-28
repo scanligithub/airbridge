@@ -620,7 +620,8 @@ class CapturePdfExporter:
         return dict(payload)
 
     def _rfs_mkdir(self, remote_dir: str) -> None:
-        resp = self.client.filesystem(
+        resp = _fs_call_with_rate_limit_backoff(
+            self.client,
             "mkdir",
             {"path": remote_dir, "parents": True, "request_id": str(uuid.uuid4())},
         )
@@ -630,7 +631,8 @@ class CapturePdfExporter:
             )
 
     def _rfs_write_utf8(self, remote_path: str, content: str) -> None:
-        resp = self.client.filesystem(
+        resp = _fs_call_with_rate_limit_backoff(
+            self.client,
             "write",
             {
                 "path": remote_path,
