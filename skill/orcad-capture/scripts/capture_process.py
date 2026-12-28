@@ -10,10 +10,13 @@ from __future__ import annotations
 
 import json
 import ntpath
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import Enum
 from typing import Any, Mapping, Optional, Sequence
+
+from airbridge_client import call_with_rate_limit_backoff
 
 
 MAX_INVENTORY_OUTPUT_BYTES = 256 * 1024
@@ -322,11 +325,16 @@ class CaptureProcessInspector:
         self.shell_timeout_seconds = shell_timeout_seconds
 
     def inspect(self) -> tuple[CaptureProcessCandidate, ...]:
-        response = self._client.shell_execute(
-            build_capture_inventory_command(),
-            shell="powershell",
-            task_timeout_seconds=self.shell_timeout_seconds,
-            async_mode=False,
+        rid = str(uuid.uuid4())
+        command = build_capture_inventory_command()
+        response = call_with_rate_limit_backoff(
+            lambda: self._client.shell_execute(
+                command,
+                shell="powershell",
+                task_timeout_seconds=self.shell_timeout_seconds,
+                async_mode=False,
+                request_id=rid,
+            )
         )
         if not isinstance(response, Mapping):
             raise CaptureProcessInventoryError(

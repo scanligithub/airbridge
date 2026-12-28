@@ -12,6 +12,7 @@ import json
 import math
 import os
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -325,3 +326,48 @@ class AirBridgeClient:
             payload or {},
             timeout_seconds=timeout_seconds,
         )
+
+
+DEFAULT_RATE_LIMIT_MAX_RETRIES = 12
+
+
+def rate_limit_retry_after(exc: AirBridgeHTTPError) -> Optional[float]:
+    """Return bounded retry delay (seconds) for HTTP 429 AGENT_RATE_LIMITED, else None."""
+    if getattr(exc, "status_code", None) != 429:
+        return None
+    payload = exc.payload if isinstance(exc.payload, Mapping) else {}
+    error_obj = payload.get("error")
+    code = ""
+    raw_delay: Any = None
+    if isinstance(error_obj, Mapping):
+        code = str(error_obj.get("code") or "").strip().upper()
+        raw_delay = error_obj.get("retry_after_seconds")
+    elif isinstance(error_obj, str):
+        code = error_obj.strip().upper()
+    if code and code != "AGENT_RATE_LIMITED":
+        return None
+    try:
+        delay = float(raw_delay) if raw_delay is not None else 5.0
+    except (TypeError, ValueError):
+        delay = 5.0
+    return max(0.5, min(delay, 60.0))
+
+
+def call_with_rate_limit_backoff(
+    fn: Callable[[], Any],
+    *,
+    max_retries: int = DEFAULT_RATE_LIMIT_MAX_RETRIES,
+    sleep_fn: Optional[Callable[[float], None]] = None,
+) -> Any:
+    """Retry a preflight/idempotent AirBridge call only on HTTP 429 AGENT_RATE_LIMITED."""
+    sleeper = sleep_fn if sleep_fn is not None else time.sleep
+    attempts = 0
+    while True:
+        try:
+            return fn()
+        except AirBridgeHTTPError as exc:
+            delay = rate_limit_retry_after(exc)
+            if delay is None or attempts >= max(0, int(max_retries)):
+                raise
+            attempts += 1
+            sleeper(delay)
