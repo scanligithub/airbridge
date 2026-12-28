@@ -218,8 +218,15 @@ def stage_dsn_copy(
     cmd, staged_dsn = build_stage_dsn_command(
         src_dsn, staging_root, staged_stem=staged_stem, overwrite=overwrite
     )
+    rid = str(uuid.uuid4())
     resp = call_with_rate_limit_backoff(
-        lambda: adapter.shell_execute(cmd, request_id=str(uuid.uuid4()), timeout=int(timeout_seconds))
+        lambda: adapter.shell_execute(
+            cmd,
+            shell="powershell",
+            task_timeout_seconds=int(timeout_seconds),
+            async_mode=False,
+            request_id=rid,
+        )
     )
     data = _extract_shell_json(resp, "stage_dsn_copy")
     if not data.get("ok"):
@@ -257,8 +264,15 @@ def check_lck_delta(
         "$lcks = @(Get-ChildItem -LiteralPath $d -Filter '*.lck' -File -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name | Sort-Object); "
         "@{ok=$true;lcks=$lcks} | ConvertTo-Json -Compress"
     )
+    rid = str(uuid.uuid4())
     resp = call_with_rate_limit_backoff(
-        lambda: adapter.shell_execute(cmd, request_id=str(uuid.uuid4()), timeout=int(timeout_seconds))
+        lambda: adapter.shell_execute(
+            cmd,
+            shell="powershell",
+            task_timeout_seconds=int(timeout_seconds),
+            async_mode=False,
+            request_id=rid,
+        )
     )
     data = _extract_shell_json(resp, "check_lck_delta")
     after = tuple(str(x) for x in (data.get("lcks") or ()))

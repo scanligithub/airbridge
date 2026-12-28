@@ -208,8 +208,15 @@ def inspect_capture_dialogs(
 ) -> DialogProbeResult:
     """Run a read-only Win32 dialog scan against ``pid`` on Host B."""
     cmd = build_dialog_probe_command(pid)
+    rid = str(uuid.uuid4())
     resp = call_with_rate_limit_backoff(
-        lambda: adapter.shell_execute(cmd, request_id=str(uuid.uuid4()), timeout=int(timeout_seconds))
+        lambda: adapter.shell_execute(
+            cmd,
+            shell="powershell",
+            task_timeout_seconds=int(timeout_seconds),
+            async_mode=False,
+            request_id=rid,
+        )
     )
     return parse_dialog_probe_response(resp, expected_pid=pid)
 

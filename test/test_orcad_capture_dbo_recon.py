@@ -76,8 +76,24 @@ class _FakeAdapter:
         self.responses = list(responses)
         self.commands = []
 
-    def shell_execute(self, command, *, request_id=None, timeout=30):
-        self.commands.append(command)
+    def shell_execute(
+        self,
+        command,
+        *,
+        shell="powershell",
+        task_timeout_seconds=30,
+        async_mode=False,
+        request_id=None,
+    ):
+        self.commands.append(
+            {
+                "command": command,
+                "shell": shell,
+                "task_timeout_seconds": task_timeout_seconds,
+                "async_mode": async_mode,
+                "request_id": request_id,
+            }
+        )
         return self.responses.pop(0)
 
 
