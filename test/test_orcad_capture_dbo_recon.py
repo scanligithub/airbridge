@@ -484,6 +484,7 @@ class CaptureDialogProbeTests(TestCase):
     def test_modal_dialog_detection_and_fail_fast(self):
         self.assertTrue(is_modal_dialog_window("#32770", "OrCAD Capture"))
         self.assertTrue(is_modal_dialog_window("CustomDlg", "Missing Library Warning"))
+        self.assertFalse(is_modal_dialog_window("#32770", "About OrCAD Capture"))
         self.assertFalse(is_modal_dialog_window("Afx:00400000", "OrCAD Capture CIS - [RK3588.DSN]"))
 
         cmd = build_dialog_probe_command(4321)
