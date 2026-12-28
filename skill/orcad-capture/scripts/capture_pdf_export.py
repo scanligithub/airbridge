@@ -50,6 +50,7 @@ class CapturePdfOutcomeUnknown(CapturePdfExportError):
 
 
 DEFAULT_PULL_CHUNK_BYTES = 40960
+DEFAULT_PUSH_CHUNK_BYTES = 24576
 DEFAULT_MAX_RATE_LIMIT_RETRIES = 12
 
 
@@ -57,6 +58,15 @@ DEFAULT_MAX_RATE_LIMIT_RETRIES = 12
 class PulledFileResult:
     remote_path: str
     local_path: str
+    size: int
+    sha256: str
+    chunk_count: int
+
+
+@dataclass(frozen=True)
+class PushedFileResult:
+    local_path: str
+    remote_path: str
     size: int
     sha256: str
     chunk_count: int
@@ -249,6 +259,143 @@ def _fs_call_with_rate_limit_backoff(
                 "Workspace {} failed for {}".format(action, args.get("path", ""))
             )
         return dict(resp)
+
+
+def push_remote_file(
+    client: Any,
+    local_path: str | Path,
+    remote_path: str,
+    *,
+    chunk_bytes: int = DEFAULT_PUSH_CHUNK_BYTES,
+    overwrite: bool = False,
+    ensure_parent_dir: bool = True,
+    max_rate_limit_retries: int = DEFAULT_MAX_RATE_LIMIT_RETRIES,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> PushedFileResult:
+    """Upload a local Host-A file to a bound Host-B Workspace with SHA-256 verification.
+
+    Uses ``mode="w"`` for the first chunk and strictly ``mode="a"`` for every
+    subsequent chunk (<= 40 KiB), backs off cleanly on HTTP 429
+    ``AGENT_RATE_LIMITED`` while reusing the exact same ``request_id`` per chunk,
+    checks cumulative receipt size after each chunk, and verifies final remote
+    size and SHA-256 via ``stat``.
+    """
+    source = Path(local_path)
+    if not source.is_file():
+        raise CapturePdfExportError("local_path does not exist or is not a file: {}".format(source))
+    clean_remote = str(remote_path or "").strip()
+    if not clean_remote or not PureWindowsPath(clean_remote).is_absolute():
+        raise ValueError("remote_path must be an absolute Host-B Windows path")
+    if (
+        isinstance(chunk_bytes, bool)
+        or not isinstance(chunk_bytes, int)
+        or not 1 <= chunk_bytes <= DEFAULT_PULL_CHUNK_BYTES
+    ):
+        raise ValueError("chunk_bytes must be between 1 and {}".format(DEFAULT_PULL_CHUNK_BYTES))
+
+    # Non-overwrite guard via read-only stat before touching the remote file
+    if not overwrite:
+        try:
+            existing = _fs_call_with_rate_limit_backoff(
+                client,
+                "stat",
+                {"path": clean_remote, "request_id": str(uuid.uuid4())},
+                max_retries=max_rate_limit_retries,
+                sleep_fn=sleep_fn,
+            )
+            if isinstance(existing, Mapping) and existing.get("exists") is not False:
+                if existing.get("is_dir") is True:
+                    raise CapturePdfExportError("remote_path is a directory: {}".format(clean_remote))
+                if existing.get("size") is not None or existing.get("exists") is True:
+                    raise CapturePdfExportError(
+                        "Remote file already exists: {}. Pass overwrite=True only when replacement is intended.".format(
+                            clean_remote
+                        )
+                    )
+        except AirBridgeHTTPError as exc:
+            if getattr(exc, "status_code", None) != 404:
+                raise
+
+    if ensure_parent_dir:
+        parent = str(PureWindowsPath(clean_remote).parent)
+        if parent and parent != clean_remote:
+            _fs_call_with_rate_limit_backoff(
+                client,
+                "mkdir",
+                {"path": parent, "parents": True, "request_id": str(uuid.uuid4())},
+                max_retries=max_rate_limit_retries,
+                sleep_fn=sleep_fn,
+            )
+
+    data = source.read_bytes()
+    local_size = len(data)
+    local_sha256 = hashlib.sha256(data).hexdigest()
+
+    offset = 0
+    chunk_count = 0
+    while offset < local_size or chunk_count == 0:
+        piece = data[offset : offset + chunk_bytes]
+        mode = "w" if chunk_count == 0 else "a"
+        chunk_req_id = str(uuid.uuid4())
+        receipt = _fs_call_with_rate_limit_backoff(
+            client,
+            "write",
+            {
+                "path": clean_remote,
+                "content": base64.b64encode(piece).decode("ascii"),
+                "is_base64": True,
+                "mode": mode,
+                "request_id": chunk_req_id,
+            },
+            max_retries=max_rate_limit_retries,
+            sleep_fn=sleep_fn,
+        )
+        if not isinstance(receipt, Mapping) or receipt.get("success") is not True:
+            raise CapturePdfExportError(
+                "Remote write failed at chunk {} (offset {}) for {}".format(chunk_count, offset, clean_remote)
+            )
+        offset += len(piece)
+        chunk_count += 1
+        rec_size = receipt.get("size", receipt.get("total_size"))
+        if isinstance(rec_size, int) and not isinstance(rec_size, bool) and rec_size != offset:
+            raise CapturePdfExportError(
+                "Remote chunk write size mismatch for {}: expected {}, got {}".format(
+                    clean_remote, offset, rec_size
+                )
+            )
+        if not piece:
+            break
+
+    st = _fs_call_with_rate_limit_backoff(
+        client,
+        "stat",
+        {"path": clean_remote, "request_id": str(uuid.uuid4())},
+        max_retries=max_rate_limit_retries,
+        sleep_fn=sleep_fn,
+    )
+    if st.get("exists") is False or st.get("is_dir") is True:
+        raise CapturePdfExportError("Uploaded remote file missing or is a directory: {}".format(clean_remote))
+    remote_size = st.get("size", st.get("total_size", st.get("length")))
+    if isinstance(remote_size, bool) or not isinstance(remote_size, int) or remote_size != local_size:
+        raise CapturePdfExportError(
+            "Uploaded file size mismatch for {}: expected {}, got {}".format(
+                clean_remote, local_size, remote_size
+            )
+        )
+    remote_sha = str(st.get("sha256") or "").strip().lower()
+    if remote_sha and remote_sha != local_sha256:
+        raise CapturePdfExportError(
+            "Uploaded file SHA-256 mismatch for {}: expected {}, got {}".format(
+                clean_remote, local_sha256, remote_sha
+            )
+        )
+    return PushedFileResult(
+        local_path=str(source),
+        remote_path=clean_remote,
+        size=local_size,
+        sha256=local_sha256,
+        chunk_count=chunk_count,
+    )
 
 
 def pull_remote_file(

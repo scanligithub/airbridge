@@ -788,6 +788,83 @@ class CapturePdfExportTests(TestCase):
             self.assertEqual(parsed_bad["STATUS"], "ERROR")
             self.assertIn("must not exceed", parsed_bad["MESSAGE"])
 
+    def test_push_remote_file_chunked_backoff_overwrite_and_sha_check(self):
+        import base64
+        import hashlib
+        from airbridge_client import AirBridgeHTTPError
+        from capture_pdf_export import push_remote_file
+
+        class _UploadClient:
+            def __init__(self, *, exists: bool = False, fail_429_once: bool = False, corrupt_sha: bool = False, bad_chunk_size: bool = False):
+                self.exists = exists
+                self.fail_429_once = fail_429_once
+                self.corrupt_sha = corrupt_sha
+                self.bad_chunk_size = bad_chunk_size
+                self._failed = False
+                self.buf = bytearray()
+                self.modes: list[str] = []
+                self.req_ids: list[str] = []
+                self.mkdir_called = False
+
+            def filesystem(self, action, payload, **_kwargs):
+                if action == "stat":
+                    if not self.buf and not self.exists:
+                        return {"success": True, "exists": False}
+                    sha = "0" * 64 if self.corrupt_sha else hashlib.sha256(self.buf).hexdigest()
+                    return {"success": True, "exists": True, "is_dir": False, "size": len(self.buf), "sha256": sha}
+                if action == "mkdir":
+                    self.mkdir_called = True
+                    return {"success": True}
+                if action == "write":
+                    rid = payload["request_id"]
+                    self.req_ids.append(rid)
+                    if self.fail_429_once and not self._failed:
+                        self._failed = True
+                        raise AirBridgeHTTPError(429, {"error": {"code": "AGENT_RATE_LIMITED", "retry_after_seconds": 0.2}})
+                    mode = payload["mode"]
+                    self.modes.append(mode)
+                    chunk = base64.b64decode(payload["content"])
+                    if mode == "w":
+                        self.buf = bytearray(chunk)
+                    else:
+                        self.buf.extend(chunk)
+                    reported = len(self.buf) - 1 if self.bad_chunk_size else len(self.buf)
+                    return {"success": True, "size": reported}
+                raise AssertionError(f"unexpected action: {action}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "big.xml"
+            payload_bytes = b"<Design>" + b"A" * 10000 + b"</Design>"
+            src.write_bytes(payload_bytes)
+            expected_sha = hashlib.sha256(payload_bytes).hexdigest()
+
+            # Happy path: 3 chunks (4000, 4000, 2017) with 1 transient 429 on chunk 0
+            c = _UploadClient(fail_429_once=True)
+            sleeps: list[float] = []
+            res = push_remote_file(
+                c, src, r"E:\_airbridge_temp\sub\big.xml", chunk_bytes=4000, sleep_fn=sleeps.append
+            )
+            self.assertTrue(c.mkdir_called)
+            self.assertEqual(c.modes, ["w", "a", "a"])
+            self.assertEqual(bytes(c.buf), payload_bytes)
+            self.assertEqual(sleeps, [0.2])
+            self.assertEqual(c.req_ids[0], c.req_ids[1])
+            self.assertEqual(res.chunk_count, 3)
+            self.assertEqual(res.size, len(payload_bytes))
+            self.assertEqual(res.sha256, expected_sha)
+
+            # Non-overwrite guard refuses existing remote file
+            with self.assertRaises(CapturePdfExportError):
+                push_remote_file(_UploadClient(exists=True), src, r"E:\_airbridge_temp\sub\big.xml")
+
+            # Cumulative chunk size mismatch fails immediately
+            with self.assertRaises(CapturePdfExportError):
+                push_remote_file(_UploadClient(bad_chunk_size=True), src, r"E:\_airbridge_temp\sub\big.xml", chunk_bytes=4000)
+
+            # Final SHA-256 mismatch fails loudly
+            with self.assertRaises(CapturePdfExportError):
+                push_remote_file(_UploadClient(corrupt_sha=True), src, r"E:\_airbridge_temp\sub\big.xml", chunk_bytes=4000)
+
 
 if __name__ == "__main__":
     main()
