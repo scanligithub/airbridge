@@ -158,14 +158,37 @@ proc ::AirBridgePdfExport::run {} {
         return [::AirBridgePdfExport::finish "ERROR" $pdf_path 0 "Cannot bind active DboDesign object: $err"]
     }
 
-    # Ensure the active design root is selected in Project Manager before
-    # CapPdfPrint runs; otherwise Capture 17.2 may return early with no PDF.
+    # Select the active design's root schematic in Project Manager before
+    # CapPdfPrint runs. Capture 17.2 expects PM tree labels ("Design Resources",
+    # "./<dsn>", "<root_schematic>") rather than a full filesystem path; without
+    # a valid selection, CapPdfPrint may emit a 0-byte CapOutput.ps on newly
+    # generated OPJ files that lack a persisted (Select ...) entry.
     catch {
+        catch {SelectPMItem "Design Resources"}
         set lDesignNameObj [DboTclHelper_sMakeCString]
         $design GetName $lDesignNameObj
         set lDesignPath [DboTclHelper_sGetConstCharPtr $lDesignNameObj]
         if {$lDesignPath ne ""} {
-            SelectPMItem $lDesignPath
+            set lDsnTail [file tail $lDesignPath]
+            if {[catch {SelectPMItem "./[string tolower $lDsnTail]"}]} {
+                catch {SelectPMItem "./$lDsnTail"}
+            }
+        }
+        set lRootSchName ""
+        catch {
+            set lRootSch [$design GetRoot]
+            if {![::AirBridgePdfExport::is_null_dbo $lRootSch]} {
+                set lSchNameObj [DboTclHelper_sMakeCString]
+                $lRootSch GetName $lSchNameObj
+                set lRootSchName [DboTclHelper_sGetConstCharPtr $lSchNameObj]
+            }
+        }
+        if {$lRootSchName ne ""} {
+            if {[catch {SelectPMItem $lRootSchName}]} {
+                catch {SelectPMItem "Schematic"}
+            }
+        } else {
+            catch {SelectPMItem "Schematic"}
         }
     }
 

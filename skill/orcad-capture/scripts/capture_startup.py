@@ -869,11 +869,19 @@ class CaptureStartupCoordinator:
                     )
                 if (
                     not candidate.executable_path
-                    or _normalize_windows_path(candidate.executable_path)
-                    != _normalize_windows_path(str(self.config.capture_exe_path))
                     or not candidate.file_version
-                    or candidate.file_version != self.config.expected_capture_version
                     or not candidate.started_at_utc
+                ):
+                    if self.monotonic_fn() >= deadline:
+                        raise CaptureStartupOutcomeUnknown(
+                            "Capture process path, version or start timestamp is incomplete"
+                        )
+                    self.sleep_fn(min(self.config.poll_interval_seconds, 0.5))
+                    continue
+                if (
+                    _normalize_windows_path(candidate.executable_path)
+                    != _normalize_windows_path(str(self.config.capture_exe_path))
+                    or candidate.file_version != self.config.expected_capture_version
                 ):
                     raise CaptureStartupOutcomeUnknown(
                         "Capture process path, version or start timestamp is incomplete"

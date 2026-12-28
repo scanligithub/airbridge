@@ -203,6 +203,30 @@ class SchematicIrAndXmlTests(TestCase):
                         u1_nc = int(pis.find("IsNoConnect/Defn").attrib["val"])
         self.assertEqual(u1_nc, 1)
 
+        # MaxDbId present before <Page> and >= max assigned dbId
+        sch_el = root.find("Schematic")
+        self.assertEqual(sch_el[1].tag, "MaxDbId")
+        self.assertGreaterEqual(int(sch_el[1].find("Defn").attrib["val"]), max(int(x) for x in db_ids))
+
+        # PageDateTime contains full date + time strings matching Capture 17.2 exports
+        pdt = root.find("Schematic/Page/PageDateTime/Defn").attrib
+        self.assertIn("createTime", pdt)
+        self.assertIn("modifyTime", pdt)
+        self.assertNotEqual(pdt["createDate"], "0")
+
+        # PortOccurrence uses pin names (matching Capture 17.2 XMATIC_DSN2XML round-trip)
+        u1_occ_ports = [
+            po.find("Defn").attrib["refPortName"]
+            for po in root.findall("Occurrences/InstOccurrence/InstOccurrence/PortOccurrence")
+        ]
+        self.assertIn("VIN", u1_occ_ports)
+        self.assertIn("VOUT", u1_occ_ports)
+
+        # U1 value text placed above package to avoid overlapping bottom GND pin (pin 2)
+        u1_spec = next(p for p in page.parts if p.ref == "U1")
+        self.assertLess(u1_spec.val_offset[1], 0)
+        self.assertLess(u1_spec.ref_offset[1], u1_spec.val_offset[1])
+
         with tempfile.TemporaryDirectory() as tmp:
             xml_path = Path(tmp) / "ldo.xml"
             tree.write(xml_path, encoding="utf-8", xml_declaration=True)

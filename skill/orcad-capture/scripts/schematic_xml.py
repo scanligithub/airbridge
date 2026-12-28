@@ -7,6 +7,7 @@ Generates ``dsn.xsd``-aligned XML verified against live Capture 17.2
 from __future__ import annotations
 
 import copy
+from datetime import datetime, timezone
 import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
@@ -339,7 +340,17 @@ def _add_page_defaults(pg: ET.Element, page: PageIR) -> None:
     _el(_el(pg, "VerticalAscending"), "Defn", val="1")
     _el(_el(pg, "VerticalStyle"), "Defn", val="0")
     _el(_el(pg, "VerticalSeparatorWidth"), "Defn", val="0")
-    _el(_el(pg, "PageDateTime"), "Defn", createDate="0", modifyDate="0")
+    now_utc = datetime.now(timezone.utc)
+    date_str = now_utc.strftime("%A, %B %d, %Y")
+    time_str = now_utc.strftime("%H:%M:%S")
+    _el(
+        _el(pg, "PageDateTime"),
+        "Defn",
+        createDate=date_str,
+        createTime=time_str,
+        modifyDate=date_str,
+        modifyTime=time_str,
+    )
 
 
 def _junction_points(wires: Sequence[WireSpec]) -> set[tuple[int, int]]:
@@ -589,10 +600,10 @@ def build_design_xml(
                 keyType="PinPosition",
                 refBusMemberName="",
                 refKey=str(idx),
-                refPortName=pin.number,
+                refPortName=pin.name,
             )
             _el(_el(pocc, "OccUserProp"), "Defn", name="ID", val=ids.take())
-            _el(_el(pocc, "OccUserProp"), "Defn", name="Path Name", val=f"{part.ref}/{pin.number}")
+            _el(_el(pocc, "OccUserProp"), "Defn", name="Path Name", val=f"{part.ref}/{pin.name}")
 
     # Graphic text comments matching Capture 17.2 XMATIC format
     for cm in page.comments:
@@ -624,6 +635,11 @@ def build_design_xml(
             weight="400",
             width="4",
         )
+
+    # Insert <MaxDbId> immediately after <Schematic>/<Defn> to match Capture 17.2 exports
+    max_db_id_el = ET.Element("MaxDbId")
+    ET.SubElement(max_db_id_el, "Defn", val=str(ids._next))
+    sch.insert(1, max_db_id_el)
 
     ET.indent(root, space="  ")
     return ET.ElementTree(root)

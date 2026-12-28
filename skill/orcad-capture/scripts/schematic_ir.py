@@ -241,8 +241,8 @@ def build_ldo_minimal_power_ir(
             x=440,
             y=240,
             role="regulator",
-            ref_offset=(0, -14),
-            val_offset=(0, 82),
+            ref_offset=(0, -24),
+            val_offset=(0, -11),
         ),
         # Input bulk cap C1: pin1=(220,300), pin2=(220,330)
         PartSpec(
@@ -327,22 +327,23 @@ def build_ldo_minimal_power_ir(
         # VOUT drops to C3/C4
         WireSpec(640, 260, 640, 300, vout_net),
         WireSpec(710, 260, 710, 300, vout_net),
-        # Ground drops to common GND rail at y=380
-        WireSpec(220, 330, 220, 380, "GND"),
-        WireSpec(290, 330, 290, 380, "GND"),
-        WireSpec(480, 330, 480, 380, "GND"),
-        WireSpec(640, 330, 640, 380, "GND"),
-        WireSpec(710, 330, 710, 380, "GND"),
-        WireSpec(220, 380, 290, 380, "GND"),
-        WireSpec(290, 380, 480, 380, "GND"),
-        WireSpec(480, 380, 640, 380, "GND"),
-        WireSpec(640, 380, 710, 380, "GND"),
+        # Ground drops to common GND rail at y=390, with 10-unit stub to GND symbol at y=400
+        WireSpec(220, 330, 220, 390, "GND"),
+        WireSpec(290, 330, 290, 390, "GND"),
+        WireSpec(480, 330, 480, 390, "GND"),
+        WireSpec(640, 330, 640, 390, "GND"),
+        WireSpec(710, 330, 710, 390, "GND"),
+        WireSpec(220, 390, 290, 390, "GND"),
+        WireSpec(290, 390, 480, 390, "GND"),
+        WireSpec(480, 390, 640, 390, "GND"),
+        WireSpec(640, 390, 710, 390, "GND"),
+        WireSpec(480, 390, 480, 400, "GND"),
     )
 
     globals_ = (
         GlobalSpec(vin_net, "VCC_BAR", 170, 260),
         GlobalSpec(vout_net, "VCC_BAR", 760, 260),
-        GlobalSpec("GND", "GND_POWER", 480, 380),
+        GlobalSpec("GND", "GND_POWER", 480, 400),
     )
 
     aliases = (
