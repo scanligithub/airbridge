@@ -89,6 +89,16 @@ class AliasSpec:
 
 
 @dataclass(frozen=True)
+class OffPageSpec:
+    name: str
+    x: int  # connection hotspot X on page
+    y: int  # connection hotspot Y on page
+    symbol_name: str = "OFFPAGELEFT-L"
+    direction: str = "bidirectional"  # "in" | "out" | "bidirectional"
+    rotation: int = 0
+
+
+@dataclass(frozen=True)
 class CommentSpec:
     text: str
     x1: int
@@ -110,6 +120,7 @@ class PageIR:
     aliases: tuple[AliasSpec, ...] = ()
     comments: tuple[CommentSpec, ...] = ()
     symbols: Mapping[str, SymbolDef] = field(default_factory=dict)
+    offpages: tuple[OffPageSpec, ...] = ()
 
 
 def default_symbol_library() -> dict[str, SymbolDef]:
