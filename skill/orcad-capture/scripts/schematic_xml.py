@@ -27,75 +27,23 @@ _GLOBAL_HOTSPOTS: dict[str, tuple[int, int]] = {
 
 
 def extract_catalog(xml_path: Path | str) -> dict[str, Any]:
-    """Extract compact reusable symbol/package/page catalog from a Capture DSN XML."""
-    tree = ET.parse(str(xml_path))
-    root = tree.getroot()
-    cache = root.find("Cache")
-    packages: dict[str, dict[str, Any]] = {}
-    global_symbols: dict[str, dict[str, Any]] = {}
-    if cache is not None:
-        for pkg in cache.findall("Package"):
-            defn = pkg.find("Defn")
-            if defn is None:
-                continue
-            name = defn.attrib.get("name", "")
-            nv = pkg.find("LibPart/NormalView")
-            bbox = None
-            pins = []
-            if nv is not None:
-                bb = nv.find("SymbolBBox/Defn")
-                if bb is not None:
-                    bbox = {k: int(v) for k, v in bb.attrib.items() if k in ("x1", "y1", "x2", "y2")}
-                for sp in nv.findall("SymbolPinScalar/Defn"):
-                    pins.append(
-                        {
-                            "name": sp.attrib.get("name", ""),
-                            "position": int(sp.attrib.get("position", 0)),
-                            "hotpt": [int(sp.attrib.get("hotptX", 0)), int(sp.attrib.get("hotptY", 0))],
-                            "start": [int(sp.attrib.get("startX", 0)), int(sp.attrib.get("startY", 0))],
-                            "type": int(sp.attrib.get("type", 4)),
-                        }
-                    )
-            packages[name] = {
-                "refdes_prefix": defn.attrib.get("refdesPrefix", ""),
-                "pcb_footprint": defn.attrib.get("pcbFootprint", ""),
-                "bbox": bbox,
-                "pins": pins,
+    """Extract compact reusable symbol/package/page catalog via streaming parser."""
+    from xml_stream import extract_catalog_streaming
+
+    cat = extract_catalog_streaming(xml_path)
+    return {
+        "global_symbols": cat["global_symbols"],
+        "packages": {
+            name: {
+                "refdes_prefix": info["refdes_prefix"],
+                "pcb_footprint": info["pcb_footprint"],
+                "bbox": info["bbox"],
+                "pins": info["pins"],
             }
-        for gs in cache.findall("GlobalSymbol"):
-            defn = gs.find("Defn")
-            if defn is None:
-                continue
-            nm = defn.attrib.get("name", "")
-            pin = gs.find("SymbolPinScalar/Defn")
-            global_symbols[nm] = {
-                "source_lib": defn.attrib.get("sourceLibName", ""),
-                "hotpt": (
-                    [int(pin.attrib.get("hotptX", 0)), int(pin.attrib.get("hotptY", 0))]
-                    if pin is not None
-                    else [0, 0]
-                ),
-            }
-    pages = []
-    for sch in root.findall("Schematic"):
-        sdef = sch.find("Defn")
-        sname = sdef.attrib.get("name", "") if sdef is not None else ""
-        for pg in sch.findall("Page"):
-            pdef = pg.find("Defn")
-            psize = pg.find("PageSize/Defn")
-            pinfo = pg.find("PageSizeInfo/Defn")
-            pages.append(
-                {
-                    "schematic": sname,
-                    "name": pdef.attrib.get("name", "") if pdef is not None else "",
-                    "size_name": psize.attrib.get("val", "") if psize is not None else "",
-                    "is_metric": int(pinfo.attrib.get("IsMetric", 0)) if pinfo is not None else 0,
-                    "width": int(pinfo.attrib.get("width", 0)) if pinfo is not None else 0,
-                    "height": int(pinfo.attrib.get("height", 0)) if pinfo is not None else 0,
-                    "part_count": len(pg.findall("PartInst")),
-                }
-            )
-    return {"global_symbols": global_symbols, "packages": packages, "pages": pages}
+            for name, info in cat["packages"].items()
+        },
+        "pages": cat["pages"],
+    }
 
 
 class _IdGen:
