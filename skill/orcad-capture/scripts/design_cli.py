@@ -134,7 +134,23 @@ def _emit_error(err: Exception) -> None:
             "hint": "Check part refs, pin numbers, and net names against the 'catalog' output.",
         }
     else:
-        payload = {"ok": False, "error_code": "EXECUTION_FAILED", "error": str(err), "hint": ""}
+        text = str(err)
+        if "WORKSPACE_LIMIT_REACHED" in text:
+            payload = {
+                "ok": False,
+                "error_code": "WORKSPACE_LIMIT_REACHED",
+                "error": text,
+                "hint": "Restart AirBridge.exe on Host B to clear leaked Workspace handles, or use a different --agent-id.",
+            }
+        elif "10061" in text or "AIRBRIDGE_RESPONSE_UNCONFIRMED" in text:
+            payload = {
+                "ok": False,
+                "error_code": "GATEWAY_UNREACHABLE",
+                "error": text,
+                "hint": "Start Host-A AirBridge GUI / MCP Gateway listening on 127.0.0.1:8888 and retry.",
+            }
+        else:
+            payload = {"ok": False, "error_code": "EXECUTION_FAILED", "error": text, "hint": ""}
     print(json.dumps(payload, indent=2, ensure_ascii=False), file=sys.stderr, flush=True)
 
 

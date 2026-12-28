@@ -261,6 +261,53 @@ def _fs_call_with_rate_limit_backoff(
         return dict(resp)
 
 
+def _is_already_exists_error(exc: AirBridgeHTTPError) -> bool:
+    payload = getattr(exc, "payload", None)
+    if isinstance(payload, Mapping):
+        err = payload.get("error")
+        if isinstance(err, Mapping) and str(err.get("code") or "").upper() == "ALREADY_EXISTS":
+            return True
+        if str(payload.get("code") or "").upper() == "ALREADY_EXISTS":
+            return True
+    return "ALREADY_EXISTS" in str(exc).upper()
+
+
+def _ensure_remote_dir(
+    client: Any,
+    remote_dir: str,
+    *,
+    max_rate_limit_retries: int = DEFAULT_MAX_RATE_LIMIT_RETRIES,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> None:
+    try:
+        resp = _fs_call_with_rate_limit_backoff(
+            client,
+            "mkdir",
+            {"path": remote_dir, "parents": True, "request_id": str(uuid.uuid4())},
+            max_retries=max_rate_limit_retries,
+            sleep_fn=sleep_fn,
+        )
+    except AirBridgeHTTPError as exc:
+        if not _is_already_exists_error(exc):
+            raise
+        info = _fs_call_with_rate_limit_backoff(
+            client,
+            "stat",
+            {"path": remote_dir, "request_id": str(uuid.uuid4())},
+            max_retries=max_rate_limit_retries,
+            sleep_fn=sleep_fn,
+        )
+        if not isinstance(info, Mapping) or info.get("is_dir") is not True:
+            raise CapturePdfExportError(
+                "Remote parent path exists but is not a directory: {}".format(remote_dir)
+            ) from exc
+        return
+    if not isinstance(resp, Mapping) or resp.get("success") is not True:
+        raise CapturePdfExportError(
+            "Cannot create remote directory: {}".format(remote_dir)
+        )
+
+
 def push_remote_file(
     client: Any,
     local_path: str | Path,
@@ -319,11 +366,10 @@ def push_remote_file(
     if ensure_parent_dir:
         parent = str(PureWindowsPath(clean_remote).parent)
         if parent and parent != clean_remote:
-            _fs_call_with_rate_limit_backoff(
+            _ensure_remote_dir(
                 client,
-                "mkdir",
-                {"path": parent, "parents": True, "request_id": str(uuid.uuid4())},
-                max_retries=max_rate_limit_retries,
+                parent,
+                max_rate_limit_retries=max_rate_limit_retries,
                 sleep_fn=sleep_fn,
             )
 
@@ -767,15 +813,7 @@ class CapturePdfExporter:
         return dict(payload)
 
     def _rfs_mkdir(self, remote_dir: str) -> None:
-        resp = _fs_call_with_rate_limit_backoff(
-            self.client,
-            "mkdir",
-            {"path": remote_dir, "parents": True, "request_id": str(uuid.uuid4())},
-        )
-        if not isinstance(resp, Mapping) or resp.get("success") is not True:
-            raise CapturePdfExportError(
-                "Cannot create session PDF export directory: {}".format(remote_dir)
-            )
+        _ensure_remote_dir(self.client, remote_dir)
 
     def _rfs_write_utf8(self, remote_path: str, content: str) -> None:
         resp = _fs_call_with_rate_limit_backoff(
