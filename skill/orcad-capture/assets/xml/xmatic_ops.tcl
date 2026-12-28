@@ -321,6 +321,23 @@ proc ::abXml::run {action src dst xsd log tclOut owMode preserveDbId} {
             }
             set logTail [::abXml::readTail $log 800]
         }
+    } elseif {$action eq "xml2olb"} {
+        if {![file isfile $src]} {
+            set errMsg "source_xml_missing:$src"
+        } else {
+            ::abXml::ensureParentDir $dst
+            if {$log ne ""} { ::abXml::ensureParentDir $log }
+            if {$tclOut ne ""} { ::abXml::ensureParentDir $tclOut }
+            set rc [catch {set st [XMATIC_XML2OLB $src $dst $owMode $log $tclOut]} callErr]
+            if {$rc != 0} {
+                set errMsg $callErr
+            } else {
+                lassign [::abXml::inspectDboState $st] stateOk stateCode stateMsg
+                if {[file isfile $dst]} { set dstSize [file size $dst] }
+                set ok [expr {$stateOk && $dstSize > 0}]
+            }
+            set logTail [::abXml::readTail $log 800]
+        }
     } elseif {$action eq "inspect_dsn"} {
         if {![file isfile $src]} {
             set errMsg "source_dsn_missing:$src"

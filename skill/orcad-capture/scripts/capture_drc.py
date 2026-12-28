@@ -202,6 +202,6 @@ class CaptureDrcCoordinator:
                 f"DRC outcome unknown for request {exc.request_id}; do not resubmit.",
                 request_id=exc.request_id,
             ) from exc
-        if not res.succeeded:
+        if not res.success:
             raise CaptureDrcError(f"DRC Tcl execution failed: {res.error_info or res.value}")
         return parse_drc_summary(res.value or "", request_id=res.request_id)

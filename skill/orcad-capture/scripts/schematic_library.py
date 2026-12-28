@@ -198,6 +198,61 @@ class CacheSymbolLibrary:
         )
 
 
+DEFAULT_OLB_XSD_PATH = "D:/Cadence/SPB_17.2/tools/capture/tclscripts/capDB/olb.xsd"
+
+
+def build_library_xml(
+    library: CacheSymbolLibrary,
+    *,
+    olb_name: str,
+    package_names: Optional[list[str] | tuple[str, ...]] = None,
+    global_symbol_names: Optional[list[str] | tuple[str, ...]] = None,
+    xsd_path: str = DEFAULT_OLB_XSD_PATH,
+    source_lib_override: Optional[str] = None,
+) -> ET.ElementTree:
+    """Build an ``olb.xsd``-aligned ``<Lib>`` XML ready for ``XMATIC_XML2OLB``."""
+    root = ET.Element(
+        "Lib",
+        {
+            "xmlns:xsd": "http://www.w3.org/2001/XMLSchema",
+            "xmlns:xsi": "http://www.w3.org/2001/XMLSchema-instance",
+            "xsi:noNamespaceSchemaLocation": xsd_path,
+        },
+    )
+    ET.SubElement(root, "Defn", name=olb_name)
+    defaults = library.clone_default_values()
+    if defaults is not None:
+        root.append(defaults)
+
+    sel_globals = list(global_symbol_names) if global_symbol_names is not None else []
+    for gname in sel_globals:
+        gel = library.get_global_symbol_element(gname, source_lib_override=source_lib_override)
+        defn = gel.find("Defn")
+        if defn is not None and source_lib_override is None:
+            defn.attrib.pop("sourceLibName", None)
+        root.append(gel)
+
+    sel_pkgs = list(package_names) if package_names is not None else list(library.package_names)
+    for pname in sel_pkgs:
+        pel = library.get_package_element(pname, source_lib_override=source_lib_override)
+        defn = pel.find("Defn")
+        if defn is not None and source_lib_override is None:
+            defn.attrib.pop("sourceLibName", None)
+        root.append(pel)
+
+    ET.indent(root, space="  ")
+    return ET.ElementTree(root)
+
+
+def write_library_xml(tree: ET.ElementTree, path: Path | str) -> None:
+    """Write ``<Lib>`` XML with Capture 17.2's exact UTF-8 standalone=\"no\" header."""
+    body = ET.tostring(tree.getroot(), encoding="unicode")
+    Path(path).write_text(
+        '<?xml version="1.0" encoding="UTF-8" standalone="no" ?>\n' + body + "\n",
+        encoding="utf-8",
+    )
+
+
 def _int_attr(el: Optional[ET.Element], key: str, default: int = 0) -> int:
     if el is None:
         return default

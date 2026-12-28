@@ -75,6 +75,26 @@ The HTTP client rejects non-loopback API origins so that a Bearer token cannot b
 
 ## Current code
 
+### Schematic Design Engine (Phases 0–4)
+
+- `scripts/probe_capabilities_cli.py` + `scripts/capture_probe.py` + `assets/probe/design_capabilities_probe.tcl` — Phase 0 Host-B capability probe & `XMATIC_DSN2XML`/`XMATIC_XML2DSN` lossless round-trip check.
+- `scripts/capture_xml.py` + `assets/xml/xmatic_ops.tcl` — zero-touch `XMATIC_DSN2XML`, `XMATIC_XML2DSN`, `XMATIC_OLB2XML`, `XMATIC_XML2OLB`, and `inspect_dsn` coordinator over `CaptureTclQueue` (no message-box popups, `DboState` inspected & deleted).
+- `scripts/schematic_ir.py` — declarative schematic IR (`PageIR`, `PartSpec`, `WireSpec`, `GlobalSpec`, `AliasSpec`, `CommentSpec`, `SymbolDef`, `PinDef`), validation, built-in LDO minimal power page, and `reconcile_ir_with_inspect_json()` (`direct_pin_net` + `wire_hotspot` fallback).
+- `scripts/schematic_library.py` — `CacheSymbolLibrary` loading authentic `<Package>`, `<GlobalSymbol>`, and `<DefaultValues>` verbatim from `XMATIC_DSN2XML`/`XMATIC_OLB2XML` XML exports, plus `build_library_xml()`/`write_library_xml()` generating `olb.xsd`-aligned `<Lib>` XML for `XMATIC_XML2OLB`.
+- `scripts/schematic_layout.py` — JSON netlist auto-layout & Manhattan routing planner (`layout_power_module_json()`) on Capture's 10-unit grid using exact symbol bboxes and pin hotspots.
+- `scripts/schematic_xml.py` — `build_design_xml()` & `build_multi_page_design_xml()` emitting Capture 17.2 `dsn.xsd`-aligned XML (deduplicated `<Cache>`, global unique `dbId` + `<MaxDbId>`, full `<PageDateTime>`, pin-name `<PortOccurrence>` so newly opened DSNs stay clean with `IS_MODIFIED=0`).
+- `scripts/capture_drc.py` + `assets/drc/drc_runner.tcl` — Phase 3 runner executing all 8 official `capDRC/` checks (`createMarkers=0`) plus read-only Dbo multi-page audit (`duplicate_refdes`, `shorted_two_pin_parts`, `nc_violations`, `duplicate_aliases`). Note: official `capDRC` scripts may still mark the in-memory DSN modified on Capture 17.2.
+- `scripts/capture_bom.py` + `assets/bom/export_bom.tcl` — Phase 4 read-only BOM extraction across all schematic pages (`group_bom_items()` + Excel-friendly `write_bom_csv()`).
+
+**Standard AI schematic design workflow:**
+1. Export/reuse a real Design Cache or `.olb` XML via `XMATIC_DSN2XML` / `XMATIC_OLB2XML` and load with `CacheSymbolLibrary.from_xml()`.
+2. Describe the circuit semantically in JSON/IR and lay out via `layout_power_module_json()` (or explicit `PageIR`).
+3. Emit single/multi-page XML via `build_design_xml()` / `build_multi_page_design_xml()` and validate against official `dsn.xsd`.
+4. Convert to `.dsn` via `CaptureXmlCoordinator.xml_to_dsn()` (copy-on-write new directory), open with `CaptureDesignCoordinator.open_project()`, verify `IS_MODIFIED=0` and `reconcile_ir_with_inspect_json()`.
+5. Export PDF via `export_pdf_cli.py` (Ghostscript PDF) for visual inspection, optionally run `CaptureDrcCoordinator.run_drc()` and `CaptureBomCoordinator.export_bom()`, then exit gracefully.
+
+### Core Session, Transport & PDF Export
+
 - `scripts/transport_client.py` — preferred zero-touch adapter bridging `shell_execute` / `filesystem` onto any `TransportProvider` + `RFSProvider` (`AirBridgeProvider` over `mcp stdio` or `FakeProvider`), enforcing bound Workspace root containment, 40 KiB chunked reads, non-recursive deletes, and strict fail-closed error mapping.
 - `scripts/airbridge_client.py` — legacy standard-library HTTP client (retained for backward compatibility). It sends Bearer-authenticated JSON requests to the loopback API, validates JSON objects, preserves HTTP 202 acceptance responses, refuses redirects, and never automatically retries. A transport error after submission is an **unknown outcome**; reconcile using the original identity before deciding what to do next.
 - `scripts/capture_session.py` — non-secret configuration, Session Manifest persistence, process / READY / exit evidence structures and guarded lifecycle state transitions. `ProcessExitEvidence` binds the original Capture PID and process start timestamp to an explicit process-absent result and UTC check timestamp.
