@@ -28,7 +28,7 @@ XML_MAGIC = "AB_CAPTURE_XML_V1"
 DEFAULT_XMATIC_TEMPLATE_PATH = (
     Path(__file__).resolve().parent.parent / "assets" / "xml" / "xmatic_ops.tcl"
 )
-VALID_ACTIONS = frozenset({"dsn2xml", "xml2dsn", "olb2xml", "inspect_dsn"})
+VALID_ACTIONS = frozenset({"dsn2xml", "xml2dsn", "olb2xml", "xml2olb", "inspect_dsn"})
 
 
 class CaptureXmlError(RuntimeError):
@@ -96,12 +96,14 @@ def render_xmatic_script(
         "dsn2xml": ".dsn",
         "xml2dsn": ".xml",
         "olb2xml": ".olb",
+        "xml2olb": ".xml",
         "inspect_dsn": ".dsn",
     }[clean_action]
     dst_suffix = {
         "dsn2xml": ".xml",
         "xml2dsn": ".dsn",
         "olb2xml": ".xml",
+        "xml2olb": ".olb",
         "inspect_dsn": ".json",
     }[clean_action]
     clean_src = _validate_abs_win(src, "src", suffix=src_suffix)
@@ -298,6 +300,28 @@ class CaptureXmlCoordinator:
             dst=dst_xml,
             xsd=xsd_path,
             log=log_path,
+            user_authorized=user_authorized,
+            timeout_seconds=timeout_seconds,
+        )
+
+    def xml_to_olb(
+        self,
+        src_xml: str,
+        dst_olb: str,
+        *,
+        log_path: str = "",
+        tcl_out_path: str = "",
+        overwrite_existing: bool = False,
+        user_authorized: bool = False,
+        timeout_seconds: float = 180.0,
+    ) -> CaptureXmlResult:
+        return self._exec(
+            action="xml2olb",
+            src=src_xml,
+            dst=dst_olb,
+            log=log_path,
+            tcl_out=tcl_out_path,
+            overwrite_mode=1 if overwrite_existing else 0,
             user_authorized=user_authorized,
             timeout_seconds=timeout_seconds,
         )
