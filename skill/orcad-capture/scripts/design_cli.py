@@ -33,7 +33,15 @@ for _p in (str(_SKILLS_ROOT), str(_SCRIPTS_DIR)):
         sys.path.insert(0, _p)
 
 from capture_bom import CaptureBomCoordinator, group_bom_items, write_bom_csv  # noqa: E402
+from capture_dbo_inspect import (  # noqa: E402
+    CaptureDboInspectCoordinator,
+    check_lck_delta,
+    is_win_path_under_root,
+    stage_dsn_copy,
+    validate_ascii_staging_root,
+)
 from capture_design import CaptureDesignCoordinator  # noqa: E402
+from capture_dialog_probe import inspect_capture_dialogs  # noqa: E402
 from capture_drc import CaptureDrcCoordinator, evaluate_drc_report  # noqa: E402
 from capture_exit import CaptureExitCoordinator  # noqa: E402
 from capture_pdf_export import (  # noqa: E402
@@ -961,6 +969,169 @@ def _run_existing_opj_tool(args: argparse.Namespace, mode: str) -> int:
             )
 
 
+def _run_recon_dsn(args: argparse.Namespace) -> int:
+    if not args.authorize:
+        raise DesignCliError(
+            "AUTH_REQUIRED",
+            "Refused: pass --authorize to stage a read-only DSN copy and inspect it on Host B.",
+            hint="Confirm with the user before adding --authorize.",
+        )
+    src_dsn = str(args.dsn).strip()
+    if not PureWindowsPath(src_dsn).is_absolute() or not src_dsn.lower().endswith(".dsn"):
+        raise DesignCliError("INVALID_DSN", f"--dsn must be an absolute Host-B .dsn path: {src_dsn!r}")
+
+    run_id = uuid.uuid4().hex[:8]
+    workspace_root = str(args.workspace_root).rstrip("\\/")
+    staging_root = str(args.staging_dir).rstrip("\\/") or rf"{workspace_root}\recon_{run_id}"
+    try:
+        staging_root = validate_ascii_staging_root(staging_root)
+    except ValueError as exc:
+        raise DesignCliError(
+            "INVALID_STAGING_DIR",
+            str(exc),
+            hint="Use a pure ASCII absolute Host-B directory such as E:\\_airbridge_temp\\recon_staging.",
+        ) from exc
+    if not is_win_path_under_root(staging_root, workspace_root):
+        raise DesignCliError(
+            "STAGING_OUTSIDE_WORKSPACE",
+            f"--staging-dir ({staging_root}) must reside under --workspace-root ({workspace_root}).",
+            hint="Pass a subdirectory of --workspace-root or adjust --workspace-root to the ASCII parent dir.",
+        )
+
+    # Ensure staging_root is inside workspace_root or opened as its own rw Workspace.
+    provider = None
+    opened_workspaces: list[tuple[str, str]] = []
+    session: Optional[CaptureSession] = None
+    queue: Optional[CaptureTclQueue] = None
+    inspector: Optional[CaptureProcessInspector] = None
+    manifest_path: Optional[Path] = None
+    staged = None
+    adapter: Optional[TransportClientAdapter] = None
+    result: dict[str, Any] = {"ok": False, "mode": args.mode, "src_dsn": src_dsn, "staging_root": staging_root}
+    try:
+        provider, opened_workspaces, adapter, config, session, manifest_path, inspector, _, _ = (
+            _open_capture_session(
+                args,
+                workspace_root=workspace_root,
+                session_prefix="recon",
+                run_id=run_id,
+            )
+        )
+        ws_id = opened_workspaces[0][1]
+        # Copy ONLY .dsn (never .opj, which may embed GBK absolute paths to the original .dsn).
+        staged = stage_dsn_copy(
+            adapter,
+            src_dsn,
+            staging_root,
+            staged_stem=f"recon_{run_id}",
+            user_authorized=True,
+            overwrite=bool(args.overwrite_staging),
+        )
+        result["staged_dsn"] = staged.staged_dsn
+        result["src_sha256"] = staged.src_sha256
+        result["staged_sha256"] = staged.staged_sha256
+
+        startup = CaptureStartupCoordinator(
+            adapter, config, inspector=inspector, process_discovery_timeout_seconds=30.0
+        )
+        startup.start(session, user_authorized=True, manifest_path=manifest_path)
+        queue = CaptureTclQueue(adapter, session, config, manifest_path, inspector=inspector)
+
+        # Pre-inspect modal dialog check (fail fast if Capture showed a startup dialog).
+        cap_pid = session.manifest.pid
+        if cap_pid:
+            dlg = inspect_capture_dialogs(adapter, cap_pid)
+            result["startup_dialogs"] = dlg.to_dict()
+            if dlg.has_modal_dialog:
+                raise DesignCliError(
+                    "MODAL_DIALOG_DETECTED",
+                    f"Blocking modal dialog detected on Capture PID {cap_pid}: {dlg.to_dict()['dialogs']}",
+                    hint="Close or inspect the dialog on Host B before retrying.",
+                )
+
+        remote_out_json = rf"{staging_root}\recon_{run_id}_{args.mode}.json"
+        coord = CaptureDboInspectCoordinator(queue, session)
+        insp_res = coord.inspect_dsn(
+            dsn_path=staged.staged_dsn,
+            dst_json=remote_out_json,
+            staging_root=staging_root,
+            mode=args.mode,
+            filter_schematic=args.schematic or "",
+            filter_page=args.page or "",
+            use_active=False,
+            user_authorized=True,
+            timeout_seconds=float(args.export_timeout),
+        )
+        out_json = Path(args.out_json)
+        pull_info = _pull_file_smart(
+            provider,
+            adapter,
+            workspace_root=workspace_root,
+            workspace_id=ws_id,
+            remote_path=remote_out_json,
+            remote_size=insp_res.dst_size,
+            local_path=out_json,
+            overwrite=True,
+        )
+        result.update(
+            {
+                "ok": True,
+                "schema_version": insp_res.schema_version,
+                "json_path": str(out_json),
+                "transfer": pull_info,
+                "staging_assert_ok": insp_res.staging_assert_ok,
+                "is_modified_before": insp_res.is_modified_before,
+                "is_modified_after": insp_res.is_modified_after,
+                "page_count": insp_res.page_count,
+                "part_count": insp_res.part_count,
+                "pin_count": insp_res.pin_count,
+                "wire_count": insp_res.wire_count,
+                "orjson_available": insp_res.orjson_available,
+                "is_hierarchical": insp_res.is_hierarchical,
+                "hidden_power_pin_count": insp_res.hidden_power_pin_count,
+                "off_grid_10_part_count": insp_res.off_grid_10_part_count,
+            }
+        )
+        print(json.dumps(result, indent=2, ensure_ascii=False), flush=True)
+        return 0
+    except Exception:
+        if adapter is not None and session is not None and session.manifest.pid:
+            try:
+                dlg_err = inspect_capture_dialogs(adapter, session.manifest.pid)
+                if dlg_err.has_modal_dialog:
+                    print(
+                        json.dumps({"modal_dialogs_on_error": dlg_err.to_dict()}, ensure_ascii=False),
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            except Exception:
+                pass
+        raise
+    finally:
+        if adapter is not None and staged is not None:
+            try:
+                lck_check = check_lck_delta(adapter, staged.original_dir, staged.original_lcks_before)
+                result["lck_check"] = lck_check
+                if not lck_check["ok"]:
+                    print(
+                        json.dumps({"warning": "NEW_LCK_DETECTED_IN_ORIG_DIR", "lck_check": lck_check}, ensure_ascii=False),
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            except Exception:
+                pass
+        if provider is not None:
+            _cleanup_session(
+                provider,
+                opened_workspaces,
+                session=session,
+                queue=queue,
+                inspector=inspector,
+                manifest_path=manifest_path,
+                keep_open=bool(args.keep_open),
+            )
+
+
 def _add_runtime_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--authorize", action="store_true", help="Explicitly authorize Host-B Capture operations.")
     p.add_argument("--agent-id", default=DEFAULT_AGENT_ID, help="MCP client agent id (e.g. antigravity, opencode).")
@@ -1019,6 +1190,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_drc.add_argument("--out-json", required=True, help="Host-A output JSON report path.")
     _add_runtime_args(p_drc)
 
+    p_recon = sub.add_parser(
+        "recon-dsn",
+        help="Stage a read-only .dsn copy (never .opj) and run pure-Dbo Schema v2 inspection.",
+    )
+    p_recon.add_argument("--dsn", required=True, help="Absolute Host-B .dsn path (copied read-only; .opj ignored).")
+    p_recon.add_argument("--staging-dir", default="", help="Pure ASCII Host-B staging dir (default under workspace-root).")
+    p_recon.add_argument("--mode", choices=("recon", "summary", "page"), default="recon", help="Inspection mode.")
+    p_recon.add_argument("--schematic", default="", help="Exact schematic filter (for --mode page).")
+    p_recon.add_argument("--page", default="", help="Exact page filter (for --mode page).")
+    p_recon.add_argument("--out-json", required=True, help="Host-A output JSON report path.")
+    p_recon.add_argument("--overwrite-staging", action="store_true", help="Allow overwriting staged copy inside staging-dir.")
+    _add_runtime_args(p_recon)
+
     return parser
 
 
@@ -1051,6 +1235,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _run_existing_opj_tool(args, "bom")
         if args.command == "run-drc":
             return _run_existing_opj_tool(args, "drc")
+        if args.command == "recon-dsn":
+            return _run_recon_dsn(args)
         raise DesignCliError("UNKNOWN_COMMAND", f"Unknown command: {args.command}")
     except Exception as exc:
         _emit_error(exc)
