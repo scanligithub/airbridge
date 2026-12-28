@@ -5,7 +5,62 @@ description: Own OrCAD Capture version policy, process identity, Tcl Bridge sess
 
 # OrCAD Capture Skill
 
-## Quick Start: Export Schematic to PDF (and Pull to Host A)
+> **STOP — Read these 5 rules first (PowerShell 5.1, Windows):**
+> 1. **ALWAYS run the bundled one-command CLIs** (`design_cli.py` or `export_pdf_cli.py`). **NEVER** hand-write Python orchestration scripts, ad-hoc chunked upload loops, or custom Tcl scripts.
+> 2. **NEVER** use bash syntax (`&&`, `||`, `ls -la`, `~/`). Use Windows PowerShell 5.1 syntax (`;`, full paths or `$HOME`).
+> 3. **NEVER** guess symbol names or pin numbers — run `design_cli.py catalog` first.
+> 4. Capture 17.2 **`.opj` files are plain-text `(ExpressProject ...)`**, NOT OLE binary documents (`scripts/schematic_opj.py` generates them automatically).
+> 5. **Ghostscript (`gswin64c.exe`) and Capture live on Host B**, NOT Host A. Never run local `Test-Path` for Host-B paths.
+
+## Quick Start 1: Design / Test Schematics (One Command — `design_cli.py`)
+
+Use `scripts/design_cli.py` for ALL schematic creation, `.olb` round-trip, BOM CSV, PDF visual export, and DRC tasks. Pass `--agent-id opencode` (or your agent id) when running outside `antigravity`.
+
+```powershell
+# 1. Search real Design Cache symbols (exact names & pin numbers, no guessing)
+python "<SKILL_DIR>\scripts\design_cli.py" catalog --cache-xml "$HOME\Downloads\AirBridgeDownloads\roundtrip.xml" --query "ET3417"
+
+# 2. Run the built-in 2-page LDO + Buck E2E reference design (requires explicit user --authorize)
+python "<SKILL_DIR>\scripts\design_cli.py" build-demo --cache-xml "$HOME\Downloads\AirBridgeDownloads\roundtrip.xml" --out-dir "E:\_airbridge_temp_out" --export-olb --export-bom --export-pdf --agent-id opencode --authorize
+
+# 3. Validate a custom declarative JSON spec locally (fast, no Host B needed)
+python "<SKILL_DIR>\scripts\design_cli.py" build --spec "design_spec.json" --cache-xml "$HOME\Downloads\AirBridgeDownloads\roundtrip.xml" --out-dir "E:\_airbridge_temp_out" --local-only
+
+# 4. Build a custom design_spec.json end-to-end on Host B
+python "<SKILL_DIR>\scripts\design_cli.py" build --spec "design_spec.json" --cache-xml "$HOME\Downloads\AirBridgeDownloads\roundtrip.xml" --out-dir "E:\_airbridge_temp_out" --export-bom --export-pdf --agent-id opencode --authorize
+
+# 5. Standalone read-only BOM CSV or DRC on an existing Host-B .opj
+python "<SKILL_DIR>\scripts\design_cli.py" export-bom --opj "E:\_airbridge_temp\demo.opj" --out-csv "E:\_airbridge_temp_out\bom.csv" --agent-id opencode --authorize
+python "<SKILL_DIR>\scripts\design_cli.py" run-drc --opj "E:\_airbridge_temp\demo.opj" --out-json "E:\_airbridge_temp_out\drc.json" --agent-id opencode --authorize
+```
+
+Minimal `design_spec.json` (only what the LLM needs to author):
+
+```json
+{
+  "stem": "my_power_board",
+  "schematic": "Schematic",
+  "pages": [
+    {"kind": "ldo_minimal", "page_name": "P01_LDO_3V3", "vin_net": "VCC_5V", "vout_net": "VCC_3V3"},
+    {
+      "kind": "power_module",
+      "page_name": "P02_BUCK_1V8",
+      "vin_net": "VCC_5V",
+      "vout_net": "VCC_1V8",
+      "gnd_net": "GND",
+      "core_ref": "U2",
+      "parts": [
+        {"ref": "U2", "symbol": "ET3417_SOT23-5_U2", "value": "ET3417", "footprint": "SOT-23-5",
+         "pins": {"1": "BUCK_EN", "2": "GND", "3": "BUCK_SW", "4": "VCC_5V", "5": "BUCK_FB"}},
+        {"ref": "L1", "symbol": "Inductor_L2", "value": "2.2uH", "footprint": "3012I",
+         "pins": {"1": "BUCK_SW", "2": "VCC_1V8"}}
+      ]
+    }
+  ]
+}
+```
+
+## Quick Start 2: Export Existing Schematic to PDF (and Pull to Host A)
 
 When a user asks to export an OrCAD Capture `.opj` schematic on Host B to PDF (optionally downloading it back to Host A), **always** use the bundled one-command CLI `scripts/export_pdf_cli.py` rather than writing ad-hoc scripts, calling `/api/v1/eda/*`, or invoking the deprecated `orcad-pdf-export` Skill.
 
@@ -77,6 +132,8 @@ The HTTP client rejects non-loopback API origins so that a Bearer token cannot b
 
 ### Schematic Design Engine (Phases 0–4)
 
+- `scripts/design_cli.py` — one-command CLI wrapping the entire Phase 0–4 workflow (`catalog`, `build`, `build-demo`, `export-bom`, `run-drc`) so any LLM only searches symbols, emits a compact JSON spec (or calls `build-demo`), and runs one command with structured JSON summaries & error hints.
+- `scripts/schematic_opj.py` — plain-text Capture 17.2 `.opj` S-expression generator (`make_opj_text()`, `write_opj_file()`).
 - `scripts/probe_capabilities_cli.py` + `scripts/capture_probe.py` + `assets/probe/design_capabilities_probe.tcl` — Phase 0 Host-B capability probe & `XMATIC_DSN2XML`/`XMATIC_XML2DSN` lossless round-trip check.
 - `scripts/capture_xml.py` + `assets/xml/xmatic_ops.tcl` — zero-touch `XMATIC_DSN2XML`, `XMATIC_XML2DSN`, `XMATIC_OLB2XML`, `XMATIC_XML2OLB`, and `inspect_dsn` coordinator over `CaptureTclQueue` (no message-box popups, `DboState` inspected & deleted).
 - `scripts/schematic_ir.py` — declarative schematic IR (`PageIR`, `PartSpec`, `WireSpec`, `GlobalSpec`, `AliasSpec`, `CommentSpec`, `SymbolDef`, `PinDef`), validation, built-in LDO minimal power page, and `reconcile_ir_with_inspect_json()` (`direct_pin_net` + `wire_hotspot` fallback).

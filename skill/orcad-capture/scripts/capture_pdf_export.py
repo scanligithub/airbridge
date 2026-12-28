@@ -551,7 +551,7 @@ class CapturePdfExporter:
         out_dir: str,
         pdf_name: str,
         gs_exe: str,
-        ps_driver: str = "OrCADPS_17.2",
+        ps_driver: str = "Ghostscript PDF",
         overwrite: bool = False,
         pages: Optional[str] = None,
         user_authorized: bool = False,
