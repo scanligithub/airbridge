@@ -366,6 +366,7 @@ def build_design_xml(
     *,
     design_dsn_name: str,
     template_xml_path: Optional[Path | str] = None,
+    symbol_library: Optional[Any] = None,
     xsd_path: str = DEFAULT_XSD_PATH,
     capsym_lib: str = DEFAULT_CAPSYM_LIB,
     source_lib: str = DEFAULT_DESIGN_LIB,
@@ -374,6 +375,9 @@ def build_design_xml(
 
     When ``template_xml_path`` is supplied (e.g. a real ``XMATIC_DSN2XML`` export),
     ``<DefaultValues>`` is cloned verbatim from Capture 17.2 for maximum fidelity.
+    When ``symbol_library`` (a ``CacheSymbolLibrary``) is supplied, matching
+    ``<Package>`` and ``<GlobalSymbol>`` elements are cloned verbatim from the
+    real Design Cache / OLB export instead of using synthetic fallback graphics.
     """
     validate_page_ir(page)
     ids = _IdGen(1000)
@@ -402,16 +406,36 @@ def build_design_xml(
         found = tpl_root.find("DefaultValues")
         if found is not None:
             template_defaults = copy.deepcopy(found)
+    elif symbol_library is not None and hasattr(symbol_library, "clone_default_values"):
+        template_defaults = symbol_library.clone_default_values()
     if template_defaults is not None:
         root.append(template_defaults)
 
     cache = _el(root, "Cache")
     _el(cache, "Defn")
     needed_globals = sorted({g.symbol_name for g in page.globals})
+    global_lib_by_name: dict[str, str] = {}
+    global_hotspot_by_name: dict[str, tuple[int, int]] = {}
     for gname in needed_globals:
-        _build_global_symbol(cache, gname, capsym_lib)
+        if symbol_library is not None and symbol_library.has_global_symbol(gname):
+            g_entry = symbol_library.get_global_symbol(gname)
+            cache.append(symbol_library.get_global_symbol_element(gname))
+            global_lib_by_name[gname] = g_entry.source_lib or capsym_lib
+            global_hotspot_by_name[gname] = (g_entry.hotpt_x, g_entry.hotpt_y)
+        else:
+            _build_global_symbol(cache, gname, capsym_lib)
+            global_lib_by_name[gname] = capsym_lib
+            global_hotspot_by_name[gname] = _GLOBAL_HOTSPOTS.get(gname, (0, 0))
+
+    pkg_lib_by_name: dict[str, str] = {}
     for sym_name in sorted({p.symbol for p in page.parts}):
-        _build_package(cache, page.symbols[sym_name], source_lib)
+        if symbol_library is not None and symbol_library.has_package(sym_name):
+            p_entry = symbol_library.get_package(sym_name)
+            cache.append(symbol_library.get_package_element(sym_name))
+            pkg_lib_by_name[sym_name] = p_entry.source_lib or source_lib
+        else:
+            _build_package(cache, page.symbols[sym_name], source_lib)
+            pkg_lib_by_name[sym_name] = source_lib
 
     sch = _el(root, "Schematic")
     _el(sch, "Defn", name=page.schematic)
@@ -493,14 +517,14 @@ def build_design_xml(
 
     # Power / ground global instances placed so pin hotspot lands exactly at (g.x, g.y)
     for g in page.globals:
-        hx, hy = _GLOBAL_HOTSPOTS.get(g.symbol_name, (0, 0))
+        hx, hy = global_hotspot_by_name.get(g.symbol_name, _GLOBAL_HOTSPOTS.get(g.symbol_name, (0, 0)))
         gl = _el(pg, "Global")
         _el(
             gl,
             "Defn",
             color="48",
             dbId=ids.take(),
-            libName=capsym_lib,
+            libName=global_lib_by_name.get(g.symbol_name, capsym_lib),
             locX=str(g.x - hx),
             locY=str(g.y - hy),
             mirror="0",
@@ -535,7 +559,7 @@ def build_design_xml(
             color="48",
             dbId=inst_id,
             deviceDesignator="",
-            libName=source_lib,
+            libName=pkg_lib_by_name.get(sym.name, source_lib),
             locX=str(part.x),
             locY=str(part.y),
             mirror="0",
