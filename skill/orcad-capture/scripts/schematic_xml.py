@@ -361,95 +361,27 @@ def _junction_points(wires: Sequence[WireSpec]) -> set[tuple[int, int]]:
     return {pt for pt, cnt in degree.items() if cnt >= 3}
 
 
-def build_design_xml(
+def _populate_page(
+    pg: ET.Element,
     page: PageIR,
     *,
-    design_dsn_name: str,
-    template_xml_path: Optional[Path | str] = None,
-    symbol_library: Optional[Any] = None,
-    xsd_path: str = DEFAULT_XSD_PATH,
-    capsym_lib: str = DEFAULT_CAPSYM_LIB,
-    source_lib: str = DEFAULT_DESIGN_LIB,
-) -> ET.ElementTree:
-    """Build a complete Capture 17.2 ``<Design>`` XML from a validated ``PageIR``.
-
-    When ``template_xml_path`` is supplied (e.g. a real ``XMATIC_DSN2XML`` export),
-    ``<DefaultValues>`` is cloned verbatim from Capture 17.2 for maximum fidelity.
-    When ``symbol_library`` (a ``CacheSymbolLibrary``) is supplied, matching
-    ``<Package>`` and ``<GlobalSymbol>`` elements are cloned verbatim from the
-    real Design Cache / OLB export instead of using synthetic fallback graphics.
-    """
-    validate_page_ir(page)
-    ids = _IdGen(1000)
-
-    root = ET.Element(
-        "Design",
-        {
-            "xmlns:xsd": "http://www.w3.org/2001/XMLSchema",
-            "xmlns:xsi": "http://www.w3.org/2001/XMLSchema-instance",
-            "xsi:noNamespaceSchemaLocation": xsd_path,
-        },
-    )
-    _el(
-        root,
-        "Defn",
-        name=design_dsn_name,
-        objectType="SCHEMATIC",
-        rootName=page.schematic,
-        useExplicitDbId="1",
-    )
-
-    # Reuse DefaultValues verbatim from a real Capture 17.2 XML when available
-    template_defaults: Optional[ET.Element] = None
-    if template_xml_path is not None and Path(template_xml_path).is_file():
-        tpl_root = ET.parse(str(template_xml_path)).getroot()
-        found = tpl_root.find("DefaultValues")
-        if found is not None:
-            template_defaults = copy.deepcopy(found)
-    elif symbol_library is not None and hasattr(symbol_library, "clone_default_values"):
-        template_defaults = symbol_library.clone_default_values()
-    if template_defaults is not None:
-        root.append(template_defaults)
-
-    cache = _el(root, "Cache")
-    _el(cache, "Defn")
-    needed_globals = sorted({g.symbol_name for g in page.globals})
-    global_lib_by_name: dict[str, str] = {}
-    global_hotspot_by_name: dict[str, tuple[int, int]] = {}
-    for gname in needed_globals:
-        if symbol_library is not None and symbol_library.has_global_symbol(gname):
-            g_entry = symbol_library.get_global_symbol(gname)
-            cache.append(symbol_library.get_global_symbol_element(gname))
-            global_lib_by_name[gname] = g_entry.source_lib or capsym_lib
-            global_hotspot_by_name[gname] = (g_entry.hotpt_x, g_entry.hotpt_y)
-        else:
-            _build_global_symbol(cache, gname, capsym_lib)
-            global_lib_by_name[gname] = capsym_lib
-            global_hotspot_by_name[gname] = _GLOBAL_HOTSPOTS.get(gname, (0, 0))
-
-    pkg_lib_by_name: dict[str, str] = {}
-    for sym_name in sorted({p.symbol for p in page.parts}):
-        if symbol_library is not None and symbol_library.has_package(sym_name):
-            p_entry = symbol_library.get_package(sym_name)
-            cache.append(symbol_library.get_package_element(sym_name))
-            pkg_lib_by_name[sym_name] = p_entry.source_lib or source_lib
-        else:
-            _build_package(cache, page.symbols[sym_name], source_lib)
-            pkg_lib_by_name[sym_name] = source_lib
-
-    sch = _el(root, "Schematic")
-    _el(sch, "Defn", name=page.schematic)
-    pg = _el(sch, "Page")
+    ids: _IdGen,
+    occ_design: ET.Element,
+    global_lib_by_name: Mapping[str, str],
+    global_hotspot_by_name: Mapping[str, tuple[int, int]],
+    pkg_lib_by_name: Mapping[str, str],
+    capsym_lib: str,
+    source_lib: str,
+) -> None:
+    """Populate one ``<Page>`` element and append its ``<InstOccurrence>`` entries."""
     _el(pg, "Defn", name=page.name)
     _add_page_defaults(pg, page)
 
-    # Group wires by net name for clean <NetScalar> blocks
     junctions = _junction_points(page.wires)
     wires_by_net: dict[str, list[WireSpec]] = {}
     for w in page.wires:
         wires_by_net.setdefault(w.net, []).append(w)
 
-    aliases_by_pos = {(a.x, a.y): a for a in page.aliases}
     placed_aliases: set[tuple[int, int]] = set()
     for net_name in sorted(wires_by_net.keys()):
         ns = _el(pg, "NetScalar")
@@ -477,7 +409,6 @@ def build_design_xml(
                 y1=str(min(w.y1, w.y2)),
                 y2=str(max(w.y1, w.y2)),
             )
-            # Attach matching Alias labels lying on this segment
             for a in page.aliases:
                 if (a.x, a.y) in placed_aliases:
                     continue
@@ -515,7 +446,6 @@ def build_design_xml(
                 if pt in junctions:
                     _el(_el(ws, "Junction"), "Defn", locX=str(pt[0]), locY=str(pt[1]))
 
-    # Power / ground global instances placed so pin hotspot lands exactly at (g.x, g.y)
     for g in page.globals:
         hx, hy = global_hotspot_by_name.get(g.symbol_name, _GLOBAL_HOTSPOTS.get(g.symbol_name, (0, 0)))
         gl = _el(pg, "Global")
@@ -542,12 +472,6 @@ def build_design_xml(
                 disp_val=1,
                 db_id=ids.take(),
             )
-
-    # Placed part instances + Occurrences
-    occ_root = _el(root, "Occurrences")
-    _el(occ_root, "Defn")
-    occ_design = _el(occ_root, "InstOccurrence")
-    _el(occ_design, "Defn", refInstId="-1")
 
     for part in page.parts:
         sym = page.symbols[part.symbol]
@@ -629,7 +553,6 @@ def build_design_xml(
             _el(_el(pocc, "OccUserProp"), "Defn", name="ID", val=ids.take())
             _el(_el(pocc, "OccUserProp"), "Defn", name="Path Name", val=f"{part.ref}/{pin.name}")
 
-    # Graphic text comments matching Capture 17.2 XMATIC format
     for cm in page.comments:
         gt = _el(pg, "GraphicCommentTextInst")
         _el(
@@ -660,7 +583,119 @@ def build_design_xml(
             width="4",
         )
 
-    # Insert <MaxDbId> immediately after <Schematic>/<Defn> to match Capture 17.2 exports
+
+def build_multi_page_design_xml(
+    pages: Sequence[PageIR],
+    *,
+    design_dsn_name: str,
+    schematic_name: str = "Schematic",
+    template_xml_path: Optional[Path | str] = None,
+    symbol_library: Optional[Any] = None,
+    xsd_path: str = DEFAULT_XSD_PATH,
+    capsym_lib: str = DEFAULT_CAPSYM_LIB,
+    source_lib: str = DEFAULT_DESIGN_LIB,
+) -> ET.ElementTree:
+    """Build a multi-page Capture 17.2 ``<Design>`` XML with shared deduplicated ``<Cache>``.
+
+    Validates every page and rejects duplicate page names or duplicate refdes across pages.
+    """
+    if not pages:
+        raise ValueError("build_multi_page_design_xml requires at least one PageIR")
+    seen_pages: set[str] = set()
+    seen_refs: dict[str, str] = {}
+    for page in pages:
+        validate_page_ir(page)
+        if page.name in seen_pages:
+            raise ValueError(f"Duplicate page name in multi-page design: {page.name}")
+        seen_pages.add(page.name)
+        for part in page.parts:
+            if part.ref in seen_refs:
+                raise ValueError(
+                    f"Duplicate refdes '{part.ref}' across pages '{seen_refs[part.ref]}' and '{page.name}'"
+                )
+            seen_refs[part.ref] = page.name
+
+    ids = _IdGen(1000)
+    root = ET.Element(
+        "Design",
+        {
+            "xmlns:xsd": "http://www.w3.org/2001/XMLSchema",
+            "xmlns:xsi": "http://www.w3.org/2001/XMLSchema-instance",
+            "xsi:noNamespaceSchemaLocation": xsd_path,
+        },
+    )
+    _el(
+        root,
+        "Defn",
+        name=design_dsn_name,
+        objectType="SCHEMATIC",
+        rootName=schematic_name,
+        useExplicitDbId="1",
+    )
+
+    template_defaults: Optional[ET.Element] = None
+    if template_xml_path is not None and Path(template_xml_path).is_file():
+        tpl_root = ET.parse(str(template_xml_path)).getroot()
+        found = tpl_root.find("DefaultValues")
+        if found is not None:
+            template_defaults = copy.deepcopy(found)
+    elif symbol_library is not None and hasattr(symbol_library, "clone_default_values"):
+        template_defaults = symbol_library.clone_default_values()
+    if template_defaults is not None:
+        root.append(template_defaults)
+
+    cache = _el(root, "Cache")
+    _el(cache, "Defn")
+    needed_globals = sorted({g.symbol_name for pg in pages for g in pg.globals})
+    global_lib_by_name: dict[str, str] = {}
+    global_hotspot_by_name: dict[str, tuple[int, int]] = {}
+    for gname in needed_globals:
+        if symbol_library is not None and symbol_library.has_global_symbol(gname):
+            g_entry = symbol_library.get_global_symbol(gname)
+            cache.append(symbol_library.get_global_symbol_element(gname))
+            global_lib_by_name[gname] = g_entry.source_lib or capsym_lib
+            global_hotspot_by_name[gname] = (g_entry.hotpt_x, g_entry.hotpt_y)
+        else:
+            _build_global_symbol(cache, gname, capsym_lib)
+            global_lib_by_name[gname] = capsym_lib
+            global_hotspot_by_name[gname] = _GLOBAL_HOTSPOTS.get(gname, (0, 0))
+
+    pkg_symbols: dict[str, Any] = {}
+    for pg in pages:
+        for part in pg.parts:
+            pkg_symbols.setdefault(part.symbol, pg.symbols[part.symbol])
+    pkg_lib_by_name: dict[str, str] = {}
+    for sym_name in sorted(pkg_symbols.keys()):
+        if symbol_library is not None and symbol_library.has_package(sym_name):
+            p_entry = symbol_library.get_package(sym_name)
+            cache.append(symbol_library.get_package_element(sym_name))
+            pkg_lib_by_name[sym_name] = p_entry.source_lib or source_lib
+        else:
+            _build_package(cache, pkg_symbols[sym_name], source_lib)
+            pkg_lib_by_name[sym_name] = source_lib
+
+    sch = _el(root, "Schematic")
+    _el(sch, "Defn", name=schematic_name)
+
+    occ_root = _el(root, "Occurrences")
+    _el(occ_root, "Defn")
+    occ_design = _el(occ_root, "InstOccurrence")
+    _el(occ_design, "Defn", refInstId="-1")
+
+    for page in pages:
+        pg_el = _el(sch, "Page")
+        _populate_page(
+            pg_el,
+            page,
+            ids=ids,
+            occ_design=occ_design,
+            global_lib_by_name=global_lib_by_name,
+            global_hotspot_by_name=global_hotspot_by_name,
+            pkg_lib_by_name=pkg_lib_by_name,
+            capsym_lib=capsym_lib,
+            source_lib=source_lib,
+        )
+
     max_db_id_el = ET.Element("MaxDbId")
     ET.SubElement(max_db_id_el, "Defn", val=str(ids._next))
     sch.insert(1, max_db_id_el)
@@ -669,8 +704,31 @@ def build_design_xml(
     return ET.ElementTree(root)
 
 
+def build_design_xml(
+    page: PageIR,
+    *,
+    design_dsn_name: str,
+    template_xml_path: Optional[Path | str] = None,
+    symbol_library: Optional[Any] = None,
+    xsd_path: str = DEFAULT_XSD_PATH,
+    capsym_lib: str = DEFAULT_CAPSYM_LIB,
+    source_lib: str = DEFAULT_DESIGN_LIB,
+) -> ET.ElementTree:
+    """Build a complete Capture 17.2 ``<Design>`` XML from a single validated ``PageIR``."""
+    return build_multi_page_design_xml(
+        [page],
+        design_dsn_name=design_dsn_name,
+        schematic_name=page.schematic,
+        template_xml_path=template_xml_path,
+        symbol_library=symbol_library,
+        xsd_path=xsd_path,
+        capsym_lib=capsym_lib,
+        source_lib=source_lib,
+    )
+
+
 def write_design_xml(tree: ET.ElementTree, path: Path | str) -> None:
-    """Write XML with Capture 17.2's exact UTF-8 standalone=\"no\" header."""
+    """Write XML with Capture 17.2's exact UTF-8 standalone="no" header."""
     body = ET.tostring(tree.getroot(), encoding="unicode")
     Path(path).write_text(
         '<?xml version="1.0" encoding="UTF-8" standalone="no" ?>\n' + body + "\n",
