@@ -865,6 +865,67 @@ class CapturePdfExportTests(TestCase):
             with self.assertRaises(CapturePdfExportError):
                 push_remote_file(_UploadClient(corrupt_sha=True), src, r"E:\_airbridge_temp\sub\big.xml", chunk_bytes=4000)
 
+    def test_push_remote_file_tolerates_already_exists_directory(self):
+        import base64
+        import hashlib
+        from airbridge_client import AirBridgeHTTPError
+        from capture_pdf_export import push_remote_file
+
+        class _TwoFileClient:
+            def __init__(self, *, parent_is_dir: bool = True):
+                self.dirs: set[str] = set()
+                self.files: dict[str, bytearray] = {}
+                self.parent_is_dir = parent_is_dir
+
+            def filesystem(self, action, payload, **kwargs):
+                path = payload["path"]
+                if action == "stat":
+                    if path in self.dirs:
+                        return {"success": True, "exists": True, "is_dir": True}
+                    if path in self.files:
+                        b = bytes(self.files[path])
+                        return {
+                            "success": True,
+                            "exists": True,
+                            "is_dir": False,
+                            "size": len(b),
+                            "sha256": hashlib.sha256(b).hexdigest(),
+                        }
+                    if not self.parent_is_dir and path.endswith(r"\sub"):
+                        return {"success": True, "exists": True, "is_dir": False}
+                    return {"success": True, "exists": False}
+                if action == "mkdir":
+                    if path in self.dirs or (not self.parent_is_dir and path.endswith(r"\sub")):
+                        raise AirBridgeHTTPError(
+                            500,
+                            {"error": {"code": "ALREADY_EXISTS", "message": "directory already exists"}},
+                        )
+                    self.dirs.add(path)
+                    return {"success": True}
+                if action == "write":
+                    chunk = base64.b64decode(payload["content"])
+                    if payload["mode"] == "w":
+                        self.files[path] = bytearray(chunk)
+                    else:
+                        self.files[path].extend(chunk)
+                    return {"success": True, "size": len(self.files[path])}
+                raise AssertionError(f"unexpected action: {action}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            f1 = Path(tmp) / "a.xml"
+            f2 = Path(tmp) / "a.opj"
+            f1.write_bytes(b"<Design/>")
+            f2.write_bytes(b'(ExpressProject "a")')
+
+            c = _TwoFileClient(parent_is_dir=True)
+            r1 = push_remote_file(c, f1, r"E:\_airbridge_temp\sub\a.xml")
+            r2 = push_remote_file(c, f2, r"E:\_airbridge_temp\sub\a.opj")
+            self.assertEqual(r1.size, 9)
+            self.assertEqual(r2.size, 20)
+
+            with self.assertRaises(CapturePdfExportError):
+                push_remote_file(_TwoFileClient(parent_is_dir=False), f1, r"E:\_airbridge_temp\sub\a.xml")
+
 
 if __name__ == "__main__":
     main()
