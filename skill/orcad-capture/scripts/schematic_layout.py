@@ -15,6 +15,7 @@ from schematic_ir import (
     AliasSpec,
     CommentSpec,
     GlobalSpec,
+    OffPageSpec,
     PageIR,
     PartSpec,
     PinDef,
@@ -508,6 +509,113 @@ def layout_power_module_json(
         globals=tuple(globals_),
         aliases=tuple(aliases),
         comments=tuple(comments),
+    )
+    validate_page_ir(page)
+    return page
+
+
+def layout_chip_fanout_page(
+    spec: Mapping[str, Any],
+    *,
+    symbols: Mapping[str, SymbolDef],
+    stub_len: int = 40,
+) -> PageIR:
+    """Lay out a high-pin-count / Multi-part IC bank using Stub + NetLabel/Off-Page fanout.
+
+    Avoids long cross-sheet Manhattan wire spaghetti on RK3588-scale chips
+    (e.g. U7A–U7G, CON1A–CON1D):
+      - Power / ground pins get a short stub + ``GlobalSpec`` (``VCC_BAR`` / ``GND_POWER``).
+      - Nets listed in ``offpage_nets`` get a short stub + ``OffPageSpec``.
+      - Other signal nets get a short stub + ``AliasSpec``.
+      - ``NC`` pins receive no stub and remain cleanly unconnected.
+    """
+    schematic = str(spec.get("schematic") or "Schematic")
+    page_name = str(spec.get("page_name") or "P01_CHIP_BANK")
+    size_name = str(spec.get("size_name") or "B")
+    width = int(spec.get("width") or 15200)
+    height = int(spec.get("height") or 9700)
+    part_raw = dict(spec.get("part") or {})
+    ref = str(part_raw.get("ref") or "").strip()
+    sym_name = str(part_raw.get("symbol") or "").strip()
+    if not ref or sym_name not in symbols:
+        raise SchematicIRError(f"chip_fanout requires valid part ref and symbol in symbols: {ref!r}, {sym_name!r}")
+    sym = symbols[sym_name]
+    cx = _snap(int(part_raw.get("x") or 4000))
+    cy = _snap(int(part_raw.get("y") or 3000))
+    rot = int(part_raw.get("rotation") or 0)
+    pin_map = {str(k).strip(): str(v).strip() for k, v in (part_raw.get("pins") or {}).items()}
+    offpage_nets = {str(n).strip() for n in (spec.get("offpage_nets") or ()) if str(n).strip()}
+    power_nets = {str(n).strip() for n in (spec.get("power_nets") or ()) if str(n).strip()}
+    stub = _snap(max(20, int(stub_len)))
+
+    part = PartSpec(
+        ref=ref,
+        symbol=sym_name,
+        value=str(part_raw.get("value") or sym_name),
+        footprint=str(part_raw.get("footprint") or sym.default_footprint),
+        pins=pin_map,
+        x=cx,
+        y=cy,
+        rotation=rot,
+        role="chip_bank",
+        ref_offset=(0, -20),
+        val_offset=(0, _sym_h(sym) + 20),
+    )
+
+    bx1, by1, bx2, by2 = sym.bbox
+    mid_x = (bx1 + bx2) / 2.0
+    mid_y = (by1 + by2) / 2.0
+    wires: list[WireSpec] = []
+    globals_: list[GlobalSpec] = []
+    offpages: list[OffPageSpec] = []
+    aliases: list[AliasSpec] = []
+
+    for pin in sym.pins:
+        net = pin_map.get(pin.number, "NC")
+        if not net or net.upper() == "NC":
+            continue
+        wx, wy = pin_world_point(part, pin)
+        # Determine outward direction from pin hotspot relative to symbol bbox center.
+        dx = pin.hotpt_x - mid_x
+        dy = pin.hotpt_y - mid_y
+        if abs(pin.hotpt_x - bx1) <= abs(pin.hotpt_x - bx2) and abs(dx) >= abs(dy):
+            ex, ey, out_dir = wx - stub, wy, "left"
+        elif abs(dx) >= abs(dy):
+            ex, ey, out_dir = wx + stub, wy, "right"
+        elif dy <= 0:
+            ex, ey, out_dir = wx, wy - stub, "up"
+        else:
+            ex, ey, out_dir = wx, wy + stub, "down"
+
+        wires.append(WireSpec(wx, wy, ex, ey, net))
+        if _is_gnd_net(net):
+            globals_.append(GlobalSpec(net, "GND_POWER", ex, ey))
+        elif _is_power_net(net, power_nets):
+            globals_.append(GlobalSpec(net, "VCC_BAR", ex, ey))
+        elif net in offpage_nets:
+            sym_op = "OFFPAGELEFT-L" if out_dir == "left" else "OFFPAGELEFT-R"
+            offpages.append(OffPageSpec(net, ex, ey, symbol_name=sym_op))
+        else:
+            aliases.append(AliasSpec(net, ex, ey, rotation=0 if out_dir in ("left", "right") else 90))
+
+    raw_comments = list(spec.get("comments") or [])
+    comments = tuple(
+        CommentSpec(str(text), cx, cy - 100 - idx * 28, cx + max(200, _sym_w(sym)), cy - 72 - idx * 28)
+        for idx, text in enumerate(raw_comments)
+    )
+    page = PageIR(
+        schematic=schematic,
+        name=page_name,
+        size_name=size_name,
+        width=width,
+        height=height,
+        parts=(part,),
+        wires=tuple(wires),
+        globals=tuple(globals_),
+        aliases=tuple(aliases),
+        comments=comments,
+        symbols={sym_name: sym},
+        offpages=tuple(offpages),
     )
     validate_page_ir(page)
     return page

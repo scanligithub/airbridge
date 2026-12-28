@@ -317,10 +317,26 @@ proc ::abDboInspect::run {dsnPath dstJson stagingRoot mode filterSch filterPage 
                         dict set sourceLibCounts $srcLib [expr {$prevLib + 1}]
                     }
                     set partCount 1
-                    catch {set partCount [$pkgObj GetPartCount $lStatus]}
+                    if {[catch {set partCount [$pkgObj GetPartCount $lStatus]}] || $partCount < 1} {
+                        if {[catch {set partCount [$pkgObj GetPartCount]}] || $partCount < 1} {
+                            catch {
+                                set pi [$pkgObj NewPartsIter $lStatus]
+                                set cnt 0
+                                set pp [$pi NextPart $lStatus]
+                                while {$pp ne $nullObj && $pp ne ""} {
+                                    incr cnt
+                                    set pp [$pi NextPart $lStatus]
+                                }
+                                catch {delete_DboPackagePartsIter $pi}
+                                if {$cnt > 0} { set partCount $cnt }
+                            }
+                        }
+                    }
                     set isHomo 1
                     if {[catch {set isHomo [$pkgObj IsHomogeneous $lStatus]}]} {
-                        catch {set isHomo [$pkgObj GetIsHomogeneous $lStatus]}
+                        if {[catch {set isHomo [$pkgObj IsHomogeneous]}]} {
+                            catch {set isHomo [$pkgObj GetIsHomogeneous $lStatus]}
+                        }
                     }
                     if {$pkgName ne ""} {
                         dict set pkgSectionCount $pkgName $partCount

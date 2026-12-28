@@ -42,6 +42,7 @@ from capture_dbo_inspect import (  # noqa: E402
 )
 from capture_design import CaptureDesignCoordinator  # noqa: E402
 from capture_dialog_probe import inspect_capture_dialogs  # noqa: E402
+from design_contract import validate_interface_contract  # noqa: E402
 from capture_drc import CaptureDrcCoordinator, evaluate_drc_report  # noqa: E402
 from capture_exit import CaptureExitCoordinator  # noqa: E402
 from capture_pdf_export import (  # noqa: E402
@@ -1203,6 +1204,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_recon.add_argument("--overwrite-staging", action="store_true", help="Allow overwriting staged copy inside staging-dir.")
     _add_runtime_args(p_recon)
 
+    p_contract = sub.add_parser(
+        "check-contract",
+        help="Validate interface_nets.json cross-page contract & Multi-part bank completeness locally.",
+    )
+    p_contract.add_argument("--contract", required=True, help="Path to interface_nets.json contract.")
+    p_contract.add_argument("--recon", default="", help="Optional Schema v2 recon JSON report.")
+    p_contract.add_argument("--page-json", action="append", default=[], help="Optional Schema v2 page JSON report(s).")
+    p_contract.add_argument("--out-json", default="", help="Optional path to write contract audit JSON.")
+
     return parser
 
 
@@ -1237,6 +1247,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _run_existing_opj_tool(args, "drc")
         if args.command == "recon-dsn":
             return _run_recon_dsn(args)
+        if args.command == "check-contract":
+            contract_data = json.loads(Path(args.contract).read_text(encoding="utf-8"))
+            recon_data = json.loads(Path(args.recon).read_text(encoding="utf-8")) if args.recon else None
+            page_reports = [json.loads(Path(p).read_text(encoding="utf-8")) for p in (args.page_json or ())]
+            res = validate_interface_contract(
+                contract_data,
+                recon_data=recon_data,
+                page_reports=page_reports,
+            )
+            text = json.dumps(res, indent=2, ensure_ascii=False)
+            if args.out_json:
+                out_p = Path(args.out_json)
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_text(text, encoding="utf-8")
+            print(text, flush=True)
+            return 0 if res["ok"] else 1
         raise DesignCliError("UNKNOWN_COMMAND", f"Unknown command: {args.command}")
     except Exception as exc:
         _emit_error(exc)
