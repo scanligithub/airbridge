@@ -344,7 +344,7 @@ class AntigravityIPCServer:
             return "fs.roots.read"
           if path == "/api/v1/artifacts/download":
             return "artifact.download"
-          workspace_scopes = {"/api/v1/workspace/open": "fs.workspace.open", "/api/v1/workspace/close": "fs.workspace.open", "/api/v1/workspace/stat": "fs.read", "/api/v1/workspace/list": "fs.read", "/api/v1/workspace/read": "fs.read", "/api/v1/workspace/write": "fs.write", "/api/v1/workspace/mkdir": "fs.write", "/api/v1/workspace/move": "fs.move", "/api/v1/workspace/delete": "fs.delete"}
+          workspace_scopes = {"/api/v1/workspace/open": "fs.workspace.open", "/api/v1/workspace/close": "fs.workspace.open", "/api/v1/workspace/list_open": "fs.workspace.open", "/api/v1/workspace/release": "fs.workspace.open", "/api/v1/workspace/stat": "fs.read", "/api/v1/workspace/list": "fs.read", "/api/v1/workspace/read": "fs.read", "/api/v1/workspace/write": "fs.write", "/api/v1/workspace/mkdir": "fs.write", "/api/v1/workspace/move": "fs.move", "/api/v1/workspace/delete": "fs.delete"}
           if path in workspace_scopes:
             return workspace_scopes[path]
           if path in (
@@ -1176,6 +1176,8 @@ class AntigravityIPCServer:
           routes = {
             "/api/v1/workspace/open": ("workspace_open", {"request_id","path","mode"}, {"request_id","path"}),
             "/api/v1/workspace/close": ("workspace_close", {"request_id","workspace_id"}, {"request_id","workspace_id"}),
+            "/api/v1/workspace/list_open": ("workspace_list_open", {"request_id"}, {"request_id"}),
+            "/api/v1/workspace/release": ("workspace_release", {"request_id","workspace_id","idle_only"}, {"request_id"}),
             "/api/v1/workspace/stat": ("workspace_stat", {"request_id","workspace_id","relative_path"}, {"request_id","workspace_id"}),
             "/api/v1/workspace/list": ("workspace_list", {"request_id","workspace_id","relative_path","cursor","limit"}, {"request_id","workspace_id"}),
             "/api/v1/workspace/read": ("workspace_read", {"request_id","workspace_id","relative_path","offset","length"}, {"request_id","workspace_id"}),
@@ -1206,11 +1208,13 @@ class AntigravityIPCServer:
           agent = self._principal.agent_id
           wid = body.get("workspace_id")
           owner = None
-          if operation != "workspace_open":
+          if operation not in ("workspace_open", "workspace_list_open") and not (operation == "workspace_release" and wid is None):
             owner = security_ref.get_workspace_owner(wid) if isinstance(wid, str) else None
-            if owner is None or owner["owner_agent_id"] != agent or (owner["status"] != "active" and operation != "workspace_close"):
+            if owner is None or owner["owner_agent_id"] != agent or (owner["status"] != "active" and operation not in ("workspace_close", "workspace_release")):
               self._audit_decision = "denied"; self._audit_reason = "WORKSPACE_NOT_OWNED_OR_INACTIVE"
               self._reply_json(404, {"success": False, "request_id": rid, "request_state": "not_found"}); return
+          if operation == "workspace_release" and "idle_only" in body and not isinstance(body.get("idle_only"), bool):
+            self._reply_json(400, {"success": False, "request_state": "not_submitted", "error": {"code": "INVALID_ARGUMENT", "message": "idle_only must be a boolean"}}); return
           if operation == "workspace_open":
             has_write_capability = any(self._principal.allows(scope) for scope in ("fs.write", "fs.move", "fs.delete"))
             mode = body.get("mode") if "mode" in body else ("rw" if has_write_capability else "ro")
@@ -1236,7 +1240,7 @@ class AntigravityIPCServer:
               self._reply_json(400, {"success": False, "request_state": "not_submitted", "error": {"code": "WORKSPACE_WRITE_LIMIT", "message": "decoded content exceeds 40960 bytes"}}); return
           args = {k:v for k,v in body.items() if k != "request_id"}
           if operation == "workspace_open": args["mode"] = mode
-          defaults = {"workspace_stat":{"relative_path":""}, "workspace_list":{"relative_path":"","cursor":None,"limit":100}, "workspace_read":{"relative_path":"","offset":0,"length":40960}, "workspace_write":{"mode":"create","expected_version":None}, "workspace_mkdir":{"parents":False}, "workspace_move":{"expected_version":None}}
+          defaults = {"workspace_release":{"workspace_id":None,"idle_only":True}, "workspace_stat":{"relative_path":""}, "workspace_list":{"relative_path":"","cursor":None,"limit":100}, "workspace_read":{"relative_path":"","offset":0,"length":40960}, "workspace_write":{"mode":"create","expected_version":None}, "workspace_mkdir":{"parents":False}, "workspace_move":{"expected_version":None}}
           for k,v in defaults.get(operation, {}).items(): args.setdefault(k,v)
           canonical = json.dumps({"rfs_action":operation,"arguments":args},ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False).encode("utf-8")
           try:
@@ -1285,6 +1289,10 @@ class AntigravityIPCServer:
               self._reply_json(404, {"success":False,"request_id":rid,"request_state":"not_found"}); return
           if operation == "workspace_close" and state in ("completed","succeeded") and result.get("success"):
             security_ref.close_workspace_owner(wid,agent)
+          if operation == "workspace_release" and state in ("completed","succeeded") and result.get("success"):
+            for released_id in payload.get("released_workspace_ids") or ():
+              if isinstance(released_id, str):
+                security_ref.close_workspace_owner(released_id, agent)
           err = result.get("error") if isinstance(result.get("error"),dict) else {}
           if err.get("code") == "REQUEST_ID_CONFLICT":
             result["request_state"]="unknown"; self._reply_json(409,result)

@@ -85,6 +85,14 @@ class _FakeGateway:
         self.workspace_calls.append(("close", kwargs))
         return {"success": True, "request_id": kwargs["request_id"], "request_state": "completed"}
 
+    def workspace_list_open(self, **kwargs):
+        self.workspace_calls.append(("list_open", kwargs))
+        return {"success": True, "request_id": kwargs["request_id"], "request_state": "completed", "result": {"active_count": 0, "workspaces": []}}
+
+    def workspace_release(self, **kwargs):
+        self.workspace_calls.append(("release", kwargs))
+        return {"success": True, "request_id": kwargs["request_id"], "request_state": "completed", "result": {"released_workspace_ids": [], "skipped_busy_workspace_ids": [], "remaining_active_count": 0}}
+
     def workspace_stat(self, **kwargs):
         self.workspace_calls.append(("stat", kwargs))
         return {"success": True, "request_id": kwargs["request_id"], "request_state": "completed"}
@@ -144,6 +152,8 @@ class McpServerRegistrationTests(unittest.TestCase):
                 "airbridge_artifact_download",
                 "airbridge_workspace_open",
                 "airbridge_workspace_close",
+                "airbridge_workspace_list_open",
+                "airbridge_workspace_release",
                 "airbridge_workspace_stat",
                 "airbridge_workspace_list",
                 "airbridge_workspace_read",
@@ -176,6 +186,8 @@ class McpServerRegistrationTests(unittest.TestCase):
                 "airbridge_artifact_download",
                 "airbridge_workspace_open",
                 "airbridge_workspace_close",
+                "airbridge_workspace_list_open",
+                "airbridge_workspace_release",
                 "airbridge_workspace_stat",
                 "airbridge_workspace_list",
                 "airbridge_workspace_read",
@@ -254,6 +266,8 @@ class McpServerRegistrationTests(unittest.TestCase):
         workspace_required = {
             "airbridge_workspace_open": ["path"],
             "airbridge_workspace_close": ["workspace_id"],
+            "airbridge_workspace_list_open": [],
+            "airbridge_workspace_release": [],
             "airbridge_workspace_stat": ["workspace_id"],
             "airbridge_workspace_list": ["workspace_id"],
             "airbridge_workspace_read": ["workspace_id", "relative_path"],
@@ -264,7 +278,7 @@ class McpServerRegistrationTests(unittest.TestCase):
         }
         for name, required in workspace_required.items():
             schema = by_name[name].input_schema
-            self.assertEqual(schema["required"], required)
+            self.assertEqual(schema.get("required", []), required)
             props = schema["properties"]
             self.assertNotIn("owner_agent_id", props)
             self.assertNotIn("allowed_ops", props)

@@ -236,6 +236,20 @@ def create_server(gateway: AirBridgeGateway | None = None) -> MCPServer:
         return service.workspace_close(workspace_id=str(workspace_id), request_id=str(request_id) if request_id else None)
 
     @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+    def airbridge_workspace_list_open(request_id: UUID | None = None) -> dict[str, Any]:
+        """List non-sensitive metadata for this Agent's active Host-B Workspaces; requires fs.workspace.open."""
+        return service.workspace_list_open(request_id=str(request_id) if request_id else None)
+
+    @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=False))
+    def airbridge_workspace_release(workspace_id: UUID | None = None, idle_only: bool = True, request_id: UUID | None = None) -> dict[str, Any]:
+        """Release one Agent-owned Workspace or reclaim all idle owned Workspaces; requires fs.workspace.open."""
+        return service.workspace_release(
+            workspace_id=str(workspace_id) if workspace_id else None,
+            idle_only=idle_only,
+            request_id=str(request_id) if request_id else None,
+        )
+
+    @server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
     def airbridge_workspace_stat(workspace_id: UUID, relative_path: Annotated[str, Field(max_length=2048)] = "", request_id: UUID | None = None) -> dict[str, Any]:
         """Read Workspace path metadata; requires fs.read."""
         return service.workspace_stat(workspace_id=str(workspace_id), relative_path=relative_path, request_id=str(request_id) if request_id else None)

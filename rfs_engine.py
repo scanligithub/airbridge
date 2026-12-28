@@ -1551,6 +1551,7 @@ def dispatch_brokered_rfs_request(
 # Dynamic Agent-Selected Workspace support.
 WORKSPACE_OPERATIONS = frozenset({
     "workspace_open", "workspace_close",
+    "workspace_list_open", "workspace_release",
     "workspace_stat", "workspace_list", "workspace_read",
     "workspace_write", "workspace_mkdir", "workspace_move",
     "workspace_delete",
@@ -2051,6 +2052,133 @@ class WorkspaceRegistry:
             self._condition.notify_all()
             return True
 
+    def list_active(self, *, owner_agent_id: Any) -> Dict[str, Any]:
+        """Return non-sensitive metadata for this Agent's active Workspaces."""
+        owner = self._owner_id(owner_agent_id)
+        now = self._clock()
+        with self._condition:
+            self._purge_expired_locked(now)
+            items = []
+            for record in self._records.values():
+                if record.owner_agent_id != owner:
+                    continue
+                items.append({
+                    "workspace_id": record.workspace_id,
+                    "mode": record.mode,
+                    "allowed_ops": list(record.root.allowed_ops),
+                    "active_operations": int(record.active_operations),
+                    "closing": bool(record.closing),
+                    "idle_seconds": round(max(0.0, now - record.last_accessed_at), 3),
+                    "age_seconds": round(max(0.0, now - record.created_at), 3),
+                })
+            items.sort(key=lambda item: (-item["idle_seconds"], item["workspace_id"]))
+            return {
+                "success": True,
+                "active_count": len(items),
+                "max_workspaces_per_agent": self.max_workspaces_per_agent,
+                "idle_ttl_seconds": self.idle_ttl_seconds,
+                "workspaces": items,
+            }
+
+    def release(
+        self,
+        *,
+        owner_agent_id: Any,
+        workspace_id: Any = None,
+        idle_only: Any = True,
+        timeout: float = 5.0,
+    ) -> Dict[str, Any]:
+        """Release one owned Workspace or reclaim all idle owned Workspaces.
+
+        Never touches another Agent's handles. When ``idle_only`` is True,
+        handles with in-flight operations are skipped instead of blocked.
+        """
+        owner = self._owner_id(owner_agent_id)
+        if not isinstance(idle_only, bool):
+            raise RFSException("INVALID_ARGUMENT", "idle_only must be a boolean")
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(float(timeout))
+            or timeout < 0
+        ):
+            raise RFSException(
+                "INVALID_ARGUMENT",
+                "release timeout must be a finite non-negative number",
+            )
+        normalized_target: Optional[str] = None
+        if workspace_id is not None:
+            try:
+                normalized_target = str(uuid.UUID(workspace_id))
+            except (TypeError, ValueError, AttributeError) as exc:
+                raise RFSException("WORKSPACE_NOT_FOUND", "Workspace was not found") from exc
+
+        released: List[str] = []
+        skipped_busy: List[str] = []
+        deadline = time.monotonic() + float(timeout)
+
+        with self._condition:
+            now = self._clock()
+            self._purge_expired_locked(now)
+            if normalized_target is not None:
+                record = self._records.get(normalized_target)
+                if record is None:
+                    tombstone = self._closed_owners.get(normalized_target)
+                    if tombstone and tombstone[0] != owner:
+                        raise RFSException(
+                            "WORKSPACE_OWNERSHIP_DENIED",
+                            "Workspace belongs to a different Agent",
+                        )
+                    if tombstone and tombstone[0] == owner:
+                        remaining = sum(
+                            1 for r in self._records.values() if r.owner_agent_id == owner
+                        )
+                        return {
+                            "success": True,
+                            "released_workspace_ids": [],
+                            "skipped_busy_workspace_ids": [],
+                            "already_closed": True,
+                            "remaining_active_count": remaining,
+                        }
+                    raise RFSException("WORKSPACE_NOT_FOUND", "Workspace was not found")
+                if record.owner_agent_id != owner:
+                    raise RFSException(
+                        "WORKSPACE_OWNERSHIP_DENIED",
+                        "Workspace belongs to a different Agent",
+                    )
+                targets = [record]
+            else:
+                targets = [
+                    record for record in self._records.values()
+                    if record.owner_agent_id == owner
+                ]
+
+            for record in list(targets):
+                if idle_only and record.active_operations > 0:
+                    skipped_busy.append(record.workspace_id)
+                    continue
+                record.closing = True
+                while record.active_operations > 0:
+                    remaining_wait = deadline - time.monotonic()
+                    if remaining_wait <= 0:
+                        skipped_busy.append(record.workspace_id)
+                        break
+                    self._condition.wait(timeout=remaining_wait)
+                if record.active_operations == 0 and record.workspace_id in self._records:
+                    self._mark_closed_locked(record, self._clock())
+                    released.append(record.workspace_id)
+
+            remaining_active = sum(
+                1 for r in self._records.values() if r.owner_agent_id == owner
+            )
+            self._condition.notify_all()
+            return {
+                "success": True,
+                "released_workspace_ids": released,
+                "skipped_busy_workspace_ids": skipped_busy,
+                "remaining_active_count": remaining_active,
+            }
+
     def active_count(self, owner_agent_id: Optional[str] = None) -> int:
         with self._condition:
             self._purge_expired_locked(self._clock())
@@ -2103,6 +2231,16 @@ class WorkspaceService:
                 return self.registry.close(
                     owner_agent_id=arguments.get("owner_agent_id"),
                     workspace_id=arguments.get("workspace_id"),
+                )
+            if operation == "workspace_list_open":
+                return self.registry.list_active(
+                    owner_agent_id=arguments.get("owner_agent_id"),
+                )
+            if operation == "workspace_release":
+                return self.registry.release(
+                    owner_agent_id=arguments.get("owner_agent_id"),
+                    workspace_id=arguments.get("workspace_id"),
+                    idle_only=arguments.get("idle_only", True),
                 )
             mapped_operation = self._RFS_OPERATION_MAP.get(operation)
             if mapped_operation is None:
@@ -2176,6 +2314,8 @@ def dispatch_brokered_workspace_request(
     allowed_arguments = {
         "workspace_open": {"owner_agent_id", "path", "mode"},
         "workspace_close": {"owner_agent_id", "workspace_id"},
+        "workspace_list_open": {"owner_agent_id"},
+        "workspace_release": {"owner_agent_id", "workspace_id", "idle_only"},
         "workspace_stat": {"owner_agent_id", "workspace_id", "relative_path"},
         "workspace_list": {"owner_agent_id", "workspace_id", "relative_path", "cursor", "limit"},
         "workspace_read": {"owner_agent_id", "workspace_id", "relative_path", "offset", "length"},
@@ -2200,6 +2340,7 @@ def dispatch_brokered_workspace_request(
     payload = {key: request[key] for key in sorted(allowed_arguments) if key in request}
     defaults = {
         "workspace_open": {"mode": "rw"},
+        "workspace_release": {"workspace_id": None, "idle_only": True},
         "workspace_stat": {"relative_path": ""},
         "workspace_list": {"relative_path": "", "cursor": None, "limit": DEFAULT_PAGE_SIZE},
         "workspace_read": {"relative_path": "", "offset": 0, "length": None},

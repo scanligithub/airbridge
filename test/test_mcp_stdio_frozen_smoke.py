@@ -39,6 +39,8 @@ EXPECTED_TOOLS = {
     "airbridge_artifact_download",
     "airbridge_workspace_open",
     "airbridge_workspace_close",
+    "airbridge_workspace_list_open",
+    "airbridge_workspace_release",
     "airbridge_workspace_stat",
     "airbridge_workspace_list",
     "airbridge_workspace_read",
@@ -233,6 +235,8 @@ def _assert_m2_5_input_schemas(tools) -> None:
     workspace_required = {
         "airbridge_workspace_open": ["path"],
         "airbridge_workspace_close": ["workspace_id"],
+        "airbridge_workspace_list_open": [],
+        "airbridge_workspace_release": [],
         "airbridge_workspace_stat": ["workspace_id"],
         "airbridge_workspace_list": ["workspace_id"],
         "airbridge_workspace_read": ["workspace_id", "relative_path"],
@@ -243,7 +247,7 @@ def _assert_m2_5_input_schemas(tools) -> None:
     }
     for name, required in workspace_required.items():
         schema = _get_tool_input_schema(by_name[name])
-        if schema.get("required") != required:
+        if schema.get("required", []) != required:
             raise AssertionError(f"{name} required fields mismatch: {schema!r}")
         props = schema.get("properties", {})
         if "owner_agent_id" in props or "allowed_ops" in props:

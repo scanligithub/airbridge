@@ -154,6 +154,12 @@ class AirBridgeHttpClient:
     def workspace_close(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self.request_json("POST", "/api/v1/workspace/close", payload=payload)
 
+    def workspace_list_open(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request_json("POST", "/api/v1/workspace/list_open", payload=payload)
+
+    def workspace_release(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request_json("POST", "/api/v1/workspace/release", payload=payload)
+
     def workspace_stat(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self.request_json("POST", "/api/v1/workspace/stat", payload=payload)
 
