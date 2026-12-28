@@ -292,41 +292,52 @@ proc ::abDboInspect::run {dsnPath dstJson stagingRoot mode filterSch filterPage 
     if {$mode eq "recon"} {
         catch {
             set cIter [$lDesign NewCachesIter $lStatus]
-            set cObj [$cIter NextCache $lStatus]
+            # Official SPB 17.2 capExportDesignCache.tcl API: NextCachedObject + type 31 (PACKAGE).
+            set cObj [$cIter NextCachedObject $lStatus]
             while {$cObj ne $nullObj && $cObj ne ""} {
-                incr cacheTotal
-                set pkgName [::abDboInspect::readCStr $cObj GetName]
-                set srcLib [::abDboInspect::readCStr $cObj GetSourceLibName]
-                if {$srcLib eq ""} {
-                    catch {set srcLib [::abDboInspect::readProp $cObj "Source Library"]}
-                }
-                if {$pkgName ne ""} {
-                    set prev [expr {[dict exists $cachePkgCounts $pkgName] ? [dict get $cachePkgCounts $pkgName] : 0}]
-                    dict set cachePkgCounts $pkgName [expr {$prev + 1}]
-                }
-                if {$srcLib ne ""} {
-                    set prevLib [expr {[dict exists $sourceLibCounts $srcLib] ? [dict get $sourceLibCounts $srcLib] : 0}]
-                    dict set sourceLibCounts $srcLib [expr {$prevLib + 1}]
-                }
-                set partCount 1
-                catch {set partCount [$cObj GetPartCount $lStatus]}
-                set isHomo 1
-                catch {set isHomo [$cObj IsHomogeneous $lStatus]}
-                if {$pkgName ne ""} {
-                    dict set pkgSectionCount $pkgName $partCount
-                    dict set pkgIsHomo $pkgName $isHomo
-                    if {$partCount > 1} {
-                        lappend multiSectionPkgs [::abDboInspect::jObj [list \
-                            "package" [::abDboInspect::jStr $pkgName] \
-                            "parts_per_pkg" $partCount \
-                            "is_homogeneous" [::abDboInspect::jBool $isHomo] \
-                        ]]
-                        if {!$isHomo} {
-                            lappend heteroPkgs $pkgName
+                set objType -1
+                catch {set objType [$cObj GetObjectType]}
+                if {$objType == 31} {
+                    incr cacheTotal
+                    set libObj $cObj
+                    set pkgObj $cObj
+                    catch {set libObj [DboBaseObjectToDboLibObject $cObj]}
+                    catch {set pkgObj [DboLibObjectToDboPackage $libObj]}
+                    set pkgName [::abDboInspect::readCStr $pkgObj GetName]
+                    if {$pkgName eq ""} { set pkgName [::abDboInspect::readCStr $cObj GetName] }
+                    set srcLib [::abDboInspect::readCStr $pkgObj GetSourceLibName]
+                    if {$srcLib eq ""} { set srcLib [::abDboInspect::readCStr $libObj GetSourceLibName] }
+                    if {$srcLib eq ""} { set srcLib [::abDboInspect::readProp $pkgObj "Source Library"] }
+                    if {$pkgName ne ""} {
+                        set prev [expr {[dict exists $cachePkgCounts $pkgName] ? [dict get $cachePkgCounts $pkgName] : 0}]
+                        dict set cachePkgCounts $pkgName [expr {$prev + 1}]
+                    }
+                    if {$srcLib ne ""} {
+                        set prevLib [expr {[dict exists $sourceLibCounts $srcLib] ? [dict get $sourceLibCounts $srcLib] : 0}]
+                        dict set sourceLibCounts $srcLib [expr {$prevLib + 1}]
+                    }
+                    set partCount 1
+                    catch {set partCount [$pkgObj GetPartCount $lStatus]}
+                    set isHomo 1
+                    if {[catch {set isHomo [$pkgObj IsHomogeneous $lStatus]}]} {
+                        catch {set isHomo [$pkgObj GetIsHomogeneous $lStatus]}
+                    }
+                    if {$pkgName ne ""} {
+                        dict set pkgSectionCount $pkgName $partCount
+                        dict set pkgIsHomo $pkgName $isHomo
+                        if {$partCount > 1} {
+                            lappend multiSectionPkgs [::abDboInspect::jObj [list \
+                                "package" [::abDboInspect::jStr $pkgName] \
+                                "parts_per_pkg" $partCount \
+                                "is_homogeneous" [::abDboInspect::jBool $isHomo] \
+                            ]]
+                            if {!$isHomo} {
+                                lappend heteroPkgs $pkgName
+                            }
                         }
                     }
                 }
-                set cObj [$cIter NextCache $lStatus]
+                set cObj [$cIter NextCachedObject $lStatus]
             }
             catch {delete_DboLibCachesIter $cIter}
         }
@@ -873,6 +884,9 @@ proc ::abDboInspect::run {dsnPath dstJson stagingRoot mode filterSch filterPage 
         ]]
     }
 
+    if {$rootSchName eq "" && [llength $schNames] == 1} {
+        set rootSchName [lindex $schNames 0]
+    }
     set isHierarchical [expr {([llength $schNames] > 1 || $totalHBlocks > 0 || $totalPorts > 0) ? 1 : 0}]
     set hierarchyJson [::abDboInspect::jObj [list \
         "is_hierarchical" [::abDboInspect::jBool $isHierarchical] \

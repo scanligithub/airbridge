@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from schematic_ir import PinDef, SymbolDef
+from xml_stream import iter_cache_elements
 
 
 class SymbolLibraryError(ValueError):
@@ -55,25 +56,25 @@ class CacheSymbolLibrary:
 
     @classmethod
     def from_xml(cls, xml_path: Path | str) -> "CacheSymbolLibrary":
-        """Parse packages, global symbols, and DefaultValues from a Capture XML export."""
+        """Stream packages, global symbols, and DefaultValues safely (UTF-8/GB18030)."""
         path = Path(xml_path)
         if not path.is_file():
             raise SymbolLibraryError(f"XML symbol source not found: {path}")
-        root = ET.parse(str(path)).getroot()
-        default_values = root.find("DefaultValues")
-        cache = root.find("Cache") if root.tag == "Design" else root
-
+        default_values: Optional[ET.Element] = None
         packages: dict[str, CachedPackageEntry] = {}
         global_symbols: dict[str, CachedGlobalEntry] = {}
-        if cache is not None:
-            for pkg in cache.findall("Package"):
-                entry = _parse_package(pkg)
+        for kind, elem in iter_cache_elements(path):
+            if kind == "DefaultValues":
+                default_values = copy.deepcopy(elem)
+            elif kind == "Package":
+                entry = _parse_package(copy.deepcopy(elem))
                 if entry is not None:
                     packages[entry.name] = entry
-            for gs in cache.findall("GlobalSymbol"):
-                g_entry = _parse_global_symbol(gs)
+            elif kind == "GlobalSymbol":
+                g_entry = _parse_global_symbol(copy.deepcopy(elem))
                 if g_entry is not None:
                     global_symbols[g_entry.name] = g_entry
+            elem.clear()
         return cls(packages, global_symbols, default_values)
 
     @property

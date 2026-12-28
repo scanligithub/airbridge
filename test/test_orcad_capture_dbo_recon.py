@@ -114,6 +114,8 @@ proc DboTclHelper_sCreateSession {} { return "mock_sess" }
 proc DboTclHelper_sDeleteSession {s} {}
 proc DboViewToDboSchematic {v} { return $v }
 proc DboPartInstToDboPlacedInst {p} { return $p }
+proc DboBaseObjectToDboLibObject {o} { return $o }
+proc DboLibObjectToDboPackage {o} { return $o }
 proc delete_DboLibViewsIter {i} {}
 proc delete_DboSchematicPagesIter {i} {}
 proc delete_DboPagePartInstsIter {i} {}
@@ -185,11 +187,32 @@ proc mock_sess {cmd args} {
         set ::_openedPath $::_cstr($cs)
         return "mock_design"
     }
+    if {$cmd eq "CreateLib"} {
+        set cs [lindex $args 0]
+        set ::_createdLibPath $::_cstr($cs)
+        return "mock_lib"
+    }
+    if {$cmd eq "MarkAllLibForSave"} { incr ::_markSaveCount; return "" }
+    if {$cmd eq "SaveLib"} {
+        set fh [open $::_createdLibPath w]
+        puts -nonewline $fh "OLB:$::_copiedPkg"
+        close $fh
+        return ""
+    }
+    if {$cmd eq "RemoveLib"} { incr ::_removeLibCount; return "" }
     if {$cmd eq "RemoveDesign"} {
         incr ::_removedCount
         return ""
     }
     return "NULL"
+}
+
+proc mock_lib {cmd args} {
+    if {$cmd eq "CopyPackageAll"} {
+        set ::_copiedPkg $::_cstr([lindex $args 1])
+        return ""
+    }
+    return ""
 }
 
 proc mock_design {cmd args} {
@@ -227,9 +250,9 @@ proc _defObj {name body} {
     }]
 }
 
-_defObj cache_u1 [dict create "str:GetName" "RK3588_SOC" "str:GetSourceLibName" "E:/RK3588\u667a\u80fd\u76d2\u5b50/soc.olb" "val:GetPartCount" 3 "val:IsHomogeneous" 0]
-_defObj cache_u1_dup [dict create "str:GetName" "RK3588_SOC" "str:GetSourceLibName" "E:/RK3588\u667a\u80fd\u76d2\u5b50/soc.olb" "val:GetPartCount" 3 "val:IsHomogeneous" 0]
-_defObj cache_cn [dict create "str:GetName" "CAP_0402" "str:GetSourceLibName" "C:/lib/passive.olb" "val:GetPartCount" 1 "val:IsHomogeneous" 1]
+_defObj cache_u1 [dict create "val:GetObjectType" 31 "str:GetName" "RK3588_SOC" "str:GetSourceLibName" "E:/RK3588\u667a\u80fd\u76d2\u5b50/soc.olb" "val:GetPartCount" 3 "val:IsHomogeneous" 0]
+_defObj cache_u1_dup [dict create "val:GetObjectType" 31 "str:GetName" "RK3588_SOC" "str:GetSourceLibName" "E:/RK3588\u667a\u80fd\u76d2\u5b50/soc.olb" "val:GetPartCount" 3 "val:IsHomogeneous" 0]
+_defObj cache_cn [dict create "val:GetObjectType" 31 "str:GetName" "CAP_0402" "str:GetSourceLibName" "C:/lib/passive.olb" "val:GetPartCount" 1 "val:IsHomogeneous" 1]
 
 _defObj sch_main [dict create "str:GetName" "SCHEMATIC1" "iter:NewPagesIter" {pg_wifi pg_hdmi}]
 _defObj sch_sub  [dict create "str:GetName" "SUB_PWR" "iter:NewPagesIter" {pg_cn}]
@@ -467,6 +490,44 @@ class CaptureDboInspectTests(TestCase):
             self.assertEqual(len(pdata["offpages"]), 1)
             self.assertEqual(len(pdata["ports"]), 1)
             self.assertEqual(len(pdata["aliases"]), 1)
+
+            # 4) Pure-Dbo single-Package .olb export (official capExportDesignCache.tcl flow)
+            from capture_dbo_inspect import (
+                DEFAULT_EXPORT_PKG_TEMPLATE_PATH,
+                parse_export_package_result,
+                render_export_package_script,
+            )
+            exp_tpl = DEFAULT_EXPORT_PKG_TEMPLATE_PATH.read_text(encoding="utf-8")
+            dst_olb = staging / "rk3588_soc.olb"
+            exp_script = render_export_package_script(
+                exp_tpl,
+                dsn_path=str(dsn_file),
+                package_name="RK3588_SOC",
+                dst_olb=str(dst_olb),
+                staging_root=str(staging),
+            )
+            env_exp = tcl.eval(exp_script)
+            res_exp = parse_export_package_result(env_exp, request_id="r-exp")
+            self.assertTrue(res_exp.ok)
+            self.assertTrue(res_exp.staging_assert_ok)
+            self.assertEqual(res_exp.is_modified_before, 0)
+            self.assertEqual(res_exp.is_modified_after, 0)
+            self.assertTrue(dst_olb.is_file())
+            self.assertEqual(dst_olb.read_text(encoding="utf-8"), "OLB:RK3588_SOC")
+
+            # Missing package reports clean error without writing .olb
+            miss_olb = staging / "missing.olb"
+            miss_script = render_export_package_script(
+                exp_tpl,
+                dsn_path=str(dsn_file),
+                package_name="NO_SUCH_PKG",
+                dst_olb=str(miss_olb),
+                staging_root=str(staging),
+            )
+            res_miss = parse_export_package_result(tcl.eval(miss_script), request_id="r-miss")
+            self.assertFalse(res_miss.ok)
+            self.assertEqual(res_miss.error, "package_not_found")
+            self.assertFalse(miss_olb.exists())
 
 
 class CaptureDialogProbeTests(TestCase):

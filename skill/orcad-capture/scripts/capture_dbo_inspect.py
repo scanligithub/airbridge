@@ -29,9 +29,13 @@ from capture_session import (
 
 
 DBO_INSPECT_MAGIC = "AB_CAPTURE_DBO_INSPECT_V2"
+EXPORT_PKG_MAGIC = "AB_CAPTURE_EXPORT_PKG_V1"
 VALID_MODES = frozenset({"recon", "summary", "page"})
 DEFAULT_DBO_INSPECT_TEMPLATE_PATH = (
     Path(__file__).resolve().parent.parent / "assets" / "dbo" / "inspect_design.tcl"
+)
+DEFAULT_EXPORT_PKG_TEMPLATE_PATH = (
+    Path(__file__).resolve().parent.parent / "assets" / "dbo" / "export_package.tcl"
 )
 
 
@@ -80,6 +84,19 @@ class CaptureDboInspectResult:
     is_hierarchical: bool = False
     hidden_power_pin_count: int = 0
     off_grid_10_part_count: int = 0
+
+
+@dataclass(frozen=True)
+class CaptureExportPackageResult:
+    request_id: str
+    ok: bool
+    package: str
+    dst_olb: str
+    dst_size: int
+    staging_assert_ok: bool
+    is_modified_before: int
+    is_modified_after: int
+    error: str
 
 
 def _ps_quote(value: str) -> str:
@@ -371,6 +388,70 @@ def parse_inspect_design_result(stdout: str, *, request_id: str) -> CaptureDboIn
     )
 
 
+def render_export_package_script(
+    template_text: str,
+    *,
+    dsn_path: str,
+    package_name: str,
+    dst_olb: str,
+    staging_root: str,
+    overwrite: bool = False,
+) -> str:
+    clean_root = validate_ascii_staging_root(staging_root)
+    clean_dsn = _validate_abs_win(dsn_path, "dsn_path", suffix=".dsn")
+    clean_olb = _validate_abs_win(dst_olb, "dst_olb", suffix=".olb")
+    clean_pkg = str(package_name or "").strip()
+    if not clean_pkg:
+        raise ValueError("package_name must be non-empty")
+    if not is_win_path_under_root(clean_dsn, clean_root):
+        raise ValueError(f"dsn_path {clean_dsn!r} is outside staging_root {clean_root!r}")
+    if not is_win_path_under_root(clean_olb, clean_root):
+        raise ValueError(f"dst_olb {clean_olb!r} is outside staging_root {clean_root!r}")
+    replacements = {
+        "@DSN@": tcl_quote(_tcl_fwd(clean_dsn)),
+        "@PACKAGE_NAME@": tcl_quote(clean_pkg),
+        "@DST_OLB@": tcl_quote(_tcl_fwd(clean_olb)),
+        "@STAGING_ROOT@": tcl_quote(_tcl_fwd(clean_root)),
+        "@OVERWRITE@": "1" if overwrite else "0",
+    }
+    script = template_text
+    for marker, val in replacements.items():
+        if marker not in script:
+            raise CaptureDboInspectError(f"export_package Tcl template missing marker: {marker}")
+        script = script.replace(marker, val)
+    for marker in replacements:
+        if marker in script:
+            raise CaptureDboInspectError(f"Unresolved marker in export_package Tcl script: {marker}")
+    return script
+
+
+def parse_export_package_result(stdout: str, *, request_id: str) -> CaptureExportPackageResult:
+    lines = [line.strip() for line in str(stdout or "").splitlines() if line.strip()]
+    if not lines or lines[0] != EXPORT_PKG_MAGIC:
+        raise CaptureDboInspectError(f"Export package output missing magic header {EXPORT_PKG_MAGIC}")
+    b64_value: Optional[str] = None
+    for line in lines[1:]:
+        if line.startswith("PAYLOAD_B64="):
+            b64_value = line[len("PAYLOAD_B64=") :].strip()
+            break
+    if not b64_value:
+        raise CaptureDboInspectError("Export package output missing PAYLOAD_B64 field")
+    payload = json.loads(base64.b64decode(b64_value.encode("ascii"), validate=True).decode("utf-8"))
+    if not isinstance(payload, Mapping):
+        raise CaptureDboInspectError("Export package payload must be a JSON object")
+    return CaptureExportPackageResult(
+        request_id=request_id,
+        ok=bool(payload.get("ok")),
+        package=str(payload.get("package") or ""),
+        dst_olb=str(payload.get("dst_olb") or ""),
+        dst_size=int(payload.get("dst_size") or 0),
+        staging_assert_ok=bool(payload.get("staging_assert_ok")),
+        is_modified_before=int(payload.get("is_modified_before", -1)),
+        is_modified_after=int(payload.get("is_modified_after", -1)),
+        error=str(payload.get("error") or ""),
+    )
+
+
 class CaptureDboInspectCoordinator:
     """Runs authorized pure-Dbo read-only inspection (Schema v2) inside Capture."""
 
@@ -432,5 +513,53 @@ class CaptureDboInspectCoordinator:
         if not parsed.ok or not parsed.staging_assert_ok:
             raise CaptureDboInspectError(
                 f"Pure-Dbo inspect failed (staging_assert_ok={parsed.staging_assert_ok}, error={parsed.error})"
+            )
+        return parsed
+
+    def export_package(
+        self,
+        *,
+        dsn_path: str,
+        package_name: str,
+        dst_olb: str,
+        staging_root: str,
+        overwrite: bool = False,
+        user_authorized: bool = False,
+        timeout_seconds: float = 120.0,
+        export_template_path: Path = DEFAULT_EXPORT_PKG_TEMPLATE_PATH,
+    ) -> CaptureExportPackageResult:
+        """Export one cached ``<Package>`` directly to ``.olb`` via official Dbo API."""
+        if user_authorized is not True:
+            raise CaptureAuthorizationError(
+                "Pure-Dbo package export requires explicit user authorization"
+            )
+        if self.session.manifest.state != SessionState.READY.value:
+            raise CaptureStateTransitionError(
+                f"Capture session must be READY before package export (current={self.session.manifest.state})"
+            )
+        tpl = Path(export_template_path).read_text(encoding="utf-8")
+        script = render_export_package_script(
+            tpl,
+            dsn_path=dsn_path,
+            package_name=package_name,
+            dst_olb=dst_olb,
+            staging_root=staging_root,
+            overwrite=overwrite,
+        )
+        try:
+            res = self.queue.execute(script, user_authorized=True, timeout_seconds=float(timeout_seconds))
+        except CaptureTclOutcomeUnknown as exc:
+            raise CaptureDboInspectOutcomeUnknown(
+                f"Package export outcome unknown for request {exc.request_id}; do not resubmit.",
+                exc.request_id,
+            ) from exc
+        if not res.success:
+            raise CaptureDboInspectError(
+                f"Package export Tcl failed (request_id={res.request_id}): {res.error_info or res.value}"
+            )
+        parsed = parse_export_package_result(res.value, request_id=res.request_id)
+        if not parsed.ok or not parsed.staging_assert_ok:
+            raise CaptureDboInspectError(
+                f"Package export failed (staging_assert_ok={parsed.staging_assert_ok}, error={parsed.error})"
             )
         return parsed
