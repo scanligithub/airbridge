@@ -598,5 +598,72 @@ class SerialWorkerWorkspaceShutdownCompatibilityTests(unittest.TestCase):
         self.assertEqual(registry.active_count(), 0)
 
 
+class WorkspaceSelfHealingTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = os.path.realpath(self.temp.name)
+        self.other = os.path.join(self.root, "other")
+        os.makedirs(self.other, exist_ok=True)
+        self.clock_val = 1000.0
+        self.registry = WorkspaceRegistry(
+            protected_roots_provider=lambda: (),
+            max_workspaces_per_agent=16,
+            idle_ttl_seconds=3600.0,
+            clock=lambda: self.clock_val,
+        )
+        self.service = WorkspaceService(self.registry)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_saturate_16_handles_list_and_reclaim_idle_only(self):
+        opened_a = []
+        for _ in range(16):
+            res = self.registry.open(owner_agent_id="antigravity", path=self.root, mode="ro")
+            opened_a.append(res["workspace_id"])
+            self.clock_val += 1.0
+        # 17th open is rejected until leaked handles are released.
+        with self.assertRaises(RFSException) as err:
+            self.registry.open(owner_agent_id="antigravity", path=self.root, mode="ro")
+        self.assertEqual(err.exception.code, "WORKSPACE_LIMIT_REACHED")
+
+        # Separate Agent has isolated quota and visibility.
+        other_id = self.registry.open(owner_agent_id="opencode", path=self.other, mode="ro")["workspace_id"]
+        listed_a = self.registry.list_active(owner_agent_id="antigravity")
+        self.assertEqual(listed_a["active_count"], 16)
+        self.assertEqual(listed_a["max_workspaces_per_agent"], 16)
+        self.assertNotIn(other_id, [w["workspace_id"] for w in listed_a["workspaces"]])
+        # Metadata must not leak raw Host-B absolute paths.
+        for item in listed_a["workspaces"]:
+            self.assertNotIn("path", item)
+
+        # Cross-Agent targeted release is denied.
+        with self.assertRaises(RFSException) as deny:
+            self.registry.release(owner_agent_id="antigravity", workspace_id=other_id)
+        self.assertEqual(deny.exception.code, "WORKSPACE_OWNERSHIP_DENIED")
+
+        # Busy handle is skipped when idle_only=True; the other 15 are reclaimed.
+        busy_id = opened_a[0]
+        with self.registry.lease(busy_id, "antigravity"):
+            rel = self.registry.release(owner_agent_id="antigravity", idle_only=True)
+            self.assertTrue(rel["success"])
+            self.assertEqual(len(rel["released_workspace_ids"]), 15)
+            self.assertEqual(rel["skipped_busy_workspace_ids"], [busy_id])
+            self.assertEqual(rel["remaining_active_count"], 1)
+
+        # Open works again immediately after reclamation.
+        reopened = self.registry.open(owner_agent_id="antigravity", path=self.root, mode="ro")["workspace_id"]
+        self.assertEqual(self.registry.active_count("antigravity"), 2)
+        self.assertEqual(self.registry.active_count("opencode"), 1)
+
+        # Targeted release returns already_closed on idempotent replay.
+        r1 = self.service.execute("workspace_release", {"owner_agent_id": "antigravity", "workspace_id": reopened})
+        self.assertTrue(r1["success"])
+        self.assertEqual(r1["released_workspace_ids"], [reopened])
+        r2 = self.service.execute("workspace_release", {"owner_agent_id": "antigravity", "workspace_id": reopened})
+        self.assertTrue(r2["success"])
+        self.assertTrue(r2.get("already_closed"))
+
+
 if __name__ == "__main__":
     unittest.main()

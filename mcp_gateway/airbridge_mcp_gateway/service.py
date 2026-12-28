@@ -477,6 +477,25 @@ class AirBridgeGateway:
             return wid
         return self._send_workspace("airbridge_workspace_close", "workspace_close", request_id, {"workspace_id": wid})
 
+    def workspace_list_open(self, request_id: str | None = None) -> dict[str, Any]:
+        return self._send_workspace("airbridge_workspace_list_open", "workspace_list_open", request_id, {})
+
+    def workspace_release(
+        self,
+        workspace_id: str | None = None,
+        idle_only: bool = True,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(idle_only, bool):
+            return self._invalid("idle_only must be a boolean")
+        args: dict[str, Any] = {"idle_only": idle_only}
+        if workspace_id is not None:
+            wid = self._workspace_id(workspace_id)
+            if isinstance(wid, dict):
+                return wid
+            args["workspace_id"] = wid
+        return self._send_workspace("airbridge_workspace_release", "workspace_release", request_id, args)
+
     def workspace_stat(self, workspace_id: str, relative_path: str = "", request_id: str | None = None) -> dict[str, Any]:
         wid = self._workspace_id(workspace_id)
         if isinstance(wid, dict):
