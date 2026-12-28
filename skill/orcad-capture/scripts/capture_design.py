@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 from typing import Any, Mapping, Optional
 
+from airbridge_client import call_with_rate_limit_backoff
 from capture_requests import (
     CaptureTclOutcomeUnknown,
     CaptureTclQueueError,
@@ -900,12 +901,18 @@ class CaptureDesignCoordinator:
 
     def _remote_preflight(self, opj_path: str) -> dict[str, Any]:
         request_id = str(uuid.uuid4())
-        response = self.client.shell_execute(
-            build_remote_opj_preflight_command(opj_path),
-            shell="powershell",
-            task_timeout_seconds=self.session.config.shell_timeout_seconds if self.session.config else 60,
-            async_mode=False,
-            request_id=request_id,
+        timeout = (
+            self.session.config.shell_timeout_seconds if self.session.config else 60
+        )
+        command = build_remote_opj_preflight_command(opj_path)
+        response = call_with_rate_limit_backoff(
+            lambda: self.client.shell_execute(
+                command,
+                shell="powershell",
+                task_timeout_seconds=timeout,
+                async_mode=False,
+                request_id=request_id,
+            )
         )
         if not isinstance(response, Mapping):
             raise CaptureDesignError("Host-B OPJ preflight returned a non-object response")

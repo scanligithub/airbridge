@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from typing import Any, Callable, Mapping, Optional
 
-from airbridge_client import AirBridgeHTTPError
+from airbridge_client import AirBridgeHTTPError, call_with_rate_limit_backoff
 from capture_requests import CaptureTclOutcomeUnknown, CaptureTclQueue
 from capture_session import (
     CaptureAuthorizationError,
@@ -786,12 +786,15 @@ class CapturePdfExporter:
         timeout = (
             self.session.config.shell_timeout_seconds if self.session.config else 60
         )
-        response = self.client.shell_execute(
-            build_remote_stat_command(host_path),
-            shell="powershell",
-            task_timeout_seconds=timeout,
-            async_mode=False,
-            request_id=rid,
+        command = build_remote_stat_command(host_path)
+        response = call_with_rate_limit_backoff(
+            lambda: self.client.shell_execute(
+                command,
+                shell="powershell",
+                task_timeout_seconds=timeout,
+                async_mode=False,
+                request_id=rid,
+            )
         )
         if not isinstance(response, Mapping):
             raise CapturePdfExportError("{} stat returned a non-object response".format(label))

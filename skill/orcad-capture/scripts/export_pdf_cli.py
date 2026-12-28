@@ -28,6 +28,7 @@ for _p in (str(_SKILLS_ROOT), str(_SCRIPTS_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from airbridge_client import call_with_rate_limit_backoff  # noqa: E402
 from capture_design import CaptureDesignCoordinator  # noqa: E402
 from capture_exit import CaptureExitCoordinator  # noqa: E402
 from capture_pdf_export import CapturePdfExporter, pull_remote_file  # noqa: E402
@@ -367,11 +368,15 @@ def remote_pdf_exists(adapter: TransportClientAdapter, remote_pdf_path: str) -> 
     """Read-only check whether the target PDF already exists on Host B."""
     escaped = str(remote_pdf_path).replace("'", "''")
     cmd = f"if (Test-Path -LiteralPath '{escaped}' -PathType Leaf) {{ Write-Output 'EXISTS' }} else {{ Write-Output 'MISSING' }}"
-    resp = adapter.shell_execute(
-        cmd,
-        shell="powershell",
-        task_timeout_seconds=30,
-        async_mode=False,
+    rid = str(uuid.uuid4())
+    resp = call_with_rate_limit_backoff(
+        lambda: adapter.shell_execute(
+            cmd,
+            shell="powershell",
+            task_timeout_seconds=30,
+            async_mode=False,
+            request_id=rid,
+        )
     )
     result = resp.get("result", resp) if isinstance(resp, dict) else {}
     stdout = str(result.get("stdout") or "").strip().upper()
