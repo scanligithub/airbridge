@@ -528,8 +528,23 @@ proc ::abDboInspect::run {dsnPath dstJson stagingRoot mode filterSch filterPage 
                             incr nonAsciiTotal
                             ::abDboInspect::appendSample nonAsciiValueSample $val $sampleLimit
                         }
+                        # Official SPB 17.2 section designator: DboPlacedInst::GetDevice -> DboDevice::GetDesignator.
                         set secIdx ""
-                        catch {set secIdx [::abDboInspect::readCStr $placed GetPartIndex]}
+                        catch {
+                            set devObj [$placed GetDevice $lStatus]
+                            if {$devObj ne $nullObj && $devObj ne ""} {
+                                set secIdx [::abDboInspect::readCStr $devObj GetDesignator]
+                            }
+                        }
+                        if {$secIdx eq ""} {
+                            catch {set secIdx [::abDboInspect::readCStr $placed GetPartIndex]}
+                        }
+                        if {$secIdx eq "" && $ref ne ""} {
+                            set dispRef [::abDboInspect::readProp $placed "Part Reference"]
+                            if {[string length $dispRef] > [string length $ref] && [string first $ref $dispRef] == 0} {
+                                set secIdx [string range $dispRef [string length $ref] end]
+                            }
+                        }
                         if {$ref ne ""} {
                             dict lappend refPages $ref [::abDboInspect::jObj [list \
                                 "schematic" [::abDboInspect::jStr $schName] \
@@ -877,7 +892,7 @@ proc ::abDboInspect::run {dsnPath dstJson stagingRoot mode filterSch filterPage 
     dict for {ref pagesLst} $refPages {
         if {[llength $pagesLst] > 1} {
             incr sameRefMultiPageCount
-            set secs [expr {[dict exists $refSections $ref] ? [dict get $refSections $ref] : [list]}]
+            set secs [expr {[dict exists $refSections $ref] ? [lsort -dictionary [dict get $refSections $ref]] : [list]}]
             ::abDboInspect::appendSample sameRefMultiPageSample [::abDboInspect::jObj [list \
                 "ref" [::abDboInspect::jStr $ref] \
                 "placement_count" [llength $pagesLst] \

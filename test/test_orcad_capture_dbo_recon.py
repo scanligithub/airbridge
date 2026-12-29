@@ -261,8 +261,10 @@ _defObj pg_wifi [dict create "str:GetName" "P29_WIFI/BD_GPS" "iter:NewPartInstsI
 _defObj pg_hdmi [dict create "str:GetName" "P35_HDMI OUT" "iter:NewPartInstsIter" {p_u1b} "iter:NewWiresIter" {w2} "iter:NewGlobalsIter" {} "iter:NewOffPageConnectorsIter" {op2} "iter:NewPortsIter" {}]
 _defObj pg_cn   [dict create "str:GetName" "\u7535\u6e90\u9875:\u4e3b\u4f9b\u7535" "iter:NewPartInstsIter" {p_c1} "iter:NewWiresIter" {} "iter:NewGlobalsIter" {g2} "iter:NewOffPageConnectorsIter" {} "iter:NewPortsIter" {}]
 
-_defObj p_u1a [dict create "str:GetReference" "U1A" "str:GetPartValue" "RK3588_\u4e3b\u82af" "str:GetPackageName" "RK3588_SOC" "str:GetPartIndex" "A" "prop:PCB Footprint" "BGA1088" "prop:Source Library" "E:/RK3588\u667a\u80fd\u76d2\u5b50/soc.olb" "val:GetLocation" {105 200} "val:GetRotation" 0 "iter:NewPinsIter" {pin_vdd pin_io} "iter:NewOccurrencesIter" {occ_1}]
-_defObj p_u1b [dict create "str:GetReference" "U1A" "str:GetPartValue" "RK3588" "str:GetPackageName" "RK3588_SOC" "str:GetPartIndex" "B" "prop:PCB Footprint" "BGA1088" "val:GetLocation" {300 400} "val:GetRotation" 0 "iter:NewPinsIter" {pin_io2} "iter:NewOccurrencesIter" {}]
+_defObj dev_a [dict create "str:GetDesignator" "A"]
+_defObj dev_b [dict create "str:GetDesignator" "B"]
+_defObj p_u1a [dict create "str:GetReference" "U1A" "str:GetPartValue" "RK3588_\u4e3b\u82af" "str:GetPackageName" "RK3588_SOC" "val:GetDevice" "dev_a" "prop:PCB Footprint" "BGA1088" "prop:Source Library" "E:/RK3588\u667a\u80fd\u76d2\u5b50/soc.olb" "val:GetLocation" {105 200} "val:GetRotation" 0 "iter:NewPinsIter" {pin_vdd pin_io} "iter:NewOccurrencesIter" {occ_1}]
+_defObj p_u1b [dict create "str:GetReference" "U1A" "str:GetPartValue" "RK3588" "str:GetPackageName" "RK3588_SOC" "val:GetDevice" "dev_b" "prop:PCB Footprint" "BGA1088" "val:GetLocation" {300 400} "val:GetRotation" 0 "iter:NewPinsIter" {pin_io2} "iter:NewOccurrencesIter" {}]
 _defObj p_hb  [dict create "str:GetReference" "HB1" "str:GetPartValue" "PWR_BLK" "str:GetPackageName" "BLK" "val:GetContentsView" "sch_sub" "val:GetLocation" {100 100} "val:GetRotation" 0 "iter:NewPinsIter" {} "iter:NewOccurrencesIter" {}]
 _defObj p_c1  [dict create "str:GetReference" "C1" "str:GetPartValue" "10uF" "str:GetPackageName" "CAP_0402" "prop:PCB Footprint" "0402" "val:GetLocation" {500 600} "val:GetRotation" 0 "iter:NewPinsIter" {} "iter:NewOccurrencesIter" {}]
 
@@ -454,6 +456,7 @@ class CaptureDboInspectTests(TestCase):
             self.assertEqual(data["multipart"]["invisible_power_pin_count"], 1)
             self.assertIn("RK3588_SOC", data["multipart"]["heterogeneous_packages"])
             self.assertEqual(data["multipart"]["same_refdes_multi_page_count"], 1)
+            self.assertEqual(data["multipart"]["same_refdes_multi_page_sample"][0]["sections"], ["A", "B"])
             self.assertEqual(data["connectivity_primitives"]["offpage_count"], 2)
             self.assertEqual(data["connectivity_primitives"]["port_count"], 1)
             self.assertEqual(data["connectivity_primitives"]["global_count"], 2)
