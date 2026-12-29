@@ -47,7 +47,19 @@ from capture_dbo_inspect import (  # noqa: E402
 )
 from capture_design import CaptureDesignCoordinator  # noqa: E402
 from capture_dialog_probe import inspect_capture_dialogs  # noqa: E402
+from capture_netlist import (  # noqa: E402
+    DEFAULT_ALLEGRO_CFG,
+    DEFAULT_PSTSWP_EXE,
+    run_pstswp_export,
+)
 from design_contract import validate_interface_contract  # noqa: E402
+from design_diff import (  # noqa: E402
+    diff_design_reports,
+    diff_netlists,
+    load_allegro_netlist_dir,
+    render_diff_markdown,
+    summarize_netlist_log,
+)
 from capture_drc import CaptureDrcCoordinator, evaluate_drc_report  # noqa: E402
 from capture_exit import CaptureExitCoordinator  # noqa: E402
 from capture_pdf_export import (  # noqa: E402
@@ -1500,6 +1512,40 @@ def build_parser() -> argparse.ArgumentParser:
     p_sclose = sub.add_parser("session-close", help="Gracefully close a warm Capture session (authorized Exit).")
     _add_runtime_args(p_sclose)
 
+    p_ddiff = sub.add_parser(
+        "diff-design",
+        help="Compute semantic Schema v2 JSON diff (and optional Markdown) locally on Host A.",
+    )
+    p_ddiff.add_argument("--before", required=True, help="Before Schema v2 JSON report path.")
+    p_ddiff.add_argument("--after", required=True, help="After Schema v2 JSON report path.")
+    p_ddiff.add_argument("--out-json", default="", help="Optional path to write diff JSON.")
+    p_ddiff.add_argument("--out-md", default="", help="Optional path to write Markdown diff report.")
+    p_ddiff.add_argument("--max-items", type=int, default=50, help="Max items listed per Markdown section.")
+
+    p_ndiff = sub.add_parser(
+        "diff-netlist",
+        help="Parse and diff two Allegro netlist directories (pstxnet/pstxprt/pstchip) locally.",
+    )
+    p_ndiff.add_argument("--before-dir", required=True, help="Before netlist directory.")
+    p_ndiff.add_argument("--after-dir", required=True, help="After netlist directory.")
+    p_ndiff.add_argument("--out-json", default="", help="Optional path to write diff JSON.")
+    p_ndiff.add_argument("--out-md", default="", help="Optional path to write Markdown diff report.")
+    p_ndiff.add_argument("--max-items", type=int, default=50, help="Max items listed per Markdown section.")
+
+    p_expnet = sub.add_parser(
+        "export-netlist",
+        help="Headlessly export Allegro netlist (pstxnet/pstxprt/pstchip) via pstswp.exe on a DSN-only staged copy.",
+    )
+    p_expnet.add_argument("--dsn", required=True, help="Absolute Host-B .dsn path (copied; original never touched).")
+    p_expnet.add_argument("--out-dir", required=True, help="Host-A local directory to store pulled netlist files.")
+    p_expnet.add_argument("--staging-dir", default="", help="Pure ASCII Host-B staging dir (default under workspace-root).")
+    p_expnet.add_argument("--pstswp", default=DEFAULT_PSTSWP_EXE, help="Host-B pstswp.exe path.")
+    p_expnet.add_argument("--allegro-cfg", default=DEFAULT_ALLEGRO_CFG, help="Host-B allegro.cfg path.")
+    p_expnet.add_argument("--netlist-timeout", type=int, default=120, help="pstswp.exe timeout in seconds.")
+    p_expnet.add_argument("--overwrite-staging", action="store_true", help="Allow overwriting staged copy/output on Host B.")
+    p_expnet.add_argument("--out-json", default="", help="Optional path to write export summary JSON.")
+    _add_runtime_args(p_expnet)
+
     return parser
 
 
@@ -1766,6 +1812,137 @@ def _run_edit_props(args: argparse.Namespace) -> int:
             )
 
 
+def _run_export_netlist(args: argparse.Namespace) -> int:
+    if not args.authorize:
+        raise DesignCliError(
+            "AUTH_REQUIRED",
+            "Refused: pass --authorize to stage a DSN copy and run headless pstswp.exe netlist export on Host B.",
+            hint="Confirm with the user before adding --authorize.",
+        )
+    src_dsn = str(args.dsn).strip()
+    if not PureWindowsPath(src_dsn).is_absolute() or not src_dsn.lower().endswith(".dsn"):
+        raise DesignCliError("INVALID_DSN", f"--dsn must be an absolute Host-B .dsn path: {src_dsn!r}")
+
+    workspace_root = str(args.workspace_root or DEFAULT_WORKSPACE_ROOT).rstrip("\\/")
+    run_id = uuid.uuid4().hex[:8]
+    staging_root = (
+        str(args.staging_dir).rstrip("\\/")
+        if str(args.staging_dir or "").strip()
+        else rf"{workspace_root}\netlist_{run_id}"
+    )
+    try:
+        staging_root = validate_ascii_staging_root(staging_root)
+    except ValueError as exc:
+        raise DesignCliError(
+            "INVALID_STAGING_DIR",
+            str(exc),
+            hint="Use a pure ASCII absolute Host-B directory under --workspace-root.",
+        ) from exc
+    if not is_win_path_under_root(staging_root, workspace_root):
+        raise DesignCliError(
+            "STAGING_OUTSIDE_WORKSPACE",
+            f"--staging-dir ({staging_root}) must reside under --workspace-root ({workspace_root}).",
+            hint="Pass a subdirectory of --workspace-root.",
+        )
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    airbridge_exe = resolve_airbridge_exe(args.airbridge_exe, args.agent_id)
+    provider = AirBridgeProvider(executable_path=airbridge_exe, agent_id=args.agent_id, timeout_seconds=180.0)
+    ws_id = ""
+    result: dict[str, Any] = {
+        "ok": False,
+        "run_id": run_id,
+        "src_dsn": src_dsn,
+        "staging_root": staging_root,
+        "local_out_dir": str(out_dir),
+    }
+    try:
+        r_ws = provider.open_workspace(workspace_root, str(uuid.uuid4()), mode="rw")
+        if not r_ws.success or not r_ws.result or "workspace_id" not in r_ws.result:
+            raise RuntimeError(f"Cannot open Host-B workspace {workspace_root}: {r_ws.error_detail or r_ws.reason}")
+        ws_id = r_ws.result["workspace_id"]
+        adapter = TransportClientAdapter(provider, {workspace_root: ws_id}, default_timeout_seconds=180.0)
+
+        staged = stage_dsn_copy(
+            adapter,
+            src_dsn,
+            staging_root,
+            staged_stem=f"netlist_{run_id}",
+            overwrite=bool(args.overwrite_staging),
+            user_authorized=True,
+        )
+        result["staged_dsn"] = staged.staged_dsn
+        result["src_sha256"] = staged.src_sha256
+        result["staged_sha256"] = staged.staged_sha256
+
+        remote_allegro_dir = rf"{staging_root}\allegro"
+        export_res = run_pstswp_export(
+            adapter,
+            staged.staged_dsn,
+            remote_allegro_dir,
+            pstswp_exe=str(args.pstswp),
+            allegro_cfg=str(args.allegro_cfg),
+            timeout_seconds=int(args.netlist_timeout),
+            overwrite=bool(args.overwrite_staging),
+            user_authorized=True,
+        )
+        result.update(export_res.to_dict())
+
+        pulled_files: dict[str, Any] = {}
+        for name, info in export_res.files.items():
+            if info.get("exists") and int(info.get("size") or 0) > 0:
+                local_target = out_dir / name
+                pull_info = _pull_file_smart(
+                    provider,
+                    adapter,
+                    workspace_root=workspace_root,
+                    workspace_id=ws_id,
+                    remote_path=info["path"],
+                    remote_size=int(info["size"]),
+                    local_path=local_target,
+                    overwrite=True,
+                )
+                pulled_files[name] = pull_info
+        result["pulled_files"] = pulled_files
+
+        log_path = out_dir / "netlist.log"
+        if log_path.is_file():
+            result["netlist_log_summary"] = summarize_netlist_log(
+                log_path.read_text(encoding="gb18030", errors="replace")
+            )
+
+        lck_check = check_lck_delta(adapter, staged.original_dir, staged.original_lcks_before)
+        result["lck_check"] = lck_check
+        result["ok"] = bool(export_res.ok and lck_check["ok"])
+        if args.out_json:
+            out_j = Path(args.out_json)
+            out_j.parent.mkdir(parents=True, exist_ok=True)
+            out_j.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(json.dumps(result, indent=2, ensure_ascii=False), flush=True)
+        return 0 if result["ok"] else 1
+    finally:
+        if ws_id:
+            try:
+                close_workspace_with_backoff(provider, ws_id, workspace_root)
+            except Exception:
+                pass
+        provider.close()
+
+
+def _write_diff_outputs(diff: dict[str, Any], out_json: str, out_md: str, max_items: int) -> None:
+    text = json.dumps(diff, indent=2, ensure_ascii=False)
+    if out_json:
+        p = Path(out_json)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+    if out_md:
+        pm = Path(out_md)
+        pm.parent.mkdir(parents=True, exist_ok=True)
+        pm.write_text(render_diff_markdown(diff, max_items=max_items), encoding="utf-8")
+    print(text, flush=True)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -1805,6 +1982,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _run_session_status(args)
         if args.command == "session-close":
             return _run_session_close(args)
+        if args.command == "diff-design":
+            before = json.loads(Path(args.before).read_text(encoding="utf-8-sig"))
+            after = json.loads(Path(args.after).read_text(encoding="utf-8-sig"))
+            diff = diff_design_reports(before, after)
+            _write_diff_outputs(diff, args.out_json, args.out_md, int(args.max_items))
+            return 0
+        if args.command == "diff-netlist":
+            before = load_allegro_netlist_dir(args.before_dir)
+            after = load_allegro_netlist_dir(args.after_dir)
+            diff = diff_netlists(before, after)
+            _write_diff_outputs(diff, args.out_json, args.out_md, int(args.max_items))
+            return 0
+        if args.command == "export-netlist":
+            return _run_export_netlist(args)
         if args.command == "check-contract":
             contract_data = json.loads(Path(args.contract).read_text(encoding="utf-8-sig"))
             recon_data = json.loads(Path(args.recon).read_text(encoding="utf-8-sig")) if args.recon else None
