@@ -6,8 +6,8 @@ description: Own OrCAD Capture version policy, process identity, Tcl Bridge sess
 # OrCAD Capture Skill
 
 > **STOP — Read these 5 rules first (PowerShell 5.1, Windows):**
-> 1. **ALWAYS run the bundled one-command CLIs** (`design_cli.py` or `export_pdf_cli.py`). **NEVER** hand-write Python orchestration scripts, ad-hoc chunked upload loops, or custom Tcl scripts.
-> 2. **NEVER** use bash syntax (`&&`, `||`, `ls -la`, `~/`). Use Windows PowerShell 5.1 syntax (`;`, full paths or `$HOME`).
+> 1. **ALWAYS run the bundled one-command CLIs** (`design_cli.py` or `export_pdf_cli.py`) **locally on Host A PowerShell**. **NEVER** upload them to Host B or invoke them via `shell_execute` (Host B does not need Python), and **NEVER** hand-write Python orchestration scripts, ad-hoc chunked upload loops, or custom Tcl scripts.
+> 2. **NEVER** use bash syntax (`&&`, `||`, `ls -la`, `~/`). Use Windows PowerShell 5.1 syntax (`;`, full paths or `$env:USERPROFILE`).
 > 3. **NEVER** guess symbol names or pin numbers — run `design_cli.py catalog` first.
 > 4. Capture 17.2 **`.opj` files are plain-text `(ExpressProject ...)`**, NOT OLE binary documents (`scripts/schematic_opj.py` generates them automatically).
 > 5. **Ghostscript (`gswin64c.exe`) and Capture live on Host B**, NOT Host A. Never run local `Test-Path` for Host-B paths.

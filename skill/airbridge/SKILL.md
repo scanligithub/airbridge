@@ -21,7 +21,7 @@ Operate the isolated remote machine (**Host B**) from the control machine (**Hos
 
 ## Tool Selection Rules
 
-Choose the narrowest safe tool family (full parameter & Scope matrix: [references/mcp-tools.md](references/mcp-tools.md)):
+Choose the narrowest safe tool family (full parameter & Scope matrix: [references/mcp-tools.md](references/mcp-tools.md)). In OpenCode Code Mode, call tools with their full `airbridge_` prefix under the `airbridge-opencode` namespace (e.g., `tools["airbridge-opencode"].airbridge_get_capabilities`, `tools["airbridge-opencode"].airbridge_workspace_open`).
 
 1. **On-demand Host-B directory work → `airbridge_workspace_*` (preferred)**
    - Call `airbridge_workspace_open(path=..., mode=...)` first; omit `mode` to let Host A derive `ro` or `rw` from the Agent's scopes.
@@ -36,7 +36,7 @@ Choose the narrowest safe tool family (full parameter & Scope matrix: [reference
    - Use `airbridge_rfs_roots` → `stat` / `list` / `read` when Host B exposes pre-approved read-only roots (`root_id` + `relative_path`).
    - Never pass absolute paths, drive letters, or UNC paths to `airbridge_rfs_*`.
 4. **Generic Windows commands → `airbridge_shell_execute`**
-   - Requires `shell.execute` scope. Always supply a caller-generated UUID `request_id`.
+   - Requires `shell.execute` scope. Always supply a caller-generated **valid UUID** `request_id` (e.g., UUIDv4 string — plain labels will be rejected).
    - Use short, non-interactive `powershell` (default) or `cmd` commands.
 5. **Link / status inspection → `airbridge_get_capabilities` / `airbridge_request_status`**
    - Check Runtime Session negotiation before troubleshooting remote failures.
