@@ -171,6 +171,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional 1-based page number or contiguous range to export via Ghostscript (e.g. '3' or '1-3')",
     )
     parser.add_argument(
+        "--fast-visual",
+        action="store_true",
+        help="Disable PDF net/part bookmarks and capPdfUtil mAnnotate* traversal for faster visual review",
+    )
+    parser.add_argument(
         "--workspace-root",
         default=DEFAULT_WORKSPACE_ROOT,
         help="Host-B root directory to bind as a Workspace",
@@ -589,6 +594,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ps_driver=args.ps_driver,
             overwrite=bool(args.overwrite),
             pages=args.pages,
+            fast_visual=bool(args.fast_visual),
             user_authorized=True,
             timeout_seconds=float(args.export_timeout),
             local_output_path=None if defer_pull else args.local_out,

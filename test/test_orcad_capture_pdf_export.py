@@ -926,6 +926,104 @@ class CapturePdfExportTests(TestCase):
             with self.assertRaises(CapturePdfExportError):
                 push_remote_file(_TwoFileClient(parent_is_dir=False), f1, r"E:\_airbridge_temp\sub\a.xml")
 
+    def test_tcl_fast_visual_disables_and_restores_all_annotate_flags(self):
+        import base64
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            out_dir = base / "out"
+            out_dir.mkdir()
+            cfg_file = base / "cfg.txt"
+            res_file = base / "res.txt"
+            gs_fake = base / "gswin64c.exe"
+            gs_fake.write_bytes(b"MZ")
+            pdf_b64 = base64.b64encode(b"%PDF-1.4\nfast").decode("ascii")
+            annotate_names = [
+                "mAnnotateGraphics",
+                "mAnnotateTexts",
+                "mAnnotateTitleBlocks",
+                "mAnnotatePartInsts",
+                "mAnnotateWires",
+                "mAnnotateOffpages",
+                "mAnnotateGlobals",
+                "mAnnotatePorts",
+                "mAnnotateBusentries",
+                "mAnnotateERCs",
+            ]
+            # 1) Valid 7-line sidecar with page range and fast_visual=1
+            cfg_file.write_text(
+                "\n".join([
+                    str(out_dir).replace("\\", "/"),
+                    "fast.pdf",
+                    str(gs_fake).replace("\\", "/"),
+                    "Ghostscript PDF",
+                    "1",
+                    "3-3",
+                    "1",
+                ]),
+                encoding="utf-8",
+            )
+            script = render_pdf_export_script(
+                DEFAULT_TEMPLATE_PATH.read_text(encoding="utf-8"),
+                str(cfg_file),
+                str(res_file),
+            )
+            tcl = tkinter.Tcl()
+            init_flags = "\n".join(f"set ::capPdfUtil::{n} 1" for n in annotate_names)
+            snap_flags = "\n".join(f"lappend ::seen_during $::capPdfUtil::{n}" for n in annotate_names)
+            fast_pdf_tcl = json.dumps(str(out_dir / "fast.pdf").replace("\\", "/"))
+            tcl.eval(
+                f"""
+                set ::DboSession_s_pDboSession SESSION_1
+                proc DboSession {{args}} {{ return 0 }}
+                proc DboDesign {{args}} {{ return 0 }}
+                proc SESSION_1 {{method args}} {{ return "DESIGN_1" }}
+                proc package {{subcmd args}} {{
+                    if {{$subcmd eq "require"}} {{ return "1.0" }}
+                    error "unexpected package call"
+                }}
+                namespace eval ::capPdfUtil {{}}
+                {init_flags}
+                set ::seen_during {{}}
+                namespace eval ::OrHandlerPDFExport {{}}
+                proc ::OrHandlerPDFExport::printPDF {{cfg}} {{
+                    set ::last_cfg $cfg
+                    {snap_flags}
+                    set fp [open {fast_pdf_tcl} wb]
+                    fconfigure $fp -translation binary -encoding binary
+                    puts -nonewline $fp [binary decode base64 {pdf_b64}]
+                    close $fp
+                    return 0
+                }}
+                rename exec _orig_exec
+                proc exec {{args}} {{ return "ok" }}
+                """
+            )
+            out = tcl.eval(script)
+            self.assertIn("STATUS=OK", out)
+            cfg_seen = tcl.getvar("last_cfg")
+            self.assertIn('"createNetAndPartBookmarks":"0"', cfg_seen)
+            self.assertIn("-dFirstPage=3 -dLastPage=3", cfg_seen)
+            self.assertEqual(tcl.eval("set ::seen_during"), " ".join(["0"] * 10))
+            for n in annotate_names:
+                self.assertEqual(tcl.eval(f"set ::capPdfUtil::{n}"), "1")
+
+            # 2) Invalid 7th line fails closed
+            cfg_file.write_text(
+                "\n".join([
+                    str(out_dir).replace("\\", "/"),
+                    "bad.pdf",
+                    str(gs_fake).replace("\\", "/"),
+                    "Ghostscript PDF",
+                    "1",
+                    "",
+                    "2",
+                ]),
+                encoding="utf-8",
+            )
+            bad_out = tcl.eval(script)
+            self.assertIn("STATUS=ERROR", bad_out)
+            self.assertIn("fast_visual flag must be 0 or 1", bad_out)
+
 
 if __name__ == "__main__":
     main()

@@ -4,13 +4,14 @@
 # Does NOT depend on AirBridge's legacy _polyfill (e.g. is_dbo_null), does NOT
 # open/close Capture, and does NOT call exit or WM_CLOSE.
 #
-# The UTF-8 config sidecar contains five lines (or six with optional pages range):
+# The UTF-8 config sidecar contains five lines (or six/seven with optional pages & fast_visual):
 #   1. output directory
 #   2. PDF file name
 #   3. Ghostscript executable (gswin64c.exe)
 #   4. OrCAD PostScript printer name
 #   5. overwrite flag ("1" to allow replacing an existing PDF, "0" otherwise)
-#   6. optional page range "first-last" (1-based positive integers, e.g. "3-3" or "1-3")
+#   6. optional page range "first-last" (1-based positive integers, e.g. "3-3" or "1-3"; may be empty)
+#   7. optional fast_visual flag ("1" to disable PDF bookmarks & ::capPdfUtil::mAnnotate* flags)
 
 namespace eval ::AirBridgePdfExport {}
 
@@ -79,6 +80,7 @@ proc ::AirBridgePdfExport::run {} {
     set ps_driver ""
     set overwrite_flag "0"
     set pages_spec ""
+    set fast_visual_flag "0"
     set pdf_path ""
     set pdf_size 0
 
@@ -96,8 +98,8 @@ proc ::AirBridgePdfExport::run {} {
     }
 
     set config_len [llength $config_values]
-    if {$config_len != 5 && $config_len != 6} {
-        return [::AirBridgePdfExport::finish "ERROR" "" 0 "PDF configuration sidecar must contain five lines (or six with optional pages range)."]
+    if {$config_len != 5 && $config_len != 6 && $config_len != 7} {
+        return [::AirBridgePdfExport::finish "ERROR" "" 0 "PDF configuration sidecar must contain five lines (or six/seven with optional pages/fast_visual)."]
     }
 
     set out_dir [lindex $config_values 0]
@@ -105,8 +107,11 @@ proc ::AirBridgePdfExport::run {} {
     set gs_exe [lindex $config_values 2]
     set ps_driver [lindex $config_values 3]
     set overwrite_flag [lindex $config_values 4]
-    if {$config_len == 6} {
+    if {$config_len >= 6} {
         set pages_spec [string trim [lindex $config_values 5]]
+    }
+    if {$config_len == 7} {
+        set fast_visual_flag [string trim [lindex $config_values 6]]
     }
 
     if {$out_dir eq "" || $pdf_name eq "" || $gs_exe eq "" || $ps_driver eq ""} {
@@ -114,6 +119,9 @@ proc ::AirBridgePdfExport::run {} {
     }
     if {$overwrite_flag ne "0" && $overwrite_flag ne "1"} {
         return [::AirBridgePdfExport::finish "ERROR" "" 0 "PDF overwrite flag must be 0 or 1."]
+    }
+    if {$fast_visual_flag ne "0" && $fast_visual_flag ne "1"} {
+        return [::AirBridgePdfExport::finish "ERROR" "" 0 "PDF fast_visual flag must be 0 or 1."]
     }
     set gs_page_args ""
     if {$pages_spec ne ""} {
@@ -206,6 +214,7 @@ proc ::AirBridgePdfExport::run {} {
     # would do), otherwise Tcl will not expand them at printPdfFromPS runtime.
     set gs_cmd [format "{%s} -sDEVICE=pdfwrite%s -sOutputFile=\$::capPdfUtil::mPdfFilePath -dBATCH -dNOPAUSE -dSAFER \$::capPdfUtil::mPSFilePath" $gs_exe $gs_page_args]
 
+    set bookmarks_flag [expr {$fast_visual_flag eq "1" ? "0" : "1"}]
     set cfg_items [list \
         [format "\"outputDirectory\":%s" [::AirBridgePdfExport::json_quote $out_dir]] \
         [format "\"outputPdfFile\":%s" [::AirBridgePdfExport::json_quote $pdf_name]] \
@@ -216,13 +225,47 @@ proc ::AirBridgePdfExport::run {} {
         "\"printingMode\":\"0\"" \
         "\"orientation\":\"1\"" \
         "\"createPdfPropertiesFile\":\"0\"" \
-        "\"createNetAndPartBookmarks\":\"1\"" \
+        [format "\"createNetAndPartBookmarks\":\"%s\"" $bookmarks_flag] \
         "\"PaperSizeIndex\":0" \
     ]
     set cfg [join $cfg_items ","]
     set cfg_wrapped "{{$cfg}}"
 
-    if {[catch {eval "::OrHandlerPDFExport::printPDF $cfg_wrapped"} err]} {
+    # In fast_visual mode, temporarily zero out all 10 SPB 17.2 capPdfUtil
+    # annotation flags (verified in capPDFExport/tcl/capPdfUtil.tcl) and
+    # restore them afterwards so subsequent exports in this session stay intact.
+    set annotate_vars [list \
+        ::capPdfUtil::mAnnotateGraphics \
+        ::capPdfUtil::mAnnotateTexts \
+        ::capPdfUtil::mAnnotateTitleBlocks \
+        ::capPdfUtil::mAnnotatePartInsts \
+        ::capPdfUtil::mAnnotateWires \
+        ::capPdfUtil::mAnnotateOffpages \
+        ::capPdfUtil::mAnnotateGlobals \
+        ::capPdfUtil::mAnnotatePorts \
+        ::capPdfUtil::mAnnotateBusentries \
+        ::capPdfUtil::mAnnotateERCs \
+    ]
+    set saved_annotate [list]
+    if {$fast_visual_flag eq "1"} {
+        catch {package require capPdfUtil}
+        foreach v $annotate_vars {
+            if {[info exists $v]} {
+                lappend saved_annotate $v [set $v]
+            }
+            catch {set $v 0}
+        }
+    }
+
+    set print_rc [catch {eval "::OrHandlerPDFExport::printPDF $cfg_wrapped"} err]
+
+    if {$fast_visual_flag eq "1"} {
+        foreach {v old_val} $saved_annotate {
+            catch {set $v $old_val}
+        }
+    }
+
+    if {$print_rc != 0} {
         return [::AirBridgePdfExport::finish "ERROR" $pdf_path 0 "OrHandlerPDFExport::printPDF failed: $err"]
     }
 
