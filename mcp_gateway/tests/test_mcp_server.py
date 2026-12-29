@@ -81,6 +81,10 @@ class _FakeGateway:
         self.workspace_calls.append(("open", kwargs))
         return {"success": True, "request_id": kwargs["request_id"], "request_state": "completed", "result": {"workspace_id": "11111111-1111-4111-8111-111111111111"}}
 
+    def artifact_upload(self, **kwargs):
+        self.workspace_calls.append(("artifact_upload", kwargs))
+        return {"success": True, "request_id": kwargs["request_id"], "state": "accepted", "kind": "artifact.upload"}
+
     def workspace_close(self, **kwargs):
         self.workspace_calls.append(("close", kwargs))
         return {"success": True, "request_id": kwargs["request_id"], "request_state": "completed"}
@@ -150,6 +154,7 @@ class McpServerRegistrationTests(unittest.TestCase):
                 "airbridge_artifact_upload_roots",
                 "airbridge_artifact_download_roots",
                 "airbridge_artifact_download",
+                "airbridge_artifact_upload",
                 "airbridge_workspace_open",
                 "airbridge_workspace_close",
                 "airbridge_workspace_list_open",
@@ -184,6 +189,7 @@ class McpServerRegistrationTests(unittest.TestCase):
                 "airbridge_artifact_upload_roots",
                 "airbridge_artifact_download_roots",
                 "airbridge_artifact_download",
+                "airbridge_artifact_upload",
                 "airbridge_workspace_open",
                 "airbridge_workspace_close",
                 "airbridge_workspace_list_open",

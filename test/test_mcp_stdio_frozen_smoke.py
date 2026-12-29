@@ -37,6 +37,7 @@ EXPECTED_TOOLS = {
     "airbridge_artifact_upload_roots",
     "airbridge_artifact_download_roots",
     "airbridge_artifact_download",
+    "airbridge_artifact_upload",
     "airbridge_workspace_open",
     "airbridge_workspace_close",
     "airbridge_workspace_list_open",

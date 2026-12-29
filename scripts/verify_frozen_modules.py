@@ -16,6 +16,7 @@ REQUIRED_MODULES = (
     "build_identity",
     "rfs_engine",
     "artifact_download",
+    "artifact_upload",
     "artifact_staging",
     "serial_worker",
     "http_api",
