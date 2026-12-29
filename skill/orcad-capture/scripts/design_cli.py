@@ -1191,9 +1191,11 @@ def _run_recon_dsn(args: argparse.Namespace) -> int:
             local_path=out_json,
             overwrite=True,
         )
+        lck_check = check_lck_delta(adapter, staged.original_dir, staged.original_lcks_before)
+        result["lck_check"] = lck_check
         result.update(
             {
-                "ok": True,
+                "ok": bool(lck_check["ok"]),
                 "schema_version": insp_res.schema_version,
                 "json_path": str(out_json),
                 "transfer": pull_info,
@@ -1210,8 +1212,14 @@ def _run_recon_dsn(args: argparse.Namespace) -> int:
                 "off_grid_10_part_count": insp_res.off_grid_10_part_count,
             }
         )
+        if not lck_check["ok"]:
+            print(
+                json.dumps({"warning": "NEW_LCK_DETECTED_IN_ORIG_DIR", "lck_check": lck_check}, ensure_ascii=False),
+                file=sys.stderr,
+                flush=True,
+            )
         print(json.dumps(result, indent=2, ensure_ascii=False), flush=True)
-        return 0
+        return 0 if lck_check["ok"] else 1
     except Exception:
         if adapter is not None and session is not None and session.manifest.pid:
             try:
@@ -1226,7 +1234,7 @@ def _run_recon_dsn(args: argparse.Namespace) -> int:
                 pass
         raise
     finally:
-        if adapter is not None and staged is not None:
+        if adapter is not None and staged is not None and "lck_check" not in result:
             try:
                 lck_check = check_lck_delta(adapter, staged.original_dir, staged.original_lcks_before)
                 result["lck_check"] = lck_check
