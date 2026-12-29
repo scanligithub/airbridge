@@ -257,14 +257,12 @@ def _build_offpage_symbol(cache: ET.Element, sym_name: str, capsym_lib: str) -> 
     op = _el(cache, "OffPageSymbol")
     _el(op, "Defn", name=sym_name, sourceLibName=capsym_lib)
     _el(_el(op, "SymbolBBox"), "Defn", x1="0", x2="20", y1="0", y2="10")
-    nv = _el(op, "NormalView")
-    _el(nv, "Defn", suffix="")
-    _add_line(nv, 0, 5, 6, 0)
-    _add_line(nv, 6, 0, 20, 0)
-    _add_line(nv, 20, 0, 20, 10)
-    _add_line(nv, 20, 10, 6, 10)
-    _add_line(nv, 6, 10, 0, 5)
-    pin = _el(nv, "SymbolPinScalar")
+    _add_line(op, 0, 5, 6, 0)
+    _add_line(op, 6, 0, 20, 0)
+    _add_line(op, 20, 0, 20, 10)
+    _add_line(op, 20, 10, 6, 10)
+    _add_line(op, 6, 10, 0, 5)
+    pin = _el(op, "SymbolPinScalar")
     _el(
         pin,
         "Defn",

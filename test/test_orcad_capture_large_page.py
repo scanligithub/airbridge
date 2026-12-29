@@ -112,6 +112,9 @@ class LargePagePrimitivesTests(TestCase):
             # Two OffPages both use OFFPAGELEFT-R -> deduplicated to 1 Cache symbol
             self.assertEqual(len(op_syms), 1)
             self.assertEqual(op_syms[0].find("Defn").attrib["name"], "OFFPAGELEFT-R")
+            # dsn.xsd forbids <NormalView> inside <OffPageSymbol>
+            self.assertIsNone(op_syms[0].find("NormalView"))
+            self.assertIsNotNone(op_syms[0].find("SymbolPinScalar"))
 
             page_el = root.find(".//Page")
             self.assertEqual(len(page_el.findall("OffPageConnector")), 2)
