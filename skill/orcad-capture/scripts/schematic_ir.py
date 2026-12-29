@@ -108,6 +108,43 @@ class CommentSpec:
 
 
 @dataclass(frozen=True)
+class BusSpec:
+    name: str
+    x1: int
+    y1: int
+    x2: int
+    y2: int
+
+
+@dataclass(frozen=True)
+class BusEntrySpec:
+    bus_x: int
+    bus_y: int
+    end_x: int
+    end_y: int
+
+
+@dataclass(frozen=True)
+class BoxSpec:
+    x1: int
+    y1: int
+    x2: int
+    y2: int
+    label: str = ""
+    line_style: int = 1  # 1=dashed functional box, 0=solid
+
+
+@dataclass(frozen=True)
+class TitleBlockSpec:
+    title: str = ""
+    doc_number: str = ""
+    rev: str = ""
+    page_num: str = ""
+    total_pages: str = ""
+    date: str = ""
+
+
+@dataclass(frozen=True)
 class PageIR:
     schematic: str
     name: str
@@ -121,6 +158,10 @@ class PageIR:
     comments: tuple[CommentSpec, ...] = ()
     symbols: Mapping[str, SymbolDef] = field(default_factory=dict)
     offpages: tuple[OffPageSpec, ...] = ()
+    buses: tuple[BusSpec, ...] = ()
+    bus_entries: tuple[BusEntrySpec, ...] = ()
+    boxes: tuple[BoxSpec, ...] = ()
+    title_block: Optional[TitleBlockSpec] = None
 
 
 def default_symbol_library() -> dict[str, SymbolDef]:
@@ -208,6 +249,14 @@ def validate_page_ir(page: PageIR) -> list[str]:
         missing = sorted(sym_pins - set(part.pins.keys()))
         if missing:
             errors.append(f"part {part.ref} missing net assignment for pin(s): {','.join(missing)}")
+    for bus in page.buses:
+        if not str(bus.name or "").strip():
+            errors.append("bus name must be non-empty")
+        if bus.x1 != bus.x2 and bus.y1 != bus.y2:
+            errors.append(f"bus '{bus.name}' must be horizontal or vertical")
+    for op in page.offpages:
+        if not str(op.name or "").strip():
+            errors.append("offpage name must be non-empty")
     if errors:
         raise SchematicIRError("; ".join(errors))
     return []
