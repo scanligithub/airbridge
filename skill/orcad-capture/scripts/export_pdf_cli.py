@@ -281,6 +281,40 @@ def build_graceful_close_command(pids: Sequence[int]) -> str:
     )
 
 
+def close_workspace_with_backoff(
+    provider: Any,
+    workspace_id: str,
+    label: str,
+    *,
+    max_retries: int = 8,
+    sleep_fn: Any = time.sleep,
+) -> Any:
+    """Close a Workspace retrying only HTTP 429 AGENT_RATE_LIMITED with the same request_id."""
+    rid = str(uuid.uuid4())
+    attempts = 0
+    while True:
+        cr = provider.close_workspace(workspace_id, rid)
+        if getattr(cr, "success", False):
+            return cr
+        reason = str(getattr(cr, "reason", "") or "").upper()
+        detail = str(getattr(cr, "error_detail", "") or "")
+        combined = f"{reason} {detail}".upper()
+        if "AGENT_RATE_LIMITED" not in combined and "RATE_LIMITED" not in combined and "429" not in combined:
+            return cr
+        if attempts >= max(0, int(max_retries)):
+            return cr
+        delay = 5.0
+        import re as _re
+        m = _re.search(r"retry_after_seconds[\"']?\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)", detail, _re.IGNORECASE)
+        if m:
+            try:
+                delay = max(0.5, min(float(m.group(1)), 60.0))
+            except ValueError:
+                delay = 5.0
+        attempts += 1
+        sleep_fn(delay)
+
+
 def gracefully_close_existing_capture(
     client: Any,
     inspector: Any,
@@ -706,7 +740,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(f"[WARN] Graceful Exit did not complete cleanly: {exc}", file=sys.stderr, flush=True)
         for label, wid in reversed(opened_workspaces):
             try:
-                cr = provider.close_workspace(wid, str(uuid.uuid4()))
+                cr = close_workspace_with_backoff(provider, wid, label)
                 if not cr.success:
                     print(f"[WARN] close_workspace({label}) returned ok={cr.success}", file=sys.stderr, flush=True)
             except Exception as exc:

@@ -168,6 +168,83 @@ class RateLimitBackoffTests(unittest.TestCase):
         self.assertEqual(seen[0], seen[1])
         m_sleep.assert_called_once_with(0.5)
 
+    def test_startup_wait_for_ready_retries_429(self):
+        import capture_startup
+        sleeps: list[float] = []
+        calls = 0
+
+        class _Client:
+            def filesystem(self, action, payload, timeout_seconds=None):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise _make_429(4.0)
+                return {
+                    "success": True,
+                    "is_truncated": False,
+                    "content": json.dumps({"session_id": "s1", "pid": 123}),
+                }
+
+        coord = object.__new__(capture_startup.CaptureStartupCoordinator)
+        coord.client = _Client()
+        coord.config = mock.Mock(bridge_ready_timeout_seconds=10.0, shell_timeout_seconds=30, poll_interval_seconds=0.1)
+        coord.monotonic_fn = lambda: 0.0
+        coord.sleep_fn = sleeps.append
+        payload = coord._wait_for_ready(r"E:\_airbridge_temp\ready.json")
+        self.assertEqual(payload["pid"], 123)
+        self.assertEqual(calls, 2)
+        self.assertEqual(sleeps, [4.0])
+
+    def test_startup_run_shell_retries_429_with_same_request_id(self):
+        import capture_startup
+        seen: list[str] = []
+        sleeps: list[float] = []
+
+        class _Client:
+            def shell_execute(self, command, **kwargs):
+                seen.append(kwargs["request_id"])
+                if len(seen) == 1:
+                    raise _make_429(2.0)
+                return {
+                    "request_id": kwargs["request_id"],
+                    "state": "completed",
+                    "result": {"success": True, "exit_code": 0, "stdout": "ok"},
+                }
+
+        coord = object.__new__(capture_startup.CaptureStartupCoordinator)
+        coord.client = _Client()
+        coord.config = mock.Mock(shell_timeout_seconds=30)
+        coord.sleep_fn = sleeps.append
+        res = coord._run_shell("echo ok", request_id="11111111-1111-4111-8111-111111111111", label="test")
+        self.assertEqual(res["stdout"], "ok")
+        self.assertEqual(seen, ["11111111-1111-4111-8111-111111111111", "11111111-1111-4111-8111-111111111111"])
+        self.assertEqual(sleeps, [2.0])
+
+    def test_close_workspace_with_backoff_retries_429_with_same_request_id(self):
+        seen: list[str] = []
+        sleeps: list[float] = []
+
+        class _Resp:
+            def __init__(self, ok, reason="", detail=""):
+                self.success = ok
+                self.reason = reason
+                self.error_detail = detail
+
+        class _Provider:
+            def close_workspace(self, wid, rid):
+                seen.append(rid)
+                if len(seen) == 1:
+                    return _Resp(False, "AGENT_RATE_LIMITED", '{"code":"AGENT_RATE_LIMITED","retry_after_seconds":3}')
+                return _Resp(True)
+
+        cr = export_pdf_cli.close_workspace_with_backoff(
+            _Provider(), "22222222-2222-4222-8222-222222222222", "test", sleep_fn=sleeps.append
+        )
+        self.assertTrue(cr.success)
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen[0], seen[1])
+        self.assertEqual(sleeps, [3.0])
+
 
 if __name__ == "__main__":
     unittest.main()
