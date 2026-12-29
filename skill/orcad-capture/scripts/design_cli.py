@@ -63,6 +63,11 @@ from capture_session import (  # noqa: E402
     SessionManifest,
 )
 from capture_startup import CaptureStartupCoordinator  # noqa: E402
+from capture_warm_session import (  # noqa: E402
+    default_warm_manifest_path,
+    inspect_warm_session_status,
+    load_and_verify_warm_session,
+)
 from capture_xml import CaptureXmlCoordinator  # noqa: E402
 from export_pdf_cli import (  # noqa: E402
     DEFAULT_AGENT_ID,
@@ -608,6 +613,40 @@ def _open_capture_session(
         raise
 
 
+def _attach_warm_runtime(
+    args: argparse.Namespace,
+    *,
+    workspace_root: str,
+    manifest_path: Path,
+) -> tuple[Any, list[tuple[str, str]], TransportClientAdapter, CaptureConfig, CaptureSession, Path, CaptureProcessInspector]:
+    """Attach to an already-READY Warm Session after triple-identity verification."""
+    airbridge_exe = resolve_airbridge_exe(args.airbridge_exe, args.agent_id)
+    provider = AirBridgeProvider(executable_path=airbridge_exe, agent_id=args.agent_id, timeout_seconds=120.0)
+    opened_workspaces: list[tuple[str, str]] = []
+    try:
+        r_ws = provider.open_workspace(workspace_root, str(uuid.uuid4()), mode="rw")
+        if not r_ws.success or not r_ws.result or "workspace_id" not in r_ws.result:
+            raise RuntimeError(
+                f"Cannot open Host-B workspace {workspace_root}: {r_ws.error_detail or r_ws.reason}"
+            )
+        ws_id = r_ws.result["workspace_id"]
+        opened_workspaces.append((workspace_root, ws_id))
+        adapter = TransportClientAdapter(provider, {workspace_root: ws_id}, default_timeout_seconds=120.0)
+        inspector = CaptureProcessInspector(adapter, shell_timeout_seconds=45)
+        session, config, _manifest, _assessment = load_and_verify_warm_session(
+            manifest_path, inspector, workspace_root=workspace_root
+        )
+        return provider, opened_workspaces, adapter, config, session, manifest_path, inspector
+    except Exception:
+        for label, wid in reversed(opened_workspaces):
+            try:
+                close_workspace_with_backoff(provider, wid, label)
+            except Exception:
+                pass
+        provider.close()
+        raise
+
+
 def _cleanup_session(
     provider: Any,
     opened_workspaces: list[tuple[str, str]],
@@ -1125,16 +1164,33 @@ def _run_recon_dsn(args: argparse.Namespace) -> int:
     manifest_path: Optional[Path] = None
     staged = None
     adapter: Optional[TransportClientAdapter] = None
-    result: dict[str, Any] = {"ok": False, "mode": args.mode, "src_dsn": src_dsn, "staging_root": staging_root}
+    warm_manifest_arg = str(getattr(args, "session_manifest", "") or "").strip()
+    reused_warm = bool(warm_manifest_arg)
+    result: dict[str, Any] = {
+        "ok": False,
+        "mode": args.mode,
+        "src_dsn": src_dsn,
+        "staging_root": staging_root,
+        "reused_warm_session": reused_warm,
+    }
     try:
-        provider, opened_workspaces, adapter, config, session, manifest_path, inspector, _, _ = (
-            _open_capture_session(
-                args,
-                workspace_root=workspace_root,
-                session_prefix="recon",
-                run_id=run_id,
+        if reused_warm:
+            provider, opened_workspaces, adapter, config, session, manifest_path, inspector = (
+                _attach_warm_runtime(
+                    args,
+                    workspace_root=workspace_root,
+                    manifest_path=Path(warm_manifest_arg),
+                )
             )
-        )
+        else:
+            provider, opened_workspaces, adapter, config, session, manifest_path, inspector, _, _ = (
+                _open_capture_session(
+                    args,
+                    workspace_root=workspace_root,
+                    session_prefix="recon",
+                    run_id=run_id,
+                )
+            )
         ws_id = opened_workspaces[0][1]
         # Copy ONLY .dsn (never .opj, which may embed GBK absolute paths to the original .dsn).
         staged = stage_dsn_copy(
@@ -1149,10 +1205,11 @@ def _run_recon_dsn(args: argparse.Namespace) -> int:
         result["src_sha256"] = staged.src_sha256
         result["staged_sha256"] = staged.staged_sha256
 
-        startup = CaptureStartupCoordinator(
-            adapter, config, inspector=inspector, process_discovery_timeout_seconds=30.0
-        )
-        startup.start(session, user_authorized=True, manifest_path=manifest_path)
+        if not reused_warm:
+            startup = CaptureStartupCoordinator(
+                adapter, config, inspector=inspector, process_discovery_timeout_seconds=30.0
+            )
+            startup.start(session, user_authorized=True, manifest_path=manifest_path)
         queue = CaptureTclQueue(adapter, session, config, manifest_path, inspector=inspector)
 
         # Pre-inspect modal dialog check (fail fast if Capture showed a startup dialog).
@@ -1254,7 +1311,7 @@ def _run_recon_dsn(args: argparse.Namespace) -> int:
                 queue=queue,
                 inspector=inspector,
                 manifest_path=manifest_path,
-                keep_open=bool(args.keep_open),
+                keep_open=bool(args.keep_open) or reused_warm,
             )
 
 
@@ -1272,6 +1329,7 @@ def _add_runtime_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--close-existing", action="store_true", help="Gracefully WM_CLOSE pre-existing capture.exe.")
     p.add_argument("--close-timeout", type=float, default=30.0, help="Timeout waiting for WM_CLOSE exit.")
     p.add_argument("--keep-open", action="store_true", help="Leave Capture open after completion.")
+    p.add_argument("--session-manifest", default="", help="Reuse an already-READY warm Session Manifest (skips cold start & exit).")
 
 
 def _add_build_flags(p: argparse.ArgumentParser) -> None:
@@ -1351,7 +1409,169 @@ def build_parser() -> argparse.ArgumentParser:
     p_edit.add_argument("--out-json", required=True, help="Host-A output JSON report path.")
     _add_runtime_args(p_edit)
 
+    p_sopen = sub.add_parser("session-open", help="Start a reusable warm Capture session and persist its manifest.")
+    p_sopen.add_argument("--out-manifest", default="", help="Host-A path to save the warm session manifest JSON.")
+    _add_runtime_args(p_sopen)
+
+    p_sstat = sub.add_parser("session-status", help="Read-only liveness & identity check for a warm Capture session.")
+    _add_runtime_args(p_sstat)
+
+    p_sclose = sub.add_parser("session-close", help="Gracefully close a warm Capture session (authorized Exit).")
+    _add_runtime_args(p_sclose)
+
     return parser
+
+
+def _run_session_open(args: argparse.Namespace) -> int:
+    if not args.authorize:
+        raise DesignCliError(
+            "AUTH_REQUIRED",
+            "Refused: pass --authorize to launch a warm OrCAD Capture session on Host B.",
+            hint="Confirm with the user before adding --authorize.",
+        )
+    workspace_root = str(args.workspace_root or DEFAULT_WORKSPACE_ROOT).strip()
+    out_manifest = Path(args.out_manifest) if str(args.out_manifest or "").strip() else default_warm_manifest_path()
+    out_manifest.parent.mkdir(parents=True, exist_ok=True)
+    run_id = uuid.uuid4().hex[:8]
+    provider = None
+    opened_workspaces: list[tuple[str, str]] = []
+    try:
+        provider, opened_workspaces, adapter, config, session, manifest_path, inspector, _, _ = (
+            _open_capture_session(
+                args,
+                workspace_root=workspace_root,
+                session_prefix="warm",
+                run_id=run_id,
+            )
+        )
+        startup = CaptureStartupCoordinator(
+            adapter, config, inspector=inspector, process_discovery_timeout_seconds=30.0
+        )
+        start_res = startup.start(session, user_authorized=True, manifest_path=manifest_path)
+        session.manifest.save(out_manifest)
+        payload = {
+            "ok": True,
+            "state": session.manifest.state,
+            "session_id": session.manifest.session_id,
+            "pid": start_res.pid,
+            "capture_version": start_res.capture_version,
+            "tcl_version": start_res.tcl_version,
+            "manifest_path": str(out_manifest),
+            "remote_session_dir": session.manifest.remote_session_dir,
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False), flush=True)
+        return 0
+    finally:
+        if provider is not None:
+            for label, wid in reversed(opened_workspaces):
+                try:
+                    close_workspace_with_backoff(provider, wid, label)
+                except Exception:
+                    pass
+            provider.close()
+
+
+def _run_session_status(args: argparse.Namespace) -> int:
+    workspace_root = str(args.workspace_root or DEFAULT_WORKSPACE_ROOT).strip()
+    manifest_path = (
+        Path(args.session_manifest)
+        if str(getattr(args, "session_manifest", "") or "").strip()
+        else default_warm_manifest_path()
+    )
+    airbridge_exe = resolve_airbridge_exe(args.airbridge_exe, args.agent_id)
+    provider = AirBridgeProvider(executable_path=airbridge_exe, agent_id=args.agent_id, timeout_seconds=60.0)
+    ws_id = ""
+    try:
+        r_ws = provider.open_workspace(workspace_root, str(uuid.uuid4()), mode="ro")
+        if not r_ws.success or not r_ws.result or "workspace_id" not in r_ws.result:
+            raise RuntimeError(f"Cannot open Host-B workspace {workspace_root}: {r_ws.error_detail or r_ws.reason}")
+        ws_id = r_ws.result["workspace_id"]
+        adapter = TransportClientAdapter(provider, {workspace_root: ws_id}, default_timeout_seconds=60.0)
+        inspector = CaptureProcessInspector(adapter, shell_timeout_seconds=45)
+        status = inspect_warm_session_status(manifest_path, inspector)
+        print(json.dumps(status, indent=2, ensure_ascii=False), flush=True)
+        return 0 if status["ok"] else 1
+    finally:
+        if ws_id:
+            try:
+                close_workspace_with_backoff(provider, ws_id, workspace_root)
+            except Exception:
+                pass
+        provider.close()
+
+
+def _run_session_close(args: argparse.Namespace) -> int:
+    if not args.authorize:
+        raise DesignCliError(
+            "AUTH_REQUIRED",
+            "Refused: pass --authorize to gracefully close the warm OrCAD Capture session on Host B.",
+            hint="Confirm with the user before adding --authorize.",
+        )
+    workspace_root = str(args.workspace_root or DEFAULT_WORKSPACE_ROOT).strip()
+    manifest_path = (
+        Path(args.session_manifest)
+        if str(getattr(args, "session_manifest", "") or "").strip()
+        else default_warm_manifest_path()
+    )
+    if not manifest_path.is_file():
+        raise DesignCliError("MANIFEST_NOT_FOUND", f"Warm session manifest not found: {manifest_path}")
+    airbridge_exe = resolve_airbridge_exe(args.airbridge_exe, args.agent_id)
+    provider = AirBridgeProvider(executable_path=airbridge_exe, agent_id=args.agent_id, timeout_seconds=120.0)
+    ws_id = ""
+    try:
+        r_ws = provider.open_workspace(workspace_root, str(uuid.uuid4()), mode="rw")
+        if not r_ws.success or not r_ws.result or "workspace_id" not in r_ws.result:
+            raise RuntimeError(f"Cannot open Host-B workspace {workspace_root}: {r_ws.error_detail or r_ws.reason}")
+        ws_id = r_ws.result["workspace_id"]
+        adapter = TransportClientAdapter(provider, {workspace_root: ws_id}, default_timeout_seconds=120.0)
+        inspector = CaptureProcessInspector(adapter, shell_timeout_seconds=45)
+        status = inspect_warm_session_status(manifest_path, inspector)
+        if not status["alive"] and status.get("disposition") in ("original_process_absent", "no_process"):
+            from datetime import datetime, timezone
+            from capture_session import ProcessExitEvidence
+            m = SessionManifest.load(manifest_path)
+            if m.pid and m.process_started_at_utc:
+                m.exit_evidence = ProcessExitEvidence(
+                    pid=int(m.pid),
+                    process_started_at_utc=m.process_started_at_utc,
+                    checked_at_utc=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                    process_absent=True,
+                )
+                m.state = "closed"
+            else:
+                m.state = "absent"
+            m.save(manifest_path)
+            out = {"ok": True, "already_absent": True, "pid": m.pid, "state": m.state, "manifest_path": str(manifest_path)}
+            print(json.dumps(out, indent=2, ensure_ascii=False), flush=True)
+            return 0
+        session, config, _manifest, _assessment = load_and_verify_warm_session(
+            manifest_path, inspector, workspace_root=workspace_root
+        )
+        queue = CaptureTclQueue(adapter, session, config, manifest_path, inspector=inspector)
+        exit_coord = CaptureExitCoordinator(queue, inspector, session, manifest_path)
+        exit_coord.prepare_exit(user_authorized=True)
+        ev = exit_coord.request_exit(
+            user_authorized=True,
+            design_saved_or_no_changes_confirmed=True,
+            timeout_seconds=60.0,
+            delay_ms=1000,
+        )
+        out = {
+            "ok": bool(ev.process_absent),
+            "pid": ev.pid,
+            "process_absent": ev.process_absent,
+            "manifest_path": str(manifest_path),
+            "state": session.manifest.state,
+        }
+        print(json.dumps(out, indent=2, ensure_ascii=False), flush=True)
+        return 0 if ev.process_absent else 1
+    finally:
+        if ws_id:
+            try:
+                close_workspace_with_backoff(provider, ws_id, workspace_root)
+            except Exception:
+                pass
+        provider.close()
 
 
 def _run_edit_props(args: argparse.Namespace) -> int:
@@ -1386,21 +1606,33 @@ def _run_edit_props(args: argparse.Namespace) -> int:
     inspector: Optional[CaptureProcessInspector] = None
     manifest_path: Optional[Path] = None
     staged = None
+    warm_manifest_arg = str(getattr(args, "session_manifest", "") or "").strip()
+    reused_warm = bool(warm_manifest_arg)
     result: dict[str, Any] = {
         "ok": False,
         "run_id": run_id,
         "staging_root": staging_root,
         "dry_run": bool(args.dry_run),
+        "reused_warm_session": reused_warm,
     }
     try:
-        provider, opened_workspaces, adapter, config, session, manifest_path, inspector, _, _ = (
-            _open_capture_session(
-                args,
-                workspace_root=workspace_root,
-                session_prefix="dbo_edit",
-                run_id=run_id,
+        if reused_warm:
+            provider, opened_workspaces, adapter, config, session, manifest_path, inspector = (
+                _attach_warm_runtime(
+                    args,
+                    workspace_root=workspace_root,
+                    manifest_path=Path(warm_manifest_arg),
+                )
             )
-        )
+        else:
+            provider, opened_workspaces, adapter, config, session, manifest_path, inspector, _, _ = (
+                _open_capture_session(
+                    args,
+                    workspace_root=workspace_root,
+                    session_prefix="dbo_edit",
+                    run_id=run_id,
+                )
+            )
         staged = stage_dsn_copy(
             adapter,
             args.dsn,
@@ -1413,11 +1645,14 @@ def _run_edit_props(args: argparse.Namespace) -> int:
         result["src_sha256"] = staged.src_sha256
         result["staged_sha256"] = staged.staged_sha256
 
-        startup = CaptureStartupCoordinator(
-            adapter, config, inspector=inspector, process_discovery_timeout_seconds=30.0
-        )
-        start_res = startup.start(session, user_authorized=True, manifest_path=manifest_path)
-        result["capture_pid"] = start_res.pid
+        if reused_warm:
+            result["capture_pid"] = session.manifest.pid
+        else:
+            startup = CaptureStartupCoordinator(
+                adapter, config, inspector=inspector, process_discovery_timeout_seconds=30.0
+            )
+            start_res = startup.start(session, user_authorized=True, manifest_path=manifest_path)
+            result["capture_pid"] = start_res.pid
         queue = CaptureTclQueue(adapter, session, config, manifest_path, inspector=inspector)
         coord = CaptureDboEditCoordinator(adapter, queue, session)
         edit_res = coord.apply_property_patches(
@@ -1446,7 +1681,7 @@ def _run_edit_props(args: argparse.Namespace) -> int:
                 queue=queue,
                 inspector=inspector,
                 manifest_path=manifest_path,
-                keep_open=bool(args.keep_open),
+                keep_open=bool(args.keep_open) or reused_warm,
             )
 
 
@@ -1483,6 +1718,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _run_recon_dsn(args)
         if args.command == "edit-props":
             return _run_edit_props(args)
+        if args.command == "session-open":
+            return _run_session_open(args)
+        if args.command == "session-status":
+            return _run_session_status(args)
+        if args.command == "session-close":
+            return _run_session_close(args)
         if args.command == "check-contract":
             contract_data = json.loads(Path(args.contract).read_text(encoding="utf-8-sig"))
             recon_data = json.loads(Path(args.recon).read_text(encoding="utf-8-sig")) if args.recon else None
