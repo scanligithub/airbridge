@@ -273,7 +273,7 @@ def load_spec_file(spec_path: Path | str) -> dict[str, Any]:
             hint="Pass an existing Host-A JSON file path to --spec.",
         )
     try:
-        data = json.loads(target.read_text(encoding="utf-8"))
+        data = json.loads(target.read_text(encoding="utf-8-sig"))
     except Exception as exc:
         raise DesignCliError(
             "SPEC_INVALID_JSON",
@@ -749,7 +749,7 @@ def _run_build(args: argparse.Namespace, spec: Mapping[str, Any]) -> int:
             local_path=local_inspect,
             overwrite=True,
         )
-        inspect_data = json.loads(local_inspect.read_text(encoding="utf-8"))
+        inspect_data = json.loads(local_inspect.read_text(encoding="utf-8-sig"))
         rec_pages = [reconcile_ir_with_inspect_json(p, inspect_data) for p in pages]
         summary["reconcile"] = {
             "all_ok": all(r["ok"] for r in rec_pages),
@@ -772,7 +772,7 @@ def _run_build(args: argparse.Namespace, spec: Mapping[str, Any]) -> int:
                 local_path=local_bom_json,
                 overwrite=True,
             )
-            bom_payload = json.loads(local_bom_json.read_text(encoding="utf-8"))
+            bom_payload = json.loads(local_bom_json.read_text(encoding="utf-8-sig"))
             grouped = group_bom_items(bom_payload.get("items") or [])
             local_bom_csv = out_dir / f"{stem}_bom.csv"
             write_bom_csv(grouped, local_bom_csv)
@@ -828,7 +828,7 @@ def _run_build(args: argparse.Namespace, spec: Mapping[str, Any]) -> int:
                 local_path=local_drc,
                 overwrite=True,
             )
-            drc_report = json.loads(local_drc.read_text(encoding="utf-8"))
+            drc_report = json.loads(local_drc.read_text(encoding="utf-8-sig"))
             summary["drc"] = {
                 "json_path": str(local_drc),
                 "is_modified_before": drc_sum.is_modified_before,
@@ -917,7 +917,7 @@ def _run_existing_opj_tool(args: argparse.Namespace, mode: str) -> int:
                 local_path=tmp_json,
                 overwrite=True,
             )
-            payload = json.loads(tmp_json.read_text(encoding="utf-8"))
+            payload = json.loads(tmp_json.read_text(encoding="utf-8-sig"))
             grouped = group_bom_items(payload.get("items") or [])
             write_bom_csv(grouped, out_csv)
             result = {
@@ -947,7 +947,7 @@ def _run_existing_opj_tool(args: argparse.Namespace, mode: str) -> int:
                 local_path=out_json,
                 overwrite=True,
             )
-            report = json.loads(out_json.read_text(encoding="utf-8"))
+            report = json.loads(out_json.read_text(encoding="utf-8-sig"))
             result = {
                 "ok": True,
                 "opj": opj_path,
@@ -1249,9 +1249,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.command == "recon-dsn":
             return _run_recon_dsn(args)
         if args.command == "check-contract":
-            contract_data = json.loads(Path(args.contract).read_text(encoding="utf-8"))
-            recon_data = json.loads(Path(args.recon).read_text(encoding="utf-8")) if args.recon else None
-            page_reports = [json.loads(Path(p).read_text(encoding="utf-8")) for p in (args.page_json or ())]
+            contract_data = json.loads(Path(args.contract).read_text(encoding="utf-8-sig"))
+            recon_data = json.loads(Path(args.recon).read_text(encoding="utf-8-sig")) if args.recon else None
+            page_reports = [json.loads(Path(p).read_text(encoding="utf-8-sig")) for p in (args.page_json or ())]
             res = validate_interface_contract(
                 contract_data,
                 recon_data=recon_data,
