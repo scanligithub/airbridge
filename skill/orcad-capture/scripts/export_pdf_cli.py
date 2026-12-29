@@ -55,13 +55,19 @@ DEFAULT_AGENT_ID = "antigravity"
 DEFAULT_AIRBRIDGE_EXE = (
     r"E:\download\AirBridge-Windows-x64-a71f1f31a514cb776e81d70ea6131b786c28d913\AirBridge.exe"
 )
-FAST_TRANSFER_THRESHOLD_BYTES = 100 * 1024  # < 100 KiB: small-chunk workspace_read; >= 100 KiB: Artifact-RFS fast download
+FAST_TRANSFER_THRESHOLD_BYTES = 100 * 1024  # < 100 KiB: small-chunk workspace I/O; >= 100 KiB: Artifact-RFS fast transfer
 DEFAULT_ARTIFACT_LOCAL_ROOT_ID = "default-downloads"
+DEFAULT_ARTIFACT_UPLOAD_ROOT_ID = "default-uploads"
 
 
 def default_artifact_download_dir() -> Path:
     """Host-A per-user default download staging directory matching Core's default-downloads root."""
     return Path.home() / "Downloads" / "AirBridgeDownloads"
+
+
+def default_artifact_upload_dir() -> Path:
+    """Host-A per-user default upload staging directory matching Core's default-uploads root."""
+    return Path.home() / "Downloads" / "AirBridgeUploads"
 
 
 def _exe_from_mcp_config(agent_id: str, home: Optional[Path] = None) -> Optional[str]:
@@ -492,6 +498,103 @@ def try_artifact_download_pdf(
             continue
         time.sleep(poll_interval_seconds)
     raise TimeoutError(f"Artifact download timed out after {timeout_seconds}s (request_id={rid})")
+
+
+_ARTIFACT_FALLBACK_ERROR_CODES = frozenset(
+    {
+        "AGENT_SCOPE_DENIED",
+        "STAGING_REGISTRY_UNAVAILABLE",
+        "LOCAL_ROOT_NOT_FOUND",
+        "STAGING_DIRECTION_DENIED",
+        "GATEWAY_DISABLED",
+        "TOOL_DISABLED",
+        "AIRBRIDGE_UNAVAILABLE",
+    }
+)
+
+
+def try_artifact_upload_file(
+    provider: Any,
+    *,
+    workspace_root: str,
+    workspace_id: str,
+    remote_path: str,
+    local_root_id: str,
+    local_relative_path: str,
+    overwrite: bool = False,
+    compression: str = "auto",
+    chunk_size: int = 4096,
+    timeout_seconds: float = 600.0,
+    poll_interval_seconds: float = 2.0,
+) -> Optional[dict]:
+    """Attempt fast binary Artifact-RFS upload; return None when unavailable so caller can fall back."""
+    supports = getattr(provider, "supports_artifact_upload", None)
+    if callable(supports) and not supports():
+        return None
+    if not callable(getattr(provider, "artifact_upload", None)):
+        return None
+    ws_norm = workspace_root.rstrip("\\/")
+    dst_norm = remote_path.replace("/", "\\")
+    if not dst_norm.lower().startswith(ws_norm.lower() + "\\"):
+        return None
+    remote_rel = dst_norm[len(ws_norm) + 1 :].replace("\\", "/")
+
+    rid = str(uuid.uuid4())
+    try:
+        start_resp = provider.artifact_upload(
+            local_root_id=local_root_id,
+            local_relative_path=local_relative_path,
+            workspace_id=workspace_id,
+            relative_path=remote_rel,
+            request_id=rid,
+            overwrite=bool(overwrite),
+            compression=compression,
+            chunk_size=chunk_size,
+        )
+    except Exception:
+        return None
+
+    err = start_resp.error_detail if isinstance(getattr(start_resp, "error_detail", None), dict) else {}
+    err_code = str(err.get("code", "")).upper()
+    start_status = str(getattr(start_resp.status, "value", start_resp.status)).lower()
+    if start_status == "completed" and start_resp.success:
+        return dict(start_resp.result or {})
+    if start_status == "unknown":
+        raise RuntimeError(
+            f"Artifact upload outcome unconfirmed ({err_code or start_resp.reason}, request_id={rid}): "
+            "do not fall back to overwrite while upload may be in flight"
+        )
+    if not start_resp.success and start_status != "accepted":
+        if err_code in _ARTIFACT_FALLBACK_ERROR_CODES:
+            return None
+        raise RuntimeError(f"Artifact upload rejected ({err_code or start_resp.reason}): {err.get('message', '')}")
+
+    deadline = time.monotonic() + float(timeout_seconds)
+    while time.monotonic() < deadline:
+        status_resp = provider.get_operation(rid)
+        op_status = str(getattr(status_resp.status, "value", status_resp.status)).lower()
+        op_err = (
+            status_resp.error_detail
+            if isinstance(getattr(status_resp, "error_detail", None), dict)
+            else {}
+        )
+        op_err_code = str(op_err.get("code", "")).upper()
+        if op_status == "completed":
+            if not status_resp.success:
+                if op_err_code == "AGENT_RATE_LIMITED":
+                    raw_delay = op_err.get("retry_after_seconds")
+                    try:
+                        delay = max(0.5, min(float(raw_delay), 60.0)) if raw_delay is not None else max(poll_interval_seconds, 5.0)
+                    except (TypeError, ValueError):
+                        delay = max(poll_interval_seconds, 5.0)
+                    time.sleep(delay)
+                    continue
+                raise RuntimeError(f"Artifact upload failed: {status_resp.error_detail or status_resp.reason}")
+            return dict(status_resp.result or {})
+        if op_status == "failed":
+            raise RuntimeError(f"Artifact upload failed: {status_resp.error_detail or status_resp.reason}")
+        time.sleep(poll_interval_seconds)
+    raise TimeoutError(f"Artifact upload timed out after {timeout_seconds}s (request_id={rid})")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

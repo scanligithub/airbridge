@@ -693,6 +693,87 @@ class AirBridgeProvider:
             )
         return self._workspace_to_operation_response(payload, canonical_id)
 
+    def supports_artifact_upload(self) -> bool:
+        """Return True when the connected Gateway exposes airbridge_artifact_upload."""
+        self._ensure_open()
+        return "airbridge_artifact_upload" in self._client.tool_names
+
+    def artifact_upload_roots(self) -> OperationResponse:
+        """List validated Host-A Artifact staging roots permitted for upload."""
+        self._ensure_open()
+        if "airbridge_artifact_upload_roots" not in self._client.tool_names:
+            raise UnsupportedCapabilityError(
+                "airbridge_artifact_upload_roots is not exposed by Gateway"
+            )
+        request_id = str(uuid.uuid4())
+        try:
+            payload = self._client.call_tool(
+                "airbridge_artifact_upload_roots",
+                {},
+                timeout_seconds=self.timeout_seconds,
+            )
+        except McpStdioError as exc:
+            return OperationResponse.unknown(
+                request_id,
+                str(exc),
+                error_detail={"code": "MCP_RESPONSE_UNCONFIRMED", "message": str(exc)},
+                contract_version=LEGACY_CONTRACT_VERSION,
+            )
+        return self._workspace_to_operation_response(payload, request_id)
+
+    def artifact_upload(
+        self,
+        *,
+        local_root_id: str,
+        local_relative_path: str,
+        workspace_id: str,
+        relative_path: str,
+        request_id: str,
+        overwrite: bool = False,
+        compression: str = "auto",
+        chunk_size: int = 4096,
+    ) -> OperationResponse:
+        """Start an asynchronous binary Artifact upload into a Host-B Workspace."""
+        self._ensure_open()
+        canonical_ws = normalize_request_id(workspace_id)
+        canonical_id = normalize_request_id(request_id)
+        if "airbridge_artifact_upload" not in self._client.tool_names:
+            raise UnsupportedCapabilityError(
+                "airbridge_artifact_upload is not exposed by Gateway"
+            )
+        if compression not in ("auto", "zlib", "none"):
+            raise ValueError("compression must be 'auto', 'zlib', or 'none'")
+        if (
+            isinstance(chunk_size, bool)
+            or not isinstance(chunk_size, int)
+            or not 1024 <= chunk_size <= 16384
+        ):
+            raise ValueError("chunk_size must be an integer between 1024 and 16384")
+        arguments: dict[str, Any] = {
+            "request_id": canonical_id,
+            "local_root_id": str(local_root_id),
+            "local_relative_path": str(local_relative_path),
+            "workspace_id": canonical_ws,
+            "relative_path": str(relative_path),
+            "overwrite": bool(overwrite),
+            "compression": compression,
+            "chunk_size": chunk_size,
+        }
+        try:
+            payload = self._client.call_tool(
+                "airbridge_artifact_upload",
+                arguments,
+                timeout_seconds=self.timeout_seconds,
+            )
+        except McpStdioError as exc:
+            return OperationResponse.unknown(
+                canonical_id,
+                str(exc),
+                error_detail={"code": "MCP_RESPONSE_UNCONFIRMED", "message": str(exc)},
+                contract_version=LEGACY_CONTRACT_VERSION,
+            )
+        return self._workspace_to_operation_response(payload, canonical_id)
+
     def close(self) -> None:
         if self._closed:
             return
