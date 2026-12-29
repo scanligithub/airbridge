@@ -344,6 +344,8 @@ class AntigravityIPCServer:
             return "fs.roots.read"
           if path == "/api/v1/artifacts/download":
             return "artifact.download"
+          if path == "/api/v1/artifacts/upload":
+            return "artifact.upload"
           workspace_scopes = {"/api/v1/workspace/open": "fs.workspace.open", "/api/v1/workspace/close": "fs.workspace.open", "/api/v1/workspace/list_open": "fs.workspace.open", "/api/v1/workspace/release": "fs.workspace.open", "/api/v1/workspace/stat": "fs.read", "/api/v1/workspace/list": "fs.read", "/api/v1/workspace/read": "fs.read", "/api/v1/workspace/write": "fs.write", "/api/v1/workspace/mkdir": "fs.write", "/api/v1/workspace/move": "fs.move", "/api/v1/workspace/delete": "fs.delete"}
           if path in workspace_scopes:
             return workspace_scopes[path]
@@ -428,6 +430,10 @@ class AntigravityIPCServer:
             method == "POST"
             and path == "/api/v1/artifacts/download"
             and principal.allows("fs.read")
+        ) and not (
+            method == "POST"
+            and path == "/api/v1/artifacts/upload"
+            and principal.allows("fs.write")
         ):
           self._audit_reason = "AGENT_SCOPE_DENIED"
           self._reply_json(403, {
@@ -1168,6 +1174,112 @@ class AntigravityIPCServer:
               security_ref.release_request_owner(rid, agent)
             err_code = (result.get("error") or {}).get("code", "")
             status = 409 if err_code in ("ARTIFACT_TRANSFER_BUSY", "FILE_EXISTS") else 400 if err_code in ("INVALID_SHA256", "INVALID_REQUEST_ID") else 503
+            self._reply_json(status, result)
+            return
+          self._reply_json(202, result)
+
+        elif path == "/api/v1/artifacts/upload":
+          try:
+            body = json.loads(raw_body) if raw_body else {}
+          except (TypeError, ValueError):
+            body = None
+          if not isinstance(body, dict):
+            self._reply_json(400, {"success": False, "state": "not_submitted", "error": {"code": "INVALID_ARGUMENT", "message": "request body must be an object"}})
+            return
+          allowed = {
+              "request_id",
+              "local_root_id",
+              "local_relative_path",
+              "workspace_id",
+              "relative_path",
+              "overwrite",
+              "compression",
+              "chunk_size",
+          }
+          required = {
+              "request_id",
+              "local_root_id",
+              "local_relative_path",
+              "workspace_id",
+              "relative_path",
+          }
+          if set(body) - allowed or required - set(body):
+            self._reply_json(400, {"success": False, "state": "not_submitted", "error": {"code": "INVALID_ARGUMENT", "message": "missing or unexpected Artifact upload fields"}})
+            return
+          try:
+            rid = worker_ref.request_tracker.validate_request_id(body.get("request_id"))
+          except RequestTrackerError as exc:
+            self._reply_json(400, {"success": False, "state": "not_submitted", "error": {"code": "INVALID_REQUEST_ID", "message": str(exc)}})
+            return
+          self._set_request_audit(rid)
+          agent = self._principal.agent_id
+          wid = body.get("workspace_id")
+          owner = security_ref.get_workspace_owner(wid) if isinstance(wid, str) else None
+          if owner is None or owner["owner_agent_id"] != agent or owner["status"] != "active":
+            self._audit_decision = "denied"
+            self._audit_reason = "WORKSPACE_NOT_OWNED_OR_INACTIVE"
+            self._reply_json(404, {"success": False, "request_id": rid, "state": "not_found"})
+            return
+          overwrite = body.get("overwrite", False)
+          compression = body.get("compression", "auto")
+          chunk_size = body.get("chunk_size", 4096)
+          if not isinstance(overwrite, bool) or compression not in ("auto", "zlib", "none") or isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or not 1024 <= chunk_size <= 16384:
+            self._reply_json(400, {"success": False, "request_id": rid, "state": "not_submitted", "error": {"code": "INVALID_ARGUMENT", "message": "invalid upload overwrite/compression/chunk_size"}})
+            return
+          try:
+            from rfs_engine import RFSException, validate_relative_path
+            remote_parts = validate_relative_path(body.get("relative_path"), allow_root=False)
+            local_parts = validate_relative_path(body.get("local_relative_path"), allow_root=False)
+            remote_rel = "/".join(remote_parts)
+          except RFSException as exc:
+            self._reply_json(400, {"success": False, "request_id": rid, "state": "not_submitted", "error": {"code": exc.code, "message": exc.message}})
+            return
+          try:
+            from artifact_staging import ArtifactStagingError, ArtifactStagingService
+            staging_root = ArtifactStagingService().registry.get(
+                body.get("local_root_id"), "upload"
+            )
+            root_real = os.path.realpath(staging_root.path)
+            source_path = os.path.realpath(os.path.join(root_real, *local_parts))
+            if os.path.commonpath([root_real, source_path]) != root_real or source_path == root_real or not os.path.isfile(source_path):
+              raise ArtifactStagingError("STAGING_PATH_TRAVERSAL", "local_relative_path is missing or escapes upload root")
+            raw_size = os.path.getsize(source_path)
+            if staging_root.max_file_bytes is not None and raw_size > staging_root.max_file_bytes:
+              raise ArtifactStagingError("SIZE_LIMIT", "upload source exceeds staging root max_file_bytes")
+            digest = hashlib.sha256()
+            with open(source_path, "rb") as sfh:
+              while True:
+                blk = sfh.read(1024 * 1024)
+                if not blk:
+                  break
+                digest.update(blk)
+            expected_sha256 = digest.hexdigest()
+          except ArtifactStagingError as exc:
+            status = 400 if exc.code in ("LOCAL_ROOT_ID_REQUIRED", "LOCAL_ROOT_NOT_FOUND", "STAGING_DIRECTION_DENIED", "STAGING_PATH_TRAVERSAL", "SIZE_LIMIT") else 503
+            self._reply_json(status, {"success": False, "request_id": rid, "state": "not_submitted", "error": {"code": exc.code, "message": exc.message}})
+            return
+          except Exception:
+            self._reply_json(503, {"success": False, "request_id": rid, "state": "not_submitted", "error": {"code": "STAGING_REGISTRY_UNAVAILABLE", "message": "Artifact upload staging root validation is unavailable."}})
+            return
+
+          security_ref.bind_request_owner(rid, agent)
+          result = worker_ref.push_workspace_artifact_async(
+              request_id=rid,
+              source_path=source_path,
+              workspace_id=wid,
+              owner_agent_id=agent,
+              relative_path=remote_rel,
+              expected_sha256=expected_sha256,
+              overwrite=overwrite,
+              compression=compression,
+              chunk_size=chunk_size,
+              max_file_bytes=staging_root.max_file_bytes,
+          )
+          if not result.get("success"):
+            if result.get("state") == "not_submitted":
+              security_ref.release_request_owner(rid, agent)
+            err_code = (result.get("error") or {}).get("code", "")
+            status = 409 if err_code in ("ARTIFACT_TRANSFER_BUSY", "FILE_EXISTS") else 400 if err_code in ("INVALID_SHA256", "INVALID_REQUEST_ID", "INVALID_ARGUMENT") else 503
             self._reply_json(status, result)
             return
           self._reply_json(202, result)

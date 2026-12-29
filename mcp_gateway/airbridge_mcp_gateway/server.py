@@ -225,6 +225,40 @@ def create_server(gateway: AirBridgeGateway | None = None) -> MCPServer:
             request_id=str(request_id) if request_id else None,
         )
 
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=True,
+            idempotent_hint=False,
+            open_world_hint=False,
+        )
+    )
+    def airbridge_artifact_upload(
+        local_root_id: Annotated[str, Field(min_length=1, max_length=64)],
+        local_relative_path: Annotated[str, Field(min_length=1, max_length=2048)],
+        workspace_id: UUID,
+        relative_path: Annotated[str, Field(min_length=1, max_length=2048)],
+        overwrite: bool = False,
+        compression: Literal["auto", "zlib", "none"] = "auto",
+        chunk_size: Annotated[int, Field(strict=True, ge=1024, le=16384)] = 4096,
+        request_id: UUID | None = None,
+    ) -> dict[str, Any]:
+        """Start an asynchronous high-speed binary upload from a validated Host-A staging root into a Host-B Workspace.
+
+        Requires artifact.upload (or fs.write). Returns request_id immediately;
+        poll airbridge_request_status(request_id) until completed or failed.
+        """
+        return service.artifact_upload(
+            local_root_id=local_root_id,
+            local_relative_path=local_relative_path,
+            workspace_id=str(workspace_id),
+            relative_path=relative_path,
+            overwrite=overwrite,
+            compression=compression,
+            chunk_size=chunk_size,
+            request_id=str(request_id) if request_id else None,
+        )
+
     @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False))
     def airbridge_workspace_open(path: Annotated[str, Field(min_length=1, max_length=32767)], mode: Literal["ro", "rw"] | None = None, request_id: UUID | None = None) -> dict[str, Any]:
         """Open a Host-B directory as an Agent-owned Workspace; omitted mode is derived from Host-A scopes."""

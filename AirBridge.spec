@@ -28,6 +28,7 @@ a = Analysis(
         'PySide6.QtGui',
         'airbridge_mcp_gateway.server',
         'artifact_download',
+    'artifact_upload',
         'artifact_staging',
         'tools.airbridge_agent_admin',
     ] + mcp_server_hiddenimports,

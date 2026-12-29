@@ -650,6 +650,53 @@ class AirBridgeGateway:
         except AirBridgeTransportError as exc:
             return self._unavailable(exc)
 
+    def artifact_upload(
+        self,
+        local_root_id: str,
+        local_relative_path: str,
+        workspace_id: str,
+        relative_path: str,
+        overwrite: bool = False,
+        compression: str = "auto",
+        chunk_size: int = 4096,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        denied = self._policy_denial("airbridge_artifact_upload")
+        if denied is not None:
+            return denied
+        rid = self._workspace_request_id(request_id)
+        if isinstance(rid, dict):
+            return rid
+        wid = self._workspace_id(workspace_id)
+        if isinstance(wid, dict):
+            return wid
+        invalid = self._workspace_path(relative_path, allow_empty=False)
+        if invalid is not None:
+            return invalid
+        invalid_local = self._validate_rfs_path_arguments(
+            local_root_id, local_relative_path, allow_empty=False
+        )
+        if invalid_local is not None:
+            return invalid_local
+        if compression not in ("auto", "zlib", "none"):
+            return self._invalid("compression must be auto, zlib, or none")
+        if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or not 1024 <= chunk_size <= 16384:
+            return self._invalid("chunk_size must be an integer in 1024..16384")
+        payload: dict[str, Any] = {
+            "request_id": rid,
+            "local_root_id": local_root_id,
+            "local_relative_path": local_relative_path,
+            "workspace_id": wid,
+            "relative_path": relative_path,
+            "overwrite": bool(overwrite),
+            "compression": compression,
+            "chunk_size": chunk_size,
+        }
+        try:
+            return self.client.artifact_upload(payload)
+        except AirBridgeTransportError as exc:
+            return self._unavailable(exc)
+
     @staticmethod
     def _validate_rfs_path_arguments(
         root_id: str, relative_path: str, *, allow_empty: bool = True
