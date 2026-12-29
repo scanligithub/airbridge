@@ -12,8 +12,8 @@ from typing import Any, Dict
 BUILD_COMMIT = "unknown"
 PROTOCOL_VERSION = "airbridge-v2.4"
 APP_VERSION = "2.5.0"
-# Wire-compatible alias kept for Runtime Session v1 peers (e.g. f317637).
-BUILD_VERSION = PROTOCOL_VERSION
+# Keep BUILD_VERSION as a literal string (required by scripts/write_build_identity.py AST check).
+BUILD_VERSION = "airbridge-v2.4"
 BUILD_TIMESTAMP = "unknown"
 BUILD_PLATFORM = "unknown"
 
