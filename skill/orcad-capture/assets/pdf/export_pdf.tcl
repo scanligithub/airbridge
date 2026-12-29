@@ -4,7 +4,7 @@
 # Does NOT depend on AirBridge's legacy _polyfill (e.g. is_dbo_null), does NOT
 # open/close Capture, and does NOT call exit or WM_CLOSE.
 #
-# The UTF-8 config sidecar contains five lines (or six/seven with optional pages & fast_visual):
+# The UTF-8 config sidecar contains five lines (or up to eight with optional pages, fast_visual, page_name):
 #   1. output directory
 #   2. PDF file name
 #   3. Ghostscript executable (gswin64c.exe)
@@ -12,6 +12,7 @@
 #   5. overwrite flag ("1" to allow replacing an existing PDF, "0" otherwise)
 #   6. optional page range "first-last" (1-based positive integers, e.g. "3-3" or "1-3"; may be empty)
 #   7. optional fast_visual flag ("1" to disable PDF bookmarks & ::capPdfUtil::mAnnotate* flags)
+#   8. optional exact schematic page_name (uses SelectPMItem + CapPdfPrint for native single-page PS; no viewer Shell popup)
 
 namespace eval ::AirBridgePdfExport {}
 
@@ -81,6 +82,7 @@ proc ::AirBridgePdfExport::run {} {
     set overwrite_flag "0"
     set pages_spec ""
     set fast_visual_flag "0"
+    set single_page_name ""
     set pdf_path ""
     set pdf_size 0
 
@@ -98,8 +100,8 @@ proc ::AirBridgePdfExport::run {} {
     }
 
     set config_len [llength $config_values]
-    if {$config_len != 5 && $config_len != 6 && $config_len != 7} {
-        return [::AirBridgePdfExport::finish "ERROR" "" 0 "PDF configuration sidecar must contain five lines (or six/seven with optional pages/fast_visual)."]
+    if {$config_len < 5 || $config_len > 8} {
+        return [::AirBridgePdfExport::finish "ERROR" "" 0 "PDF configuration sidecar must contain five lines (or up to eight with optional pages/fast_visual/page_name)."]
     }
 
     set out_dir [lindex $config_values 0]
@@ -110,8 +112,11 @@ proc ::AirBridgePdfExport::run {} {
     if {$config_len >= 6} {
         set pages_spec [string trim [lindex $config_values 5]]
     }
-    if {$config_len == 7} {
+    if {$config_len >= 7} {
         set fast_visual_flag [string trim [lindex $config_values 6]]
+    }
+    if {$config_len == 8} {
+        set single_page_name [string trim [lindex $config_values 7]]
     }
 
     if {$out_dir eq "" || $pdf_name eq "" || $gs_exe eq "" || $ps_driver eq ""} {
@@ -167,10 +172,33 @@ proc ::AirBridgePdfExport::run {} {
     }
 
     # Select the active design's root schematic in Project Manager before
-    # CapPdfPrint runs. Capture 17.2 expects PM tree labels ("Design Resources",
-    # "./<dsn>", "<root_schematic>") rather than a full filesystem path; without
-    # a valid selection, CapPdfPrint may emit a 0-byte CapOutput.ps on newly
-    # generated OPJ files that lack a persisted (Select ...) entry.
+    # CapPdfPrint runs. When single_page_name is supplied, select that exact
+    # schematic page so Capture 17.2 emits only a 1-page PostScript stream
+    # (~40x smaller / >20x faster than printing the full board and slicing).
+    set lRootSchName ""
+    catch {
+        set lRootSch [$design GetRoot]
+        if {![::AirBridgePdfExport::is_null_dbo $lRootSch]} {
+            set lSchNameObj [DboTclHelper_sMakeCString]
+            $lRootSch GetName $lSchNameObj
+            set lRootSchName [DboTclHelper_sGetConstCharPtr $lSchNameObj]
+        }
+    }
+    if {$lRootSchName eq ""} {
+        catch {
+            set lStSch [DboState]
+            set lSchIter [$design NewViewsIter $lStSch $::IterDefs_SCHEMATICS]
+            set lSchView [$lSchIter NextView $lStSch]
+            if {![::AirBridgePdfExport::is_null_dbo $lSchView]} {
+                set lSchObj [DboViewToDboSchematic $lSchView]
+                set lSchNameObj [DboTclHelper_sMakeCString]
+                $lSchObj GetName $lSchNameObj
+                set lRootSchName [DboTclHelper_sGetConstCharPtr $lSchNameObj]
+            }
+            catch {delete_DboLibViewsIter $lSchIter}
+            catch {$lStSch -delete}
+        }
+    }
     catch {
         catch {SelectPMItem "Design Resources"}
         set lDesignNameObj [DboTclHelper_sMakeCString]
@@ -182,21 +210,17 @@ proc ::AirBridgePdfExport::run {} {
                 catch {SelectPMItem "./$lDsnTail"}
             }
         }
-        set lRootSchName ""
-        catch {
-            set lRootSch [$design GetRoot]
-            if {![::AirBridgePdfExport::is_null_dbo $lRootSch]} {
-                set lSchNameObj [DboTclHelper_sMakeCString]
-                $lRootSch GetName $lSchNameObj
-                set lRootSchName [DboTclHelper_sGetConstCharPtr $lSchNameObj]
-            }
-        }
         if {$lRootSchName ne ""} {
             if {[catch {SelectPMItem $lRootSchName}]} {
                 catch {SelectPMItem "Schematic"}
             }
         } else {
             catch {SelectPMItem "Schematic"}
+        }
+    }
+    if {$single_page_name ne ""} {
+        if {[catch {SelectPMItem $single_page_name} sel_err]} {
+            return [::AirBridgePdfExport::finish "ERROR" $pdf_path 0 "Cannot select schematic page '$single_page_name' in Project Manager: $sel_err"]
         }
     }
 
@@ -257,7 +281,37 @@ proc ::AirBridgePdfExport::run {} {
         }
     }
 
-    set print_rc [catch {eval "::OrHandlerPDFExport::printPDF $cfg_wrapped"} err]
+    if {$single_page_name ne ""} {
+        # Native single-page path: call CapPdfPrint directly with the PM-selected
+        # page so Capture emits only 1 page of PS AND never spawns the default PDF
+        # viewer via `Shell $::capPdfUtil::mPdfFilePath`.
+        catch {package require capPdfUtil}
+        set had_ps_cmd [info exists ::capPdfUtil::mPSToPDFConverterCommand]
+        set old_ps_cmd [expr {$had_ps_cmd ? $::capPdfUtil::mPSToPDFConverterCommand : ""}]
+        set ::capPdfUtil::mOutDir $out_dir
+        set ::capPdfUtil::mOutFile $pdf_name
+        set ::capPdfUtil::mPdfFilePath $pdf_path
+        set ::capPdfUtil::mPSFilePath [file join $out_dir "CapOutput.ps"]
+        set ::capPdfUtil::mPrinterName $ps_driver
+        set ::capPdfUtil::mRemoveTempFiles 1
+        set ::capPdfUtil::mCreateNetAndPartBookmarks $bookmarks_flag
+        set ::capPdfUtil::mCreatePdfPropertiesFile 0
+        set ::capPdfUtil::mOrientation 1
+        set ::capPdfUtil::mPaperSizeIndex 0
+        set ::capPdfUtil::mIsInstMode 0
+        set ::capPdfUtil::mCommandIndex 2
+        set ::capPdfUtil::mPSToPDFConverterCommand $gs_cmd
+        catch {::capPdfUtil::setPdfGenerationOptions}
+        set ::capPdfUtil::mCommandIndex 2
+        set ::capPdfUtil::mPSToPDFConverterCommand $gs_cmd
+        set print_rc [catch {CapPdfPrint $out_dir $pdf_name} err]
+        if {$had_ps_cmd} {
+            set ::capPdfUtil::mPSToPDFConverterCommand $old_ps_cmd
+        }
+        catch {DboTclHelper_sReleaseAllCreatedPtrs}
+    } else {
+        set print_rc [catch {eval "::OrHandlerPDFExport::printPDF $cfg_wrapped"} err]
+    }
 
     if {$fast_visual_flag eq "1"} {
         foreach {v old_val} $saved_annotate {
