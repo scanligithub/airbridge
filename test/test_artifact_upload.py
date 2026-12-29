@@ -199,6 +199,17 @@ class ArtifactUploadManagerTests(unittest.TestCase):
             with self.assertRaises(ArtifactUploadError):
                 self.mgr.start(**bad_kwargs)
 
+    def test_default_upload_root_id_and_dir_outside_control_dir(self):
+        from pathlib import Path
+        from artifact_upload import (
+            DEFAULT_UPLOAD_LOCAL_ROOT_ID,
+            default_artifact_upload_dir,
+        )
+        self.assertEqual(DEFAULT_UPLOAD_LOCAL_ROOT_ID, "default-uploads")
+        upload_dir = Path(default_artifact_upload_dir())
+        self.assertEqual(upload_dir.name, "AirBridgeUploads")
+        self.assertNotIn("AppData", str(upload_dir))
+
 
 if __name__ == "__main__":
     unittest.main()

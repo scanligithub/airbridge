@@ -1236,15 +1236,28 @@ class AntigravityIPCServer:
             return
           try:
             from artifact_staging import ArtifactStagingError, ArtifactStagingService
-            staging_root = ArtifactStagingService().registry.get(
-                body.get("local_root_id"), "upload"
+            from artifact_upload import (
+                DEFAULT_MAX_UPLOAD_BYTES,
+                DEFAULT_UPLOAD_LOCAL_ROOT_ID,
+                default_artifact_upload_dir,
             )
-            root_real = os.path.realpath(staging_root.path)
+            requested_root_id = body.get("local_root_id")
+            if requested_root_id == DEFAULT_UPLOAD_LOCAL_ROOT_ID:
+              staging_root_path = default_artifact_upload_dir()
+              staging_max_bytes = DEFAULT_MAX_UPLOAD_BYTES
+              os.makedirs(staging_root_path, exist_ok=True)
+            else:
+              staging_root = ArtifactStagingService().registry.get(
+                  requested_root_id, "upload"
+              )
+              staging_root_path = staging_root.path
+              staging_max_bytes = staging_root.max_file_bytes
+            root_real = os.path.realpath(staging_root_path)
             source_path = os.path.realpath(os.path.join(root_real, *local_parts))
             if os.path.commonpath([root_real, source_path]) != root_real or source_path == root_real or not os.path.isfile(source_path):
               raise ArtifactStagingError("STAGING_PATH_TRAVERSAL", "local_relative_path is missing or escapes upload root")
             raw_size = os.path.getsize(source_path)
-            if staging_root.max_file_bytes is not None and raw_size > staging_root.max_file_bytes:
+            if staging_max_bytes is not None and raw_size > staging_max_bytes:
               raise ArtifactStagingError("SIZE_LIMIT", "upload source exceeds staging root max_file_bytes")
             digest = hashlib.sha256()
             with open(source_path, "rb") as sfh:
@@ -1273,7 +1286,7 @@ class AntigravityIPCServer:
               overwrite=overwrite,
               compression=compression,
               chunk_size=chunk_size,
-              max_file_bytes=staging_root.max_file_bytes,
+              max_file_bytes=staging_max_bytes,
           )
           if not result.get("success"):
             if result.get("state") == "not_submitted":
