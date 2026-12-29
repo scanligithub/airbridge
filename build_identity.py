@@ -10,6 +10,9 @@ from typing import Any, Dict
 
 
 BUILD_COMMIT = "unknown"
+PROTOCOL_VERSION = "airbridge-v2.4"
+APP_VERSION = "2.5.0"
+# Keep BUILD_VERSION as a literal string (required by scripts/write_build_identity.py AST check).
 BUILD_VERSION = "airbridge-v2.4"
 BUILD_TIMESTAMP = "unknown"
 BUILD_PLATFORM = "unknown"
@@ -27,6 +30,18 @@ def get_build_identity() -> Dict[str, str]:
     return {
         "build_commit": BUILD_COMMIT,
         "build_version": BUILD_VERSION,
+        "build_timestamp": BUILD_TIMESTAMP,
+        "build_platform": BUILD_PLATFORM,
+    }
+
+
+def get_app_identity() -> Dict[str, str]:
+    """Return diagnostic identity separating wire protocol version from app release version."""
+    return {
+        "protocol_version": PROTOCOL_VERSION,
+        "app_version": APP_VERSION,
+        "build_version": BUILD_VERSION,
+        "build_commit": BUILD_COMMIT,
         "build_timestamp": BUILD_TIMESTAMP,
         "build_platform": BUILD_PLATFORM,
     }
