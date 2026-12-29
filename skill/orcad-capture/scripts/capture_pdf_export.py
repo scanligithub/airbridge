@@ -600,6 +600,7 @@ class CapturePdfExporter:
         ps_driver: str = "Ghostscript PDF",
         overwrite: bool = False,
         pages: Optional[str] = None,
+        fast_visual: bool = False,
         user_authorized: bool = False,
         timeout_seconds: float = 600.0,
         job_id: Optional[str] = None,
@@ -676,8 +677,10 @@ class CapturePdfExporter:
             clean_ps_driver,
             "1" if overwrite else "0",
         ]
-        if page_range is not None:
-            config_lines.append(f"{page_range[0]}-{page_range[1]}")
+        if page_range is not None or fast_visual:
+            config_lines.append(f"{page_range[0]}-{page_range[1]}" if page_range is not None else "")
+        if fast_visual:
+            config_lines.append("1")
         config_text = "\n".join(config_lines)
         self._rfs_write_utf8(config_file, config_text)
 
