@@ -1252,6 +1252,45 @@ class CapturePdfExportTests(TestCase):
         )
         self.assertEqual(err_resp.status, OperationStatus.UNKNOWN)
 
+        # _convert() preserves structured error_detail AND error text for polled failures
+        conv_resp = AirBridgeProvider._convert(
+            {
+                "request_id": req_id,
+                "state": "failed",
+                "error": {"code": "FILE_EXISTS", "message": "destination already exists"},
+            },
+            req_id,
+        )
+        self.assertEqual(conv_resp.status, OperationStatus.COMPLETED)
+        self.assertFalse(conv_resp.success)
+        self.assertEqual(conv_resp.error_detail, {"code": "FILE_EXISTS", "message": "destination already exists"})
+        self.assertIn("FILE_EXISTS", conv_resp.error or "")
+
+        # Polled failure surfacing error string even when error_detail is None
+        import export_pdf_cli
+
+        class _FailPollProvider:
+            def supports_artifact_upload(self):
+                return True
+
+            def artifact_upload(self, **_kwargs):
+                return OperationResponse.accepted(req_id)
+
+            def get_operation(self, _rid):
+                return OperationResponse.completed(req_id, False, error="FILE_EXISTS: target exists")
+
+        with self.assertRaises(RuntimeError) as ctx:
+            export_pdf_cli.try_artifact_upload_file(
+                _FailPollProvider(),
+                workspace_root=r"E:\_airbridge_temp",
+                workspace_id=ws_id,
+                remote_path=r"E:\_airbridge_temp\sub\big.xml",
+                local_root_id="default-uploads",
+                local_relative_path="big.xml",
+                poll_interval_seconds=0.0,
+            )
+        self.assertIn("FILE_EXISTS", str(ctx.exception))
+
 
 if __name__ == "__main__":
     main()

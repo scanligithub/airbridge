@@ -164,11 +164,16 @@ class AirBridgeProvider:
         if state in ("pending", "accepted"):
             return OperationResponse.accepted(request_id, contract_version=LEGACY_CONTRACT_VERSION)
         if state in ("unknown", "not_found", "unavailable", "unconfirmed"):
+            raw_unknown_err = payload.get("error")
+            unknown_detail = (
+                dict(raw_unknown_err) if isinstance(raw_unknown_err, Mapping) else None
+            )
             return OperationResponse.unknown(
                 request_id,
                 AirBridgeProvider._error_text(
-                    payload.get("error"), "AirBridge outcome is unknown"
+                    raw_unknown_err, "AirBridge outcome is unknown"
                 ),
+                error_detail=unknown_detail,
                 contract_version=LEGACY_CONTRACT_VERSION,
             )
         if state not in ("completed", "failed"):
@@ -190,12 +195,15 @@ class AirBridgeProvider:
                 else bool(result.get("success", True))
             )
         )
+        raw_err = result.get("error") if isinstance(result.get("error"), Mapping) else payload.get("error")
+        error_detail = dict(raw_err) if isinstance(raw_err, Mapping) else None
         error = None if success else AirBridgeProvider._error_text(
             result.get("stderr") or result.get("error") or payload.get("error"),
             "remote Shell command failed",
         )
         return OperationResponse.completed(
             request_id, success, result, error,
+            error_detail=error_detail if not success else None,
             contract_version=LEGACY_CONTRACT_VERSION,
         )
 
