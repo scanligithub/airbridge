@@ -173,6 +173,8 @@ class SerialWorker(threading.Thread):
     self.workspace_service = WorkspaceService(self.workspace_registry)
     self.artifact_download_manager = ArtifactDownloadManager()
     self.artifact_upload_manager = ArtifactUploadManager()
+    self._active_upload_request_id: Optional[str] = None
+    self._active_upload_abort_reason: Optional[str] = None
 
     # Runtime Session protocol negotiation state. This is transport-level
     # capability discovery only; it does not create or manage Runtime Sessions.
@@ -1908,6 +1910,8 @@ class SerialWorker(threading.Thread):
         return
       self.is_sending_file = True
       self.file_transfer_abort = False
+      self._active_upload_request_id = track_request_id
+      self._active_upload_abort_reason = None
 
     if not os.path.exists(file_path):
       self.sig.sig_rx_log.emit("ERROR", f"文件不存在: {file_path}")
@@ -2011,6 +2015,12 @@ class SerialWorker(threading.Thread):
           stream_obj.close()
         except OSError:
           pass
+      if track_request_id and getattr(self, "_active_upload_request_id", None) == track_request_id:
+        self._active_upload_request_id = None
+        self.request_tracker.fail(
+            track_request_id,
+            self._active_upload_abort_reason or "UPLOAD_HANDSHAKE_TIMEOUT",
+        )
       self.sig.sig_rx_log.emit(
           "ERROR", "【超时熔断】对端未响应传输握手，传输已终止！"
       )
@@ -2122,10 +2132,16 @@ class SerialWorker(threading.Thread):
        self.sig.sig_rx_log.emit(
            "WARN", f"文件 [{filename}] 已传完，落盘确认超时。"
        )
-       if track_request_id:
-         self.request_tracker.fail(track_request_id, "UPLOAD_END_ACK_TIMEOUT")
+       if track_request_id and getattr(self, "_active_upload_request_id", None) == track_request_id:
+         self._active_upload_request_id = None
+         self.request_tracker.fail(
+             track_request_id,
+             self._active_upload_abort_reason or "UPLOAD_END_ACK_TIMEOUT",
+         )
        self.sig.sig_file_aborted.emit("落盘确认超时")
     finally:
+      if track_request_id and getattr(self, "_active_upload_request_id", None) == track_request_id:
+        self._active_upload_request_id = None
       if stream_obj is not None:
         try:
           stream_obj.close()
@@ -2673,6 +2689,17 @@ class SerialWorker(threading.Thread):
             self._shutdown_condition.notify_all()
 
     elif frame.frame_type == FrameType.FILE_ABORT:
+      upload_req_id = getattr(self, "_active_upload_request_id", None)
+      if upload_req_id:
+        reason = frame.payload.decode("utf-8", errors="ignore").strip() or "TRANSFER_ABORTED"
+        self._active_upload_abort_reason = reason
+        self._active_upload_request_id = None
+        self.file_transfer_abort = True
+        self.ack_event.set()
+        with self.window_cv:
+          self.window_cv.notify_all()
+        self.request_tracker.fail(upload_req_id, reason)
+        return
       upload_mgr = getattr(self, "artifact_upload_manager", None)
       if upload_mgr is not None and upload_mgr.has_active():
         reason = frame.payload.decode("utf-8", errors="ignore").strip() or "TRANSFER_ABORTED"
