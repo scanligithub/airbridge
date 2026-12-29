@@ -21,7 +21,7 @@ Operate the isolated remote machine (**Host B**) from the control machine (**Hos
 
 ## Tool Selection Rules
 
-Choose the narrowest safe tool family (full parameter & Scope matrix: [references/mcp-tools.md](references/mcp-tools.md)). In OpenCode Code Mode, tools are exposed under the `airbridge-opencode` namespace without the `airbridge_` prefix (e.g., `workspace_open`, `artifact_upload`, `shell_execute`, `request_status`).
+Choose the narrowest safe tool family (full parameter & Scope matrix: [references/mcp-tools.md](references/mcp-tools.md)). In OpenCode Code Mode, call tools with their full `airbridge_` prefix under the `airbridge-opencode` namespace (e.g., `tools["airbridge-opencode"].airbridge_get_capabilities`, `tools["airbridge-opencode"].airbridge_workspace_open`).
 
 1. **On-demand Host-B directory work → `airbridge_workspace_*` (preferred)**
    - Call `airbridge_workspace_open(path=..., mode=...)` first; omit `mode` to let Host A derive `ro` or `rw` from the Agent's scopes.
