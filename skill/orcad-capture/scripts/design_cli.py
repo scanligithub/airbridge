@@ -34,6 +34,10 @@ for _p in (str(_SKILLS_ROOT), str(_SCRIPTS_DIR)):
         sys.path.insert(0, _p)
 
 from capture_bom import CaptureBomCoordinator, group_bom_items, write_bom_csv  # noqa: E402
+from capture_dbo_edit import (  # noqa: E402
+    CaptureDboEditCoordinator,
+    patches_from_json,
+)
 from capture_dbo_inspect import (  # noqa: E402
     CaptureDboInspectCoordinator,
     check_lck_delta,
@@ -1326,7 +1330,116 @@ def build_parser() -> argparse.ArgumentParser:
     p_contract.add_argument("--page-json", action="append", default=[], help="Optional Schema v2 page JSON report(s).")
     p_contract.add_argument("--out-json", default="", help="Optional path to write contract audit JSON.")
 
+    p_edit = sub.add_parser(
+        "edit-props",
+        help="Stage a .dsn copy (never .opj) and apply controlled DbId-preserving Dbo property edits.",
+    )
+    p_edit.add_argument("--dsn", required=True, help="Absolute Host-B .dsn path (copied; original never modified).")
+    p_edit.add_argument("--patches", required=True, help="Host-A JSON file listing property patch objects.")
+    p_edit.add_argument("--staging-dir", default="", help="Pure ASCII Host-B staging dir (default under workspace-root).")
+    p_edit.add_argument("--dry-run", action="store_true", help="Resolve targets & snapshot DbIds without mutating.")
+    p_edit.add_argument("--allow-multi", action="store_true", help="Allow one patch to match multiple placements.")
+    p_edit.add_argument("--overwrite-staging", action="store_true", help="Allow overwriting staged copy inside staging-dir.")
+    p_edit.add_argument("--out-json", required=True, help="Host-A output JSON report path.")
+    _add_runtime_args(p_edit)
+
     return parser
+
+
+def _run_edit_props(args: argparse.Namespace) -> int:
+    if not args.authorize:
+        raise DesignCliError(
+            "AUTH_REQUIRED",
+            "Refused: pass --authorize to stage a DSN copy and apply native Dbo property edits on Host B.",
+            hint="Confirm with the user before adding --authorize.",
+        )
+    workspace_root = str(args.workspace_root or DEFAULT_WORKSPACE_ROOT).strip()
+    staging_root = (
+        str(args.staging_dir).strip()
+        if str(args.staging_dir or "").strip()
+        else rf"{workspace_root}\dbo_edit_staging"
+    )
+    staging_root = validate_ascii_staging_root(staging_root)
+    if not is_win_path_under_root(staging_root, workspace_root):
+        raise DesignCliError(
+            "STAGING_OUTSIDE_WORKSPACE",
+            f"--staging-dir ({staging_root}) must reside under --workspace-root ({workspace_root}).",
+            hint="Pass a subdirectory of --workspace-root or adjust --workspace-root to the ASCII parent dir.",
+        )
+    raw_patches = json.loads(Path(args.patches).read_text(encoding="utf-8-sig"))
+    patches = patches_from_json(raw_patches)
+    run_id = uuid.uuid4().hex[:8]
+
+    provider = None
+    opened_workspaces: list[tuple[str, str]] = []
+    adapter = None
+    session: Optional[CaptureSession] = None
+    queue: Optional[CaptureTclQueue] = None
+    inspector: Optional[CaptureProcessInspector] = None
+    manifest_path: Optional[Path] = None
+    staged = None
+    result: dict[str, Any] = {
+        "ok": False,
+        "run_id": run_id,
+        "staging_root": staging_root,
+        "dry_run": bool(args.dry_run),
+    }
+    try:
+        provider, opened_workspaces, adapter, config, session, manifest_path, inspector, _, _ = (
+            _open_capture_session(
+                args,
+                workspace_root=workspace_root,
+                session_prefix="dbo_edit",
+                run_id=run_id,
+            )
+        )
+        staged = stage_dsn_copy(
+            adapter,
+            args.dsn,
+            staging_root,
+            staged_stem=f"edit_{run_id}",
+            overwrite=bool(args.overwrite_staging),
+            user_authorized=True,
+        )
+        result["staged_dsn"] = staged.staged_dsn
+        result["src_sha256"] = staged.src_sha256
+        result["staged_sha256"] = staged.staged_sha256
+
+        startup = CaptureStartupCoordinator(
+            adapter, config, inspector=inspector, process_discovery_timeout_seconds=30.0
+        )
+        start_res = startup.start(session, user_authorized=True, manifest_path=manifest_path)
+        result["capture_pid"] = start_res.pid
+        queue = CaptureTclQueue(adapter, session, config, manifest_path, inspector=inspector)
+        coord = CaptureDboEditCoordinator(adapter, queue, session)
+        edit_res = coord.apply_property_patches(
+            dsn_path=staged.staged_dsn,
+            staging_root=staging_root,
+            patches=patches,
+            dry_run=bool(args.dry_run),
+            allow_multi=bool(args.allow_multi),
+            user_authorized=True,
+            timeout_seconds=float(args.export_timeout),
+        )
+        result.update(edit_res.to_dict())
+        lck_check = check_lck_delta(adapter, staged.original_dir, staged.original_lcks_before)
+        result["lck_check"] = lck_check
+        out_path = Path(args.out_json)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(json.dumps(result, indent=2, ensure_ascii=False), flush=True)
+        return 0 if edit_res.ok and lck_check["ok"] else 1
+    finally:
+        if provider is not None:
+            _cleanup_session(
+                provider,
+                opened_workspaces,
+                session=session,
+                queue=queue,
+                inspector=inspector,
+                manifest_path=manifest_path,
+                keep_open=bool(args.keep_open),
+            )
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -1360,6 +1473,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _run_existing_opj_tool(args, "drc")
         if args.command == "recon-dsn":
             return _run_recon_dsn(args)
+        if args.command == "edit-props":
+            return _run_edit_props(args)
         if args.command == "check-contract":
             contract_data = json.loads(Path(args.contract).read_text(encoding="utf-8-sig"))
             recon_data = json.loads(Path(args.recon).read_text(encoding="utf-8-sig")) if args.recon else None
