@@ -1291,6 +1291,125 @@ class CapturePdfExportTests(TestCase):
             )
         self.assertIn("FILE_EXISTS", str(ctx.exception))
 
+    def test_single_page_name_uses_pm_select_and_direct_cap_pdf_print(self):
+        import base64
+        import json
+        import tkinter
+        from capture_pdf_export import (
+            DEFAULT_TEMPLATE_PATH,
+            CapturePdfExporter,
+            render_pdf_export_script,
+        )
+        import export_pdf_cli
+
+        # CLI parser accepts --page-name
+        p = export_pdf_cli.build_parser()
+        ns = p.parse_args(["--opj", r"E:\_t\a.opj", "--page-name", "P16-FIX-HOLES", "--fast-visual"])
+        self.assertEqual(ns.page_name, "P16-FIX-HOLES")
+
+        # Mutual exclusivity of pages and page_name in Python
+        exporter = CapturePdfExporter(object(), object(), _make_ready_session(r"E:\_t\sess"))
+        with self.assertRaises(ValueError):
+            exporter.export_active_design(
+                out_dir=r"E:\_t\out",
+                pdf_name="p.pdf",
+                gs_exe=r"C:\gs\gswin64c.exe",
+                pages="1",
+                page_name="P16-FIX-HOLES",
+                user_authorized=True,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            out_dir = tmp_path / "out"
+            gs_fake = tmp_path / "gswin64c.exe"
+            gs_fake.write_bytes(b"MZ")
+            cfg_file = tmp_path / "cfg.txt"
+            res_file = tmp_path / "res.txt"
+            pdf_b64 = base64.b64encode(b"%PDF-1.4\n%%EOF\n").decode("ascii")
+            script = render_pdf_export_script(
+                DEFAULT_TEMPLATE_PATH.read_text(encoding="utf-8"),
+                str(cfg_file),
+                str(res_file),
+            )
+            cfg_file.write_text(
+                "\n".join([
+                    str(out_dir).replace("\\", "/"),
+                    "p16.pdf",
+                    str(gs_fake).replace("\\", "/"),
+                    "Ghostscript PDF",
+                    "1",
+                    "",
+                    "1",
+                    "P16-FIX-HOLES",
+                ]),
+                encoding="utf-8",
+            )
+            tcl = tkinter.Tcl()
+            out_pdf_tcl = json.dumps(str(out_dir / "p16.pdf").replace("\\", "/"))
+            tcl.eval(
+                f"""
+                set ::DboSession_s_pDboSession SESSION_1
+                proc DboSession {{args}} {{ return 0 }}
+                proc DboDesign {{args}} {{ return 0 }}
+                proc DboTclHelper_sMakeCString {{args}} {{ return "cs" }}
+                proc DboTclHelper_sGetConstCharPtr {{args}} {{ return "SCHEMATIC1" }}
+                proc DboTclHelper_sReleaseAllCreatedPtrs {{}} {{}}
+                proc SESSION_1 {{method args}} {{ return "DESIGN_1" }}
+                proc DESIGN_1 {{method args}} {{ return "SCH_1" }}
+                proc SCH_1 {{method args}} {{ return 1 }}
+                proc package {{subcmd args}} {{ return "1.0" }}
+                set ::pm_calls {{}}
+                proc SelectPMItem {{item}} {{
+                    lappend ::pm_calls $item
+                    if {{$item eq "NO_SUCH_PAGE"}} {{ error "not found" }}
+                    return 0
+                }}
+                namespace eval ::capPdfUtil {{
+                    set mPSToPDFConverterCommand "OLD_CMD"
+                    set mAnnotateWires 1
+                }}
+                namespace eval ::OrHandlerPDFExport {{}}
+                proc ::OrHandlerPDFExport::printPDF {{cfg}} {{
+                    error "must not invoke OrHandlerPDFExport::printPDF in single-page mode"
+                }}
+                proc CapPdfPrint {{dir name}} {{
+                    set ::cap_print_cmd $::capPdfUtil::mPSToPDFConverterCommand
+                    set fp [open {out_pdf_tcl} wb]
+                    fconfigure $fp -translation binary -encoding binary
+                    puts -nonewline $fp [binary decode base64 {pdf_b64}]
+                    close $fp
+                    return 0
+                }}
+                rename exec _orig_exec
+                proc exec {{args}} {{ return "ok" }}
+                """
+            )
+            out = tcl.eval(script)
+            self.assertIn("STATUS=OK", out)
+            self.assertIn("P16-FIX-HOLES", tcl.eval("set ::pm_calls"))
+            self.assertIn("-sDEVICE=pdfwrite", tcl.eval("set ::cap_print_cmd"))
+            self.assertEqual(tcl.eval("set ::capPdfUtil::mPSToPDFConverterCommand"), "OLD_CMD")
+            self.assertEqual(tcl.eval("set ::capPdfUtil::mAnnotateWires"), "1")
+
+            # Missing PM page fails closed without calling CapPdfPrint
+            cfg_file.write_text(
+                "\n".join([
+                    str(out_dir).replace("\\", "/"),
+                    "miss.pdf",
+                    str(gs_fake).replace("\\", "/"),
+                    "Ghostscript PDF",
+                    "1",
+                    "",
+                    "1",
+                    "NO_SUCH_PAGE",
+                ]),
+                encoding="utf-8",
+            )
+            bad = tcl.eval(script)
+            self.assertIn("STATUS=ERROR", bad)
+            self.assertIn("NO_SUCH_PAGE", bad)
+
 
 if __name__ == "__main__":
     main()

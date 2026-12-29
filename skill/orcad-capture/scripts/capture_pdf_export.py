@@ -600,6 +600,7 @@ class CapturePdfExporter:
         ps_driver: str = "Ghostscript PDF",
         overwrite: bool = False,
         pages: Optional[str] = None,
+        page_name: Optional[str] = None,
         fast_visual: bool = False,
         user_authorized: bool = False,
         timeout_seconds: float = 600.0,
@@ -632,6 +633,12 @@ class CapturePdfExporter:
         clean_out_dir, clean_pdf_name, clean_gs_exe, clean_ps_driver = (
             validate_export_inputs(out_dir, pdf_name, gs_exe, ps_driver)
         )
+        clean_page_name = str(page_name or "").strip()
+        if clean_page_name and any(ch in clean_page_name for ch in ("\r", "\n", "\x00")):
+            raise ValueError("page_name must not contain control newlines or NUL")
+        page_range = validate_pages_spec(pages)
+        if clean_page_name and page_range is not None:
+            raise ValueError("pages and page_name are mutually exclusive; choose one")
         selected_job_id = str(job_id).strip().lower() if job_id else uuid.uuid4().hex
         if not _JOB_ID_PATTERN.fullmatch(selected_job_id):
             raise ValueError("job_id must be a 32-character lowercase hex string")
@@ -665,7 +672,6 @@ class CapturePdfExporter:
                 )
 
         # 2. Write UTF-8 config sidecar inside the bound Capture Session directory.
-        page_range = validate_pages_spec(pages)
         export_dir = ntpath.join(session_dir, "pdf_export")
         config_file = ntpath.join(export_dir, "config_{}.txt".format(selected_job_id))
         result_file = ntpath.join(export_dir, "result_{}.txt".format(selected_job_id))
@@ -677,10 +683,12 @@ class CapturePdfExporter:
             clean_ps_driver,
             "1" if overwrite else "0",
         ]
-        if page_range is not None or fast_visual:
+        if page_range is not None or fast_visual or clean_page_name:
             config_lines.append(f"{page_range[0]}-{page_range[1]}" if page_range is not None else "")
-        if fast_visual:
-            config_lines.append("1")
+        if fast_visual or clean_page_name:
+            config_lines.append("1" if fast_visual else "0")
+        if clean_page_name:
+            config_lines.append(clean_page_name)
         config_text = "\n".join(config_lines)
         self._rfs_write_utf8(config_file, config_text)
 

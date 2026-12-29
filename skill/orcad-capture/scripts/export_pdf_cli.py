@@ -177,6 +177,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional 1-based page number or contiguous range to export via Ghostscript (e.g. '3' or '1-3')",
     )
     parser.add_argument(
+        "--page-name",
+        default=None,
+        help="Optional exact schematic page name to select in Project Manager for native single-page PS export (no viewer Shell launch; mutually exclusive with --pages)",
+    )
+    parser.add_argument(
         "--fast-visual",
         action="store_true",
         help="Disable PDF net/part bookmarks and capPdfUtil mAnnotate* traversal for faster visual review",
@@ -727,7 +732,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         open_res = design.open_project(resolved["opj_path"], user_authorized=True, timeout_seconds=120.0)
         print(f"[OK] Active design: {open_res.active_design_name}", flush=True)
 
-        pages_label = f" (pages={args.pages})" if args.pages else ""
+        pages_label = (
+            f" (page_name={args.page_name})"
+            if args.page_name
+            else (f" (pages={args.pages})" if args.pages else "")
+        )
         print(
             f"[3/4] Exporting PDF via '{args.ps_driver}' + Ghostscript{pages_label} -> "
             f"{resolved['out_dir']}\\{resolved['pdf_name']}",
@@ -742,6 +751,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ps_driver=args.ps_driver,
             overwrite=bool(args.overwrite),
             pages=args.pages,
+            page_name=args.page_name,
             fast_visual=bool(args.fast_visual),
             user_authorized=True,
             timeout_seconds=float(args.export_timeout),
