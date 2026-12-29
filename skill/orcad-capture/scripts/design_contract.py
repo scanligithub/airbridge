@@ -65,16 +65,17 @@ def find_net_typo_drifts(
                         return findings
 
     # Secondary fuzzy check for single-char typos on reasonably long names.
-    # Ignore pure indexed rails/signals that differ only by trailing digits.
+    # Ignore pure indexed rails/signals that differ only by numeric indices
+    # (trailing OR embedded, e.g. PCIE_TX0/1, LED_LINKACT0_CPLD/1, GX2/3_TX_DIS).
     candidates = [n for n in unique if len(n) >= 6]
     for i in range(len(candidates)):
         a = candidates[i]
-        a_strip = a.rstrip("0123456789")
+        a_masked = re.sub(r"\d+", "#", a.upper())
         for j in range(i + 1, len(candidates)):
             b = candidates[j]
             if (a, b) in seen_pairs:
                 continue
-            if a_strip and a_strip == b.rstrip("0123456789"):
+            if a_masked == re.sub(r"\d+", "#", b.upper()):
                 continue
             if abs(len(a) - len(b)) > 2:
                 continue

@@ -80,12 +80,30 @@ class Phase5LargeBoardPrimitivesTests(TestCase):
 
     def test_typo_drift_detection_and_indexed_signals_ignored(self):
         drifts = find_net_typo_drifts(
-            ["VCC_3V3_S0", "VCC3V3_S0", "PCIE_TX0", "PCIE_TX1", "PCIE_TX2", "HDMI_CLKN", "HDMI_CLNM"]
+            [
+                "VCC_3V3_S0",
+                "VCC3V3_S0",
+                "PCIE_TX0",
+                "PCIE_TX1",
+                "PCIE_TX2",
+                "LED_LINKACT0_CPLD",
+                "LED_LINKACT1_CPLD",
+                "GX2_TX_DIS",
+                "GX3_TX_DIS",
+                "NVME2_LED",
+                "NVME3_LED",
+                "HDMI_CLKN",
+                "HDMI_CLKM",
+            ]
         )
         pairs = {(d["a"], d["b"]) for d in drifts}
         self.assertIn(("VCC3V3_S0", "VCC_3V3_S0"), pairs)
+        self.assertIn(("HDMI_CLKM", "HDMI_CLKN"), pairs)
         self.assertNotIn(("PCIE_TX0", "PCIE_TX1"), pairs)
         self.assertNotIn(("PCIE_TX1", "PCIE_TX2"), pairs)
+        self.assertNotIn(("LED_LINKACT0_CPLD", "LED_LINKACT1_CPLD"), pairs)
+        self.assertNotIn(("GX2_TX_DIS", "GX3_TX_DIS"), pairs)
+        self.assertNotIn(("NVME2_LED", "NVME3_LED"), pairs)
 
     def test_multipart_completeness_and_interface_contract(self):
         recon = {
@@ -142,9 +160,8 @@ class Phase5LargeBoardPrimitivesTests(TestCase):
             contract_p = base / "interface_nets.json"
             recon_p = base / "recon.json"
             out_p = base / "audit.json"
-            contract_p.write_text(
-                json.dumps({"nets": [], "expected_banks": {"U7": 7}}),
-                encoding="utf-8",
+            contract_p.write_bytes(
+                json.dumps({"nets": [], "expected_banks": {"U7": 7}}).encode("utf-8-sig")
             )
             recon_p.write_text(
                 json.dumps({
