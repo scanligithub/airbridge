@@ -73,10 +73,11 @@ python "<SKILL_DIR>\scripts\export_pdf_cli.py" --opj "<HOST_B_OPJ_PATH>" --local
 
 Default behavior (all overridable via CLI flags; run `--help` to see every option):
 - Uses the open-source **`Ghostscript PDF`** PostScript driver (`ghostpdf.inf`, `FILE:` port) and **`gswin64c.exe`** (no `MS Publisher Color Printer`).
-- Supports optional **`--pages "<N|N-M>"`** (e.g. `--pages 3` or `--pages 1-3`) to render only the requested 1-based page or contiguous range via Ghostscript `-dFirstPage` / `-dLastPage`.
+- Supports **`--page-name "<exact page name>"`** (recommended for single-page review on large boards): selects the exact page via `SelectPMItem` and calls `CapPdfPrint` directly (mutually exclusive with `--pages`), avoiding full-board PS rendering (~40x smaller PS, >20x faster export step) and suppressing the default PDF viewer `Shell` popup.
+- Supports optional **`--pages "<N|N-M>"`** (e.g. `--pages 3` or `--pages 1-3`) to slice a contiguous range via Ghostscript `-dFirstPage` / `-dLastPage`, and **`--fast-visual`** to temporarily disable PDF net/part bookmarks and all 10 `::capPdfUtil::mAnnotate*` traversal flags.
 - Writes the remote PDF to `<workspace-root>\pdf_out_gs\<local-out basename>.pdf` when `--local-out` ends in `.pdf` (otherwise `<OPJ stem>.pdf`); pass `--pdf-name` / `--out-dir` to customize.
 - Fails fast **before** launching Capture if either the local `--local-out` file or the remote Host-B PDF already exists (unless `--local-overwrite` / `--overwrite` is explicitly passed).
-- When `--local-out` is provided, downloads the PDF to Host A in `<= 40 KiB` chunks with automatic HTTP `429 AGENT_RATE_LIMITED` backoff (same `request_id`), atomic `.part` write, and **SHA-256 verification** against Host B.
+- Transfers files `>= 100 KiB` automatically via `airbridge_artifact_upload` / `airbridge_artifact_download` (`default-uploads` / `default-downloads`, `zlib`, SHA-256 verified, staging copy auto-cleaned); falls back cleanly to chunked `workspace_write` / `workspace_read` (`<= 40 KiB`, HTTP `429` backoff with identical `request_id`) for smaller payloads or when Artifact-RFS is unavailable.
 - Runs two-phase authorized graceful `Exit` and closes temporary Workspaces cleanly (pass `--keep-open` only if the user explicitly wants Capture left open).
 - If a pre-existing `capture.exe` is already running on Host B, startup fails closed by default. Only if the user explicitly authorizes closing it, pass `--close-existing` (sends graceful `WM_CLOSE` via `CloseMainWindow()`, never force-kills, and fails closed if a save dialog prevents exit).
 - **Never** resubmit blindly if a step reports `UNKNOWN`; reconcile by the persisted Manifest and original `request_id`.
@@ -85,6 +86,24 @@ Default behavior (all overridable via CLI flags; run `--help` to see every optio
 - **Do NOT** run local Host-A `Test-Path` or recursive `Get-ChildItem` searches for Host-B paths (`capture.exe`, `gswin64c.exe`, `capAutoLoad`, or `.opj` files).
 - **Do NOT** read internal helper source files before running `export_pdf_cli.py`, and **never** fall back to `http://127.0.0.1:8888/*` or legacy `/api/v1/eda/*`.
 - Run `scripts/export_pdf_cli.py` **directly once** (pass `--agent-id <your_agent_id>` when running outside `antigravity`, e.g. `--agent-id opencode`) and wait for it to finish; **do NOT** spam repeated `Get-Content` polling loops.
+
+## Quick Start 3: Brownfield Large Boards (Pure-Dbo Recon, Contract Audit & DbId-Preserving Edit)
+
+For existing industrial schematics (especially boards paired with an Allegro `.brd`), **never** copy the original `.opj` (which may embed GBK absolute paths pointing back at the original `.dsn`) and **never** run full-board `DSN2XML -> XML2DSN` rebuilds (which break `DbId` links). Use the pure-Dbo commands in `design_cli.py`:
+
+```powershell
+# 1. Read-only Schema v2 recon on a DSN-only ASCII staged copy (populates multi-part sections via DboDevice::GetDesignator)
+python "<SKILL_DIR>\scripts\design_cli.py" recon-dsn --dsn "E:\MyBoard\BOARD.DSN" --staging-dir "E:\_airbridge_temp\recon" --mode recon --out-json "$env:TEMP\recon.json" --agent-id opencode --authorize
+
+# 2. Local cross-page interface contract & multi-part bank completeness audit
+python "<SKILL_DIR>\scripts\design_cli.py" check-contract --contract "interface_nets.json" --recon "$env:TEMP\recon.json"
+
+# 3. Controlled native Dbo in-place property edit on a staged copy ONLY (preserves DbId, verifies reopen, supports --dry-run)
+python "<SKILL_DIR>\scripts\design_cli.py" edit-props --dsn "E:\MyBoard\BOARD.DSN" --patches "patches.json" --staging-dir "E:\_airbridge_temp\edit" --dry-run --out-json "$env:TEMP\edit_dry.json" --agent-id opencode --authorize
+python "<SKILL_DIR>\scripts\design_cli.py" edit-props --dsn "E:\MyBoard\BOARD.DSN" --patches "patches.json" --staging-dir "E:\_airbridge_temp\edit" --overwrite-staging --out-json "$env:TEMP\edit.json" --agent-id opencode --authorize
+```
+
+Both `recon-dsn` and `edit-props` emit `lck_check` directly in their stdout JSON confirming zero new `.lck` files in the original directory. For `edit-props`, `patches.json` is a list of `{"schematic": "...", "page": "...", "ref": "U7E", "prop_name": "...", "prop_value": "..."}` objects encoded as a UTF-8 Base64 TSV sidecar (safe for Chinese, slashes, spaces, and tabs).
 
 ## Implementation status
 

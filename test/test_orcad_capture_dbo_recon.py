@@ -624,3 +624,63 @@ class CaptureDialogProbeTests(TestCase):
             "--authorize",
         ])
         self.assertEqual(rc_outside, 1)
+
+    def test_recon_dsn_includes_lck_check_in_stdout_json(self):
+        import io
+        from contextlib import redirect_stdout
+        from types import SimpleNamespace
+        from unittest import mock
+        from capture_dbo_inspect import CaptureDboInspectResult, StagedDsnCopy
+
+        with tempfile.TemporaryDirectory() as td:
+            out_json = Path(td) / "recon.json"
+            staged = StagedDsnCopy(
+                src_dsn=r"E:\RK3588\a.dsn",
+                staged_dsn=r"E:\_airbridge_temp\recon\a.dsn",
+                staging_root=r"E:\_airbridge_temp\recon",
+                src_size=10,
+                staged_size=10,
+                src_sha256="a" * 64,
+                staged_sha256="a" * 64,
+                original_dir=r"E:\RK3588",
+                original_lcks_before=(),
+            )
+            insp_res = CaptureDboInspectResult(
+                request_id="r1", schema_version=2, ok=True, mode="recon",
+                dst=r"E:\_airbridge_temp\recon\out.json", dst_size=20,
+                staging_assert_ok=True, is_modified_before=0, is_modified_after=0,
+                error="", page_count=1, part_count=2, pin_count=4, wire_count=3,
+            )
+            fake_session = _ready_session()
+            fake_session.manifest.pid = 1234
+            fake_lck = {"ok": True, "original_dir": r"E:\RK3588", "before": [], "after": [], "new_lcks": []}
+
+            for lck_ok, exp_rc in ((True, 0), (False, 1)):
+                lck_payload = dict(fake_lck, ok=lck_ok, new_lcks=[] if lck_ok else ["bad.lck"])
+                buf = io.StringIO()
+                with (
+                    mock.patch("design_cli._open_capture_session", return_value=(object(), [("E:\\_airbridge_temp", "ws1")], object(), fake_session.config, fake_session, Path(td) / "m.json", object(), None, None)),
+                    mock.patch("design_cli.stage_dsn_copy", return_value=staged),
+                    mock.patch("design_cli.CaptureStartupCoordinator") as m_start,
+                    mock.patch("design_cli.CaptureTclQueue"),
+                    mock.patch("design_cli.inspect_capture_dialogs", return_value=SimpleNamespace(has_modal_dialog=False, to_dict=lambda: {"dialogs": []})),
+                    mock.patch("design_cli.CaptureDboInspectCoordinator") as m_coord,
+                    mock.patch("design_cli._pull_file_smart", return_value={"method": "workspace_read"}),
+                    mock.patch("design_cli.check_lck_delta", return_value=lck_payload) as m_lck,
+                    mock.patch("design_cli._cleanup_session"),
+                    redirect_stdout(buf),
+                ):
+                    m_start.return_value.start.return_value = SimpleNamespace(pid=1234, capture_version="17.2-2016")
+                    m_coord.return_value.inspect_dsn.return_value = insp_res
+                    rc = design_cli.main([
+                        "recon-dsn",
+                        "--dsn", r"E:\RK3588\a.dsn",
+                        "--staging-dir", r"E:\_airbridge_temp\recon",
+                        "--out-json", str(out_json),
+                        "--authorize",
+                    ])
+                self.assertEqual(rc, exp_rc)
+                m_lck.assert_called_once()
+                emitted = json.loads(buf.getvalue())
+                self.assertEqual(emitted["lck_check"], lck_payload)
+                self.assertEqual(emitted["ok"], lck_ok)
