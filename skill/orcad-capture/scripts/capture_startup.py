@@ -23,6 +23,7 @@ from airbridge_client import (
     AirBridgeClientError,
     AirBridgeHTTPError,
     AirBridgeTransportError,
+    call_with_rate_limit_backoff,
 )
 from capture_process import (
     CaptureProcessCandidate,
@@ -720,12 +721,15 @@ class CaptureStartupCoordinator:
         self, command: str, *, request_id: str, label: str
     ) -> Mapping[str, Any]:
         try:
-            response = self.client.shell_execute(
-                command,
-                shell="powershell",
-                task_timeout_seconds=self.config.shell_timeout_seconds,
-                async_mode=False,
-                request_id=request_id,
+            response = call_with_rate_limit_backoff(
+                lambda: self.client.shell_execute(
+                    command,
+                    shell="powershell",
+                    task_timeout_seconds=self.config.shell_timeout_seconds,
+                    async_mode=False,
+                    request_id=request_id,
+                ),
+                sleep_fn=self.sleep_fn,
             )
         except AirBridgeTransportError as exc:
             raise CaptureStartupOutcomeUnknown(
@@ -812,8 +816,11 @@ class CaptureStartupCoordinator:
 
     def _rfs_checked(self, action: str, payload: Mapping[str, Any]) -> Mapping[str, Any]:
         try:
-            response = self.client.filesystem(
-                action, payload, timeout_seconds=self.config.shell_timeout_seconds + 10
+            response = call_with_rate_limit_backoff(
+                lambda: self.client.filesystem(
+                    action, payload, timeout_seconds=self.config.shell_timeout_seconds + 10
+                ),
+                sleep_fn=self.sleep_fn,
             )
         except (AirBridgeTransportError, AirBridgeHTTPError) as exc:
             raise CaptureStartupOutcomeUnknown(
@@ -828,10 +835,13 @@ class CaptureStartupCoordinator:
     def _verify_remote_text_file(self, remote_path: str, expected: bytes) -> None:
         expected_base64 = base64.b64encode(expected).decode("ascii")
         try:
-            response = self.client.filesystem(
-                "read",
-                {"path": remote_path, "as_base64": True, "max_preview_bytes": 65536},
-                timeout_seconds=self.config.shell_timeout_seconds + 10,
+            response = call_with_rate_limit_backoff(
+                lambda: self.client.filesystem(
+                    "read",
+                    {"path": remote_path, "as_base64": True, "max_preview_bytes": 65536},
+                    timeout_seconds=self.config.shell_timeout_seconds + 10,
+                ),
+                sleep_fn=self.sleep_fn,
             )
         except (AirBridgeTransportError, AirBridgeHTTPError) as exc:
             raise CaptureStartupOutcomeUnknown(
@@ -905,10 +915,13 @@ class CaptureStartupCoordinator:
         last_missing = None
         while True:
             try:
-                response = self.client.filesystem(
-                    "read",
-                    {"path": ready_path, "as_base64": False, "max_preview_bytes": 16384},
-                    timeout_seconds=self.config.shell_timeout_seconds + 10,
+                response = call_with_rate_limit_backoff(
+                    lambda: self.client.filesystem(
+                        "read",
+                        {"path": ready_path, "as_base64": False, "max_preview_bytes": 16384},
+                        timeout_seconds=self.config.shell_timeout_seconds + 10,
+                    ),
+                    sleep_fn=self.sleep_fn,
                 )
                 if not isinstance(response, Mapping) or response.get("success") is not True:
                     raise CaptureStartupOutcomeUnknown(

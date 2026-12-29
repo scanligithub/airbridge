@@ -69,6 +69,7 @@ from export_pdf_cli import (  # noqa: E402
     DEFAULT_PS_DRIVER,
     DEFAULT_WORKSPACE_ROOT,
     FAST_TRANSFER_THRESHOLD_BYTES,
+    close_workspace_with_backoff,
     default_artifact_download_dir,
     gracefully_close_existing_capture,
     resolve_airbridge_exe,
@@ -502,7 +503,7 @@ def _open_capture_session(
     except Exception:
         for label, wid in reversed(opened_workspaces):
             try:
-                provider.close_workspace(wid, str(uuid.uuid4()))
+                close_workspace_with_backoff(provider, wid, label)
             except Exception as exc:
                 print(f"[WARN] close_workspace({label}) failed: {exc}", file=sys.stderr, flush=True)
         provider.close()
@@ -544,7 +545,7 @@ def _cleanup_session(
             print(f"[WARN] Graceful Exit did not complete cleanly: {exc}", file=sys.stderr, flush=True)
     for label, wid in reversed(opened_workspaces):
         try:
-            provider.close_workspace(wid, str(uuid.uuid4()))
+            close_workspace_with_backoff(provider, wid, label)
         except Exception as exc:
             print(f"[WARN] close_workspace({label}) failed: {exc}", file=sys.stderr, flush=True)
     provider.close()
