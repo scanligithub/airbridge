@@ -18,15 +18,22 @@ import time
 import uuid
 import zlib
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Dict, Optional, Set
 
 
+DEFAULT_UPLOAD_LOCAL_ROOT_ID = "default-uploads"
 DEFAULT_UPLOAD_CHUNK_SIZE = 4096
 MIN_UPLOAD_CHUNK_SIZE = 1024
 MAX_UPLOAD_CHUNK_SIZE = 16384
 DEFAULT_MAX_UPLOAD_BYTES = 512 * 1024 * 1024  # 512 MiB
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _SAFE_OWNER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,63}$")
+
+
+def default_artifact_upload_dir() -> str:
+    """Return a safe per-user default upload staging dir (outside AirBridge control dir)."""
+    return str(Path.home() / "Downloads" / "AirBridgeUploads")
 
 
 class ArtifactUploadError(ValueError):
