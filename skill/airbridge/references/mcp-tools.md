@@ -1,6 +1,6 @@
 # AirBridge MCP Gateway Tool Reference (v2.4)
 
-Derived directly from `mcp_gateway/airbridge_mcp_gateway/server.py`. All 20 registered tools run over local STDIO with zero-touch Windows Credential Manager authentication.
+Derived directly from `mcp_gateway/airbridge_mcp_gateway/server.py`. All 24 registered tools run over local STDIO with zero-touch Windows Credential Manager authentication.
 
 ## 1. Runtime & Request Status
 
@@ -24,6 +24,8 @@ Agent-owned Host-B directory handles. Host A enforces ownership (`404 WORKSPACE_
 | --- | --- | --- | --- |
 | `airbridge_workspace_open` | `path`, `mode` (`ro`\|`rw`\|omitted), `request_id`? | `fs.workspace.open` | Omitted `mode` derives from write scope; rejects protected/UNC/reparse paths |
 | `airbridge_workspace_close` | `workspace_id` (UUID), `request_id`? | `fs.workspace.open` | Closes handle; replay with same `request_id` never reactivates |
+| `airbridge_workspace_list_open` | `request_id`? | `fs.workspace.open` | Lists non-sensitive metadata for this Agent's active Host-B Workspaces (no raw absolute paths) |
+| `airbridge_workspace_release` | `workspace_id`? (UUID), `idle_only` = `true`, `request_id`? | `fs.workspace.open` | Releases one owned Workspace or reclaims all idle owned Workspaces |
 | `airbridge_workspace_stat` | `workspace_id`, `relative_path` = `""`, `request_id`? | `fs.read` | File/directory metadata and SHA-256 version |
 | `airbridge_workspace_list` | `workspace_id`, `relative_path` = `""`, `cursor`?, `limit` (`1..1000`) = `100`, `request_id`? | `fs.read` | Bounded directory page |
 | `airbridge_workspace_read` | `workspace_id`, `relative_path`, `offset` >= `0`, `length` (`0..40960`) = `40960`, `request_id`? | `fs.read` | Max 40 KiB per call |
@@ -43,12 +45,14 @@ Requires administrator-configured roots on Host B (`HKLM\SOFTWARE\AirBridge\RFS\
 | `airbridge_rfs_list` | `request_id`, `root_id`, `relative_path` = `""`, `cursor`?, `limit` (`1..1000`) | `fs.read` | Root-relative directory page |
 | `airbridge_rfs_read` | `request_id`, `root_id`, `relative_path`, `offset` >= `0`, `length`? | `fs.read` | Bounded byte range |
 
-## 5. Staging & Legacy Compatibility Tools
+## 5. Artifact Transfer (High-Speed Binary) & Legacy Compatibility Tools
 
 | Tool | Key Arguments | Scope / Guard | Notes |
 | --- | --- | --- | --- |
-| `airbridge_artifact_upload_roots` | *(none)* | `artifact.upload` | Metadata-only Host-A staging roots (future Artifact-RFS) |
-| `airbridge_artifact_download_roots` | *(none)* | `artifact.download` | Metadata-only Host-A staging roots (future Artifact-RFS) |
+| `airbridge_artifact_upload_roots` | *(none)* | `artifact.upload` | Metadata-only Host-A staging roots |
+| `airbridge_artifact_download_roots` | *(none)* | `artifact.download` | Metadata-only Host-A staging roots |
+| `airbridge_artifact_upload` | `local_root_id`, `local_relative_path`, `workspace_id` (UUID), `relative_path`, `overwrite` = `false`, `compression` (`auto`\|`zlib`\|`none`) = `"auto"`, `chunk_size` (`1024..16384`) = `4096`, `request_id`? | `artifact.upload` (or `fs.write` fallback) | Async zlib upload from Host-A staging (built-in `default-uploads` → `~/Downloads/AirBridgeUploads`) into a `rw` Workspace; poll `airbridge_request_status(request_id)` |
+| `airbridge_artifact_download` | `workspace_id` (UUID), `relative_path`, `local_root_id`, `local_relative_path`, `expected_sha256`?, `overwrite` = `false`, `request_id`? | `artifact.download` (or `fs.read` fallback) | Async zlib download from Host-B Workspace into Host-A staging (built-in `default-downloads` → `~/Downloads/AirBridgeDownloads`); poll `airbridge_request_status(request_id)` |
 | `airbridge_eda_execute` | `script`, `hint`, `version`, `target_file`, `timeout`, `keep_open`, `wait_timeout_ms` | `eda.execute` + `AIRBRIDGE_ENABLE_EDA_EXECUTE=1` | **Legacy only** — disabled by default; new Skills must not use |
 
 ## Common Error Codes
@@ -63,4 +67,5 @@ Requires administrator-configured roots on Host B (`HKLM\SOFTWARE\AirBridge\RFS\
 | `VERSION_CONFLICT` | `expected_version` CAS mismatch | Re-read file/stat and confirm before retrying |
 | `WORKSPACE_NOT_FOUND` | Unknown, expired (8 h TTL), or cleared by Host B restart | Call `airbridge_workspace_open` again |
 | `WORKSPACE_NOT_OWNED_OR_INACTIVE` | Closed or owned by another Agent (`404`) | Verify ownership; do not retry blindly |
+| `FILE_EXISTS` | Artifact upload/download target already exists with `overwrite=false` | Choose a unique target name or explicitly pass `overwrite=true` |
 | `MCP_RESPONSE_UNCONFIRMED` / `AIRBRIDGE_RESPONSE_UNCONFIRMED` | Outcome unknown | Shell: query `airbridge_request_status`; Workspace/RFS: replay same `request_id` + args |
