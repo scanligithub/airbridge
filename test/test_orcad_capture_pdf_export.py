@@ -1024,6 +1024,234 @@ class CapturePdfExportTests(TestCase):
             self.assertIn("STATUS=ERROR", bad_out)
             self.assertIn("fast_visual flag must be 0 or 1", bad_out)
 
+    def test_try_artifact_upload_file_success_fallback_and_fail_closed(self):
+        from types import SimpleNamespace
+        from transport.contract import OperationResponse, OperationStatus
+        import export_pdf_cli
+
+        class _FakeUploadProvider:
+            def __init__(self, *, supported=True, start_resp=None, op_resps=None):
+                self._supported = supported
+                self._start_resp = start_resp
+                self._op_resps = list(op_resps or [])
+                self.calls = []
+
+            def supports_artifact_upload(self):
+                return self._supported
+
+            def artifact_upload(self, **kwargs):
+                self.calls.append(kwargs)
+                return self._start_resp
+
+            def get_operation(self, _rid):
+                return self._op_resps.pop(0)
+
+        # Unsupported gateway -> None (fallback)
+        self.assertIsNone(
+            export_pdf_cli.try_artifact_upload_file(
+                _FakeUploadProvider(supported=False),
+                workspace_root=r"E:\_airbridge_temp",
+                workspace_id="ws-1",
+                remote_path=r"E:\_airbridge_temp\sub\big.xml",
+                local_root_id="default-uploads",
+                local_relative_path="big.xml",
+            )
+        )
+
+        # Path outside workspace root -> None (fallback)
+        self.assertIsNone(
+            export_pdf_cli.try_artifact_upload_file(
+                _FakeUploadProvider(supported=True),
+                workspace_root=r"E:\_airbridge_temp",
+                workspace_id="ws-1",
+                remote_path=r"D:\other\big.xml",
+                local_root_id="default-uploads",
+                local_relative_path="big.xml",
+            )
+        )
+
+        # Availability/scope errors -> None (fallback)
+        for code in ("AGENT_SCOPE_DENIED", "STAGING_REGISTRY_UNAVAILABLE", "AIRBRIDGE_UNAVAILABLE"):
+            denied = SimpleNamespace(
+                success=False,
+                status=SimpleNamespace(value="completed"),
+                error_detail={"code": code, "message": code},
+                reason=code,
+            )
+            self.assertIsNone(
+                export_pdf_cli.try_artifact_upload_file(
+                    _FakeUploadProvider(start_resp=denied),
+                    workspace_root=r"E:\_airbridge_temp",
+                    workspace_id="ws-1",
+                    remote_path=r"E:\_airbridge_temp\sub\big.xml",
+                    local_root_id="default-uploads",
+                    local_relative_path="big.xml",
+                )
+            )
+
+        # FILE_EXISTS rejection -> raises RuntimeError (never silently falls back)
+        exists_err = SimpleNamespace(
+            success=False,
+            status=SimpleNamespace(value="failed"),
+            error_detail={"code": "FILE_EXISTS", "message": "already exists"},
+            reason="FILE_EXISTS",
+        )
+        with self.assertRaises(RuntimeError) as ctx:
+            export_pdf_cli.try_artifact_upload_file(
+                _FakeUploadProvider(start_resp=exists_err),
+                workspace_root=r"E:\_airbridge_temp",
+                workspace_id="ws-1",
+                remote_path=r"E:\_airbridge_temp\sub\big.xml",
+                local_root_id="default-uploads",
+                local_relative_path="big.xml",
+            )
+        self.assertIn("FILE_EXISTS", str(ctx.exception))
+
+        # UNKNOWN start outcome -> raises RuntimeError (avoid double-write while in flight)
+        unknown_resp = OperationResponse.unknown(
+            "11111111-1111-4111-8111-111111111111",
+            "timeout",
+            error_detail={"code": "MCP_RESPONSE_UNCONFIRMED", "message": "timeout"},
+        )
+        with self.assertRaises(RuntimeError) as ctx:
+            export_pdf_cli.try_artifact_upload_file(
+                _FakeUploadProvider(start_resp=unknown_resp),
+                workspace_root=r"E:\_airbridge_temp",
+                workspace_id="ws-1",
+                remote_path=r"E:\_airbridge_temp\sub\big.xml",
+                local_root_id="default-uploads",
+                local_relative_path="big.xml",
+            )
+        self.assertIn("unconfirmed", str(ctx.exception).lower())
+
+        # Accepted -> transient 429 poll -> completed
+        rid = "22222222-2222-4222-8222-222222222222"
+        accepted = OperationResponse.accepted(rid)
+        rate_limited = OperationResponse.completed(
+            rid,
+            False,
+            error_detail={"code": "AGENT_RATE_LIMITED", "retry_after_seconds": 0.5},
+        )
+        done = OperationResponse.completed(
+            rid,
+            True,
+            result={
+                "size_bytes": 150000,
+                "wire_bytes": 12000,
+                "sha256": "abcd" * 16,
+                "compression": "zlib",
+            },
+        )
+        self.assertEqual(accepted.status, OperationStatus.ACCEPTED)
+        prov = _FakeUploadProvider(start_resp=accepted, op_resps=[rate_limited, done])
+        from unittest import mock
+        with mock.patch("export_pdf_cli.time.sleep", return_value=None):
+            res = export_pdf_cli.try_artifact_upload_file(
+                prov,
+                workspace_root=r"E:\_airbridge_temp",
+                workspace_id="ws-1",
+                remote_path=r"E:\_airbridge_temp\sub\big.xml",
+                local_root_id="default-uploads",
+                local_relative_path="big.xml",
+                poll_interval_seconds=0.0,
+            )
+        self.assertEqual(res["size_bytes"], 150000)
+        self.assertEqual(res["wire_bytes"], 12000)
+        self.assertEqual(res["compression"], "zlib")
+        self.assertEqual(prov.calls[0]["relative_path"], "sub/big.xml")
+
+    def test_airbridge_provider_artifact_upload_methods(self):
+        from transport.airbridge_provider import AirBridgeProvider
+        from transport.contract import OperationStatus, UnsupportedCapabilityError
+        from transport.stdio_client import McpStdioError
+
+        class _FakeMcpClient:
+            def __init__(self, tool_names, *, raise_err=False):
+                self.tool_names = set(tool_names)
+                self.raise_err = raise_err
+                self.calls = []
+
+            def call_tool(self, name, arguments, timeout_seconds=None):
+                self.calls.append((name, dict(arguments)))
+                if self.raise_err:
+                    raise McpStdioError("unconfirmed")
+                if name == "airbridge_artifact_upload_roots":
+                    return {"success": True, "state": "completed", "result": {"roots": [{"local_root_id": "default-uploads"}]}}
+                return {"success": True, "state": "accepted", "request_id": arguments["request_id"]}
+
+            def close(self):
+                pass
+
+        # Not exposed
+        p_no = AirBridgeProvider.__new__(AirBridgeProvider)
+        p_no._closed = False
+        p_no.timeout_seconds = 10.0
+        p_no._client = _FakeMcpClient(set())
+        self.assertFalse(p_no.supports_artifact_upload())
+        with self.assertRaises(UnsupportedCapabilityError):
+            p_no.artifact_upload_roots()
+
+        # Exposed + validation + call forwarding
+        client = _FakeMcpClient({"airbridge_artifact_upload_roots", "airbridge_artifact_upload"})
+        p_yes = AirBridgeProvider.__new__(AirBridgeProvider)
+        p_yes._closed = False
+        p_yes.timeout_seconds = 10.0
+        p_yes._client = client
+        self.assertTrue(p_yes.supports_artifact_upload())
+        roots_resp = p_yes.artifact_upload_roots()
+        self.assertTrue(roots_resp.success)
+
+        ws_id = "11111111-1111-4111-8111-111111111111"
+        req_id = "22222222-2222-4222-8222-222222222222"
+        with self.assertRaises(ValueError):
+            p_yes.artifact_upload(
+                local_root_id="default-uploads",
+                local_relative_path="a.xml",
+                workspace_id=ws_id,
+                relative_path="sub/a.xml",
+                request_id=req_id,
+                compression="gzip",
+            )
+        with self.assertRaises(ValueError):
+            p_yes.artifact_upload(
+                local_root_id="default-uploads",
+                local_relative_path="a.xml",
+                workspace_id=ws_id,
+                relative_path="sub/a.xml",
+                request_id=req_id,
+                chunk_size=512,
+            )
+        up_resp = p_yes.artifact_upload(
+            local_root_id="default-uploads",
+            local_relative_path="tmp_a.xml",
+            workspace_id=ws_id,
+            relative_path="sub/a.xml",
+            request_id=req_id,
+            overwrite=True,
+        )
+        self.assertEqual(up_resp.status, OperationStatus.ACCEPTED)
+        name, args = client.calls[-1]
+        self.assertEqual(name, "airbridge_artifact_upload")
+        self.assertEqual(args["local_root_id"], "default-uploads")
+        self.assertEqual(args["relative_path"], "sub/a.xml")
+        self.assertTrue(args["overwrite"])
+        self.assertEqual(args["compression"], "auto")
+        self.assertEqual(args["chunk_size"], 4096)
+
+        # McpStdioError -> UNKNOWN (never silently retried)
+        p_err = AirBridgeProvider.__new__(AirBridgeProvider)
+        p_err._closed = False
+        p_err.timeout_seconds = 10.0
+        p_err._client = _FakeMcpClient({"airbridge_artifact_upload"}, raise_err=True)
+        err_resp = p_err.artifact_upload(
+            local_root_id="default-uploads",
+            local_relative_path="tmp_a.xml",
+            workspace_id=ws_id,
+            relative_path="sub/a.xml",
+            request_id=req_id,
+        )
+        self.assertEqual(err_resp.status, OperationStatus.UNKNOWN)
+
 
 if __name__ == "__main__":
     main()

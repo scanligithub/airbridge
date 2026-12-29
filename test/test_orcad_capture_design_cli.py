@@ -222,6 +222,126 @@ class DesignCliTests(unittest.TestCase):
             self.assertTrue(summary["ok"])
             self.assertEqual(summary["stem"], "custom_pwr")
 
+    def test_push_file_smart_routing_and_staging_cleanup(self):
+        import hashlib
+        from unittest import mock
+        from capture_pdf_export import PushedFileResult
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            upload_dir = root / "staging"
+            small_file = root / "small.opj"
+            small_data = b"(ExpressProject)"
+            small_file.write_bytes(small_data)
+            small_sha = hashlib.sha256(small_data).hexdigest()
+
+            big_file = root / "big.xml"
+            big_data = b"X" * (120 * 1024)
+            big_file.write_bytes(big_data)
+            big_sha = hashlib.sha256(big_data).hexdigest()
+
+            class _Prov:
+                def __init__(self, supported=True):
+                    self._supported = supported
+
+                def supports_artifact_upload(self):
+                    return self._supported
+
+                def artifact_upload(self, **_kwargs):
+                    raise AssertionError("should be patched")
+
+            # 1) Small file (< 100 KiB) goes directly to push_remote_file
+            with mock.patch(
+                "design_cli.push_remote_file",
+                return_value=PushedFileResult(str(small_file), r"E:\_airbridge_temp\sub\small.opj", len(small_data), small_sha, 1),
+            ) as m_push, mock.patch("design_cli.try_artifact_upload_file") as m_fast:
+                res = design_cli._push_file_smart(
+                    _Prov(supported=True),
+                    object(),
+                    workspace_root=r"E:\_airbridge_temp",
+                    workspace_id="ws-1",
+                    local_path=small_file,
+                    remote_path=r"E:\_airbridge_temp\sub\small.opj",
+                    upload_dir=upload_dir,
+                )
+            self.assertEqual(res["method"], "workspace_write")
+            self.assertEqual(res["chunks"], 1)
+            m_fast.assert_not_called()
+            m_push.assert_called_once()
+            self.assertFalse(upload_dir.exists())
+
+            # 2) Large file (>= 100 KiB) uses artifact_upload and cleans up staged copy
+            seen_staged = []
+
+            def _fake_fast(_prov, **kwargs):
+                staged = upload_dir / kwargs["local_relative_path"]
+                seen_staged.append(staged)
+                self.assertTrue(staged.is_file())
+                self.assertEqual(staged.read_bytes(), big_data)
+                return {
+                    "size_bytes": len(big_data),
+                    "wire_bytes": 1234,
+                    "sha256": big_sha,
+                    "compression": "zlib",
+                }
+
+            with mock.patch("design_cli.try_artifact_upload_file", side_effect=_fake_fast), mock.patch(
+                "design_cli.push_remote_file"
+            ) as m_push:
+                res = design_cli._push_file_smart(
+                    _Prov(supported=True),
+                    object(),
+                    workspace_root=r"E:\_airbridge_temp",
+                    workspace_id="ws-1",
+                    local_path=big_file,
+                    remote_path=r"E:\_airbridge_temp\sub\big.xml",
+                    upload_dir=upload_dir,
+                )
+            self.assertEqual(res["method"], "artifact_upload")
+            self.assertEqual(res["size"], len(big_data))
+            self.assertEqual(res["wire_bytes"], 1234)
+            self.assertEqual(res["sha256"], big_sha)
+            self.assertEqual(res["compression"], "zlib")
+            m_push.assert_not_called()
+            self.assertFalse(seen_staged[0].exists())
+
+            # 3) Large file when artifact_upload returns None -> cleans up and falls back
+            with mock.patch("design_cli.try_artifact_upload_file", return_value=None), mock.patch(
+                "design_cli.push_remote_file",
+                return_value=PushedFileResult(str(big_file), r"E:\_airbridge_temp\sub\big.xml", len(big_data), big_sha, 5),
+            ) as m_push:
+                res = design_cli._push_file_smart(
+                    _Prov(supported=True),
+                    object(),
+                    workspace_root=r"E:\_airbridge_temp",
+                    workspace_id="ws-1",
+                    local_path=big_file,
+                    remote_path=r"E:\_airbridge_temp\sub\big.xml",
+                    upload_dir=upload_dir,
+                )
+            self.assertEqual(res["method"], "workspace_write")
+            self.assertEqual(res["chunks"], 5)
+            m_push.assert_called_once()
+            self.assertEqual(list(upload_dir.iterdir()), [])
+
+            # 4) SHA-256 mismatch -> cleans up and raises RuntimeError
+            with mock.patch(
+                "design_cli.try_artifact_upload_file",
+                return_value={"size_bytes": len(big_data), "sha256": "0" * 64},
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    design_cli._push_file_smart(
+                        _Prov(supported=True),
+                        object(),
+                        workspace_root=r"E:\_airbridge_temp",
+                        workspace_id="ws-1",
+                        local_path=big_file,
+                        remote_path=r"E:\_airbridge_temp\sub\big.xml",
+                        upload_dir=upload_dir,
+                    )
+            self.assertIn("SHA-256 mismatch", str(ctx.exception))
+            self.assertEqual(list(upload_dir.iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main()

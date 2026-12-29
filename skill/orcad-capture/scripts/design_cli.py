@@ -17,6 +17,7 @@ open-source ``Ghostscript PDF``, and two-phase authorized graceful Exit.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -62,6 +63,7 @@ from capture_xml import CaptureXmlCoordinator  # noqa: E402
 from export_pdf_cli import (  # noqa: E402
     DEFAULT_AGENT_ID,
     DEFAULT_ARTIFACT_LOCAL_ROOT_ID,
+    DEFAULT_ARTIFACT_UPLOAD_ROOT_ID,
     DEFAULT_CAP_AUTOLOAD,
     DEFAULT_CAPTURE_EXE,
     DEFAULT_CAPTURE_VERSION,
@@ -71,9 +73,11 @@ from export_pdf_cli import (  # noqa: E402
     FAST_TRANSFER_THRESHOLD_BYTES,
     close_workspace_with_backoff,
     default_artifact_download_dir,
+    default_artifact_upload_dir,
     gracefully_close_existing_capture,
     resolve_airbridge_exe,
     try_artifact_download_pdf,
+    try_artifact_upload_file,
 )
 from schematic_ir import (  # noqa: E402
     PageIR,
@@ -386,6 +390,96 @@ def query_catalog(
     }
 
 
+def _push_file_smart(
+    provider: Any,
+    adapter: TransportClientAdapter,
+    *,
+    workspace_root: str,
+    workspace_id: str,
+    local_path: Path,
+    remote_path: str,
+    overwrite: bool = False,
+    artifact_root_id: str = DEFAULT_ARTIFACT_UPLOAD_ROOT_ID,
+    upload_dir: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Upload a Host-A file via Artifact-RFS (>= 100 KiB) or chunked write (< 100 KiB)."""
+    src = Path(local_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"Local upload source does not exist: {src}")
+    local_size = src.stat().st_size
+    if local_size >= FAST_TRANSFER_THRESHOLD_BYTES and provider is not None:
+        supports = getattr(provider, "supports_artifact_upload", None)
+        ws_norm = workspace_root.rstrip("\\/")
+        dst_norm = remote_path.replace("/", "\\")
+        can_try = (
+            callable(getattr(provider, "artifact_upload", None))
+            and (not callable(supports) or bool(supports()))
+            and dst_norm.lower().startswith(ws_norm.lower() + "\\")
+        )
+        if can_try:
+            staging_root = upload_dir if upload_dir is not None else default_artifact_upload_dir()
+            staging_root.mkdir(parents=True, exist_ok=True)
+            local_rel = f"{uuid.uuid4().hex[:8]}_{src.name}"
+            staged_copy = staging_root / local_rel
+            digest = hashlib.sha256()
+            with src.open("rb") as fh:
+                for block in iter(lambda: fh.read(1024 * 1024), b""):
+                    digest.update(block)
+            local_sha256 = digest.hexdigest()
+            shutil.copy2(str(src), str(staged_copy))
+            try:
+                upload_timeout = max(600.0, float(local_size) / 6000.0)
+                fast_res = try_artifact_upload_file(
+                    provider,
+                    workspace_root=workspace_root,
+                    workspace_id=workspace_id,
+                    remote_path=remote_path,
+                    local_root_id=artifact_root_id,
+                    local_relative_path=local_rel,
+                    overwrite=overwrite,
+                    timeout_seconds=upload_timeout,
+                )
+            finally:
+                try:
+                    if staged_copy.exists():
+                        staged_copy.unlink()
+                except OSError:
+                    pass
+            if fast_res is not None:
+                remote_size = fast_res.get("size_bytes")
+                if isinstance(remote_size, int) and not isinstance(remote_size, bool) and remote_size != local_size:
+                    raise RuntimeError(
+                        f"Artifact upload size mismatch for {remote_path}: expected {local_size}, got {remote_size}"
+                    )
+                remote_sha = str(fast_res.get("sha256") or "").strip().lower()
+                if remote_sha and remote_sha != local_sha256:
+                    raise RuntimeError(
+                        f"Artifact upload SHA-256 mismatch for {remote_path}: expected {local_sha256}, got {remote_sha}"
+                    )
+                out: dict[str, Any] = {
+                    "method": "artifact_upload",
+                    "size": local_size,
+                    "sha256": remote_sha or local_sha256,
+                }
+                if "wire_bytes" in fast_res:
+                    out["wire_bytes"] = fast_res["wire_bytes"]
+                if "compression" in fast_res:
+                    out["compression"] = fast_res["compression"]
+                return out
+    pushed = push_remote_file(
+        adapter,
+        local_path=src,
+        remote_path=remote_path,
+        overwrite=overwrite,
+    )
+    return {
+        "method": "workspace_write",
+        "size": pushed.size,
+        "sha256": pushed.sha256,
+        "chunks": pushed.chunk_count,
+    }
+
+
 def _pull_file_smart(
     provider: Any,
     adapter: TransportClientAdapter,
@@ -656,22 +750,40 @@ def _run_build(args: argparse.Namespace, spec: Mapping[str, Any]) -> int:
         )
         ws_id = opened_workspaces[0][1]
 
-        print(f"[1/6] Uploading staging files to {remote_dir} via push_remote_file()...", flush=True)
-        pushed_xml = push_remote_file(adapter, local_path=local_xml, remote_path=remote_xml)
-        pushed_opj = push_remote_file(adapter, local_path=local_opj, remote_path=remote_opj)
+        print(
+            f"[1/6] Uploading staging files to {remote_dir} "
+            "(artifact_upload >= 100 KiB, workspace_write < 100 KiB)...",
+            flush=True,
+        )
         uploads: dict[str, Any] = {
-            "xml": {"size": pushed_xml.size, "sha256": pushed_xml.sha256, "chunks": pushed_xml.chunk_count},
-            "opj": {"size": pushed_opj.size, "sha256": pushed_opj.sha256, "chunks": pushed_opj.chunk_count},
+            "xml": _push_file_smart(
+                provider,
+                adapter,
+                workspace_root=workspace_root,
+                workspace_id=ws_id,
+                local_path=local_xml,
+                remote_path=remote_xml,
+            ),
+            "opj": _push_file_smart(
+                provider,
+                adapter,
+                workspace_root=workspace_root,
+                workspace_id=ws_id,
+                local_path=local_opj,
+                remote_path=remote_opj,
+            ),
         }
         remote_olb_xml = ""
         if local_olb_xml is not None:
             remote_olb_xml = rf"{remote_dir}\{olb_stem}.xml"
-            pushed_olb = push_remote_file(adapter, local_path=local_olb_xml, remote_path=remote_olb_xml)
-            uploads["olb_xml"] = {
-                "size": pushed_olb.size,
-                "sha256": pushed_olb.sha256,
-                "chunks": pushed_olb.chunk_count,
-            }
+            uploads["olb_xml"] = _push_file_smart(
+                provider,
+                adapter,
+                workspace_root=workspace_root,
+                workspace_id=ws_id,
+                local_path=local_olb_xml,
+                remote_path=remote_olb_xml,
+            )
         summary["uploads"] = uploads
 
         print("[2/6] Starting OrCAD Capture and verifying READY handshake...", flush=True)
