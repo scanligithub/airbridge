@@ -491,7 +491,12 @@ def try_artifact_download_pdf(
         op_status = str(getattr(status_resp.status, "value", status_resp.status)).lower()
         if op_status == "completed":
             if not status_resp.success:
-                raise RuntimeError(f"Artifact download failed: {status_resp.error_detail or status_resp.reason}")
+                err_info = (
+                    status_resp.error_detail
+                    or getattr(status_resp, "error", None)
+                    or status_resp.reason
+                )
+                raise RuntimeError(f"Artifact download failed: {err_info}")
             return dict(status_resp.result or {})
         if op_status == "unknown":
             time.sleep(poll_interval_seconds)
@@ -579,9 +584,15 @@ def try_artifact_upload_file(
             else {}
         )
         op_err_code = str(op_err.get("code", "")).upper()
+        op_err_text = str(getattr(status_resp, "error", None) or "").strip()
+        op_err_info = (
+            status_resp.error_detail
+            or op_err_text
+            or status_resp.reason
+        )
         if op_status == "completed":
             if not status_resp.success:
-                if op_err_code == "AGENT_RATE_LIMITED":
+                if op_err_code == "AGENT_RATE_LIMITED" or "AGENT_RATE_LIMITED" in op_err_text.upper():
                     raw_delay = op_err.get("retry_after_seconds")
                     try:
                         delay = max(0.5, min(float(raw_delay), 60.0)) if raw_delay is not None else max(poll_interval_seconds, 5.0)
@@ -589,10 +600,10 @@ def try_artifact_upload_file(
                         delay = max(poll_interval_seconds, 5.0)
                     time.sleep(delay)
                     continue
-                raise RuntimeError(f"Artifact upload failed: {status_resp.error_detail or status_resp.reason}")
+                raise RuntimeError(f"Artifact upload failed: {op_err_info}")
             return dict(status_resp.result or {})
         if op_status == "failed":
-            raise RuntimeError(f"Artifact upload failed: {status_resp.error_detail or status_resp.reason}")
+            raise RuntimeError(f"Artifact upload failed: {op_err_info}")
         time.sleep(poll_interval_seconds)
     raise TimeoutError(f"Artifact upload timed out after {timeout_seconds}s (request_id={rid})")
 
