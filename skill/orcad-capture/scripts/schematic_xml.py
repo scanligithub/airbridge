@@ -246,6 +246,114 @@ def _build_package(cache: ET.Element, sym: SymbolDef, source_lib: str) -> None:
         )
 
 
+_OFFPAGE_HOTSPOTS: dict[str, tuple[int, int]] = {
+    "OFFPAGELEFT-L": (0, 5),
+    "OFFPAGELEFT-R": (20, 5),
+}
+
+
+def _build_offpage_symbol(cache: ET.Element, sym_name: str, capsym_lib: str) -> None:
+    """Emit a minimal dsn.xsd-aligned <OffPageSymbol> inside <Cache>."""
+    op = _el(cache, "OffPageSymbol")
+    _el(op, "Defn", name=sym_name, sourceLibName=capsym_lib)
+    _el(_el(op, "SymbolBBox"), "Defn", x1="0", x2="20", y1="0", y2="10")
+    nv = _el(op, "NormalView")
+    _el(nv, "Defn", suffix="")
+    _add_line(nv, 0, 5, 6, 0)
+    _add_line(nv, 6, 0, 20, 0)
+    _add_line(nv, 20, 0, 20, 10)
+    _add_line(nv, 20, 10, 6, 10)
+    _add_line(nv, 6, 10, 0, 5)
+    pin = _el(nv, "SymbolPinScalar")
+    _el(
+        pin,
+        "Defn",
+        hotptX="0" if sym_name.endswith("-L") else "20",
+        hotptY="5",
+        name=sym_name,
+        position="0",
+        startX="0" if sym_name.endswith("-L") else "20",
+        startY="5",
+        type="4",
+        visible="0",
+    )
+    _add_pin_flags(pin, is_long=0)
+
+
+def _add_graphic_box(
+    parent: ET.Element,
+    ids: _IdGen,
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    *,
+    line_style: int = 0,
+    line_width: int = 0,
+    color: int = 48,
+) -> None:
+    gb = _el(parent, "GraphicBoxInst")
+    _el(
+        gb,
+        "Defn",
+        color=str(color),
+        dbId=ids.take(),
+        fillStyle="1",
+        hatchStyle="0",
+        lineStyle=str(line_style),
+        lineWidth=str(line_width),
+        locX=str(min(x1, x2)),
+        locY=str(min(y1, y2)),
+        name="",
+        rotation="0",
+        x1=str(min(x1, x2)),
+        x2=str(max(x1, x2)),
+        y1=str(min(y1, y2)),
+        y2=str(max(y1, y2)),
+    )
+
+
+def _add_comment_text(
+    parent: ET.Element,
+    ids: _IdGen,
+    text: str,
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    *,
+    height: int = -10,
+) -> None:
+    gt = _el(parent, "GraphicCommentTextInst")
+    _el(
+        gt,
+        "Defn",
+        color="48",
+        dbId=ids.take(),
+        locX=str(x1),
+        locY=str(y1),
+        name=text,
+        rotation="0",
+        textJustification="0",
+        x1=str(x1),
+        x2=str(x2),
+        y1=str(y1),
+        y2=str(y2),
+    )
+    _el(
+        _el(gt, "TextFont"),
+        "Defn",
+        charset="0",
+        escapement="0",
+        height=str(height),
+        italic="0",
+        name="Arial",
+        orientation="0",
+        weight="400",
+        width="4",
+    )
+
+
 def _add_page_defaults(pg: ET.Element, page: PageIR) -> None:
     _el(_el(pg, "TitleblockDisplayed"), "Defn", val="0")
     _el(_el(pg, "BorderDisplayed"), "Defn", val="1")
@@ -502,34 +610,81 @@ def _populate_page(
             _el(_el(pocc, "OccUserProp"), "Defn", name="Path Name", val=f"{part.ref}/{pin.name}")
 
     for cm in page.comments:
-        gt = _el(pg, "GraphicCommentTextInst")
+        _add_comment_text(pg, ids, cm.text, cm.x1, cm.y1, cm.x2, cm.y2)
+
+    buses_by_name: dict[str, list[Any]] = {}
+    for b in page.buses:
+        buses_by_name.setdefault(b.name, []).append(b)
+    for bus_name in sorted(buses_by_name.keys()):
+        nb = _el(pg, "NetBus")
+        _el(nb, "Defn", name=bus_name)
+        for b in buses_by_name[bus_name]:
+            wb = _el(nb, "WireBus")
+            _el(
+                wb,
+                "Defn",
+                dbId=ids.take(),
+                endX=str(b.x2),
+                endY=str(b.y2),
+                name=bus_name,
+                startX=str(b.x1),
+                startY=str(b.y1),
+            )
+            _el(_el(wb, "WireColor"), "Defn", val="48")
+            _el(_el(wb, "WireLineStyle"), "Defn", val="0")
+            _el(_el(wb, "WireLineWidth"), "Defn", val="2")
+            _el(
+                _el(wb, "WireBBox"),
+                "Defn",
+                x1=str(min(b.x1, b.x2)),
+                x2=str(max(b.x1, b.x2)),
+                y1=str(min(b.y1, b.y2)),
+                y2=str(max(b.y1, b.y2)),
+            )
+
+    for be in page.bus_entries:
+        eb = _el(pg, "BusEntry")
+        _el(eb, "Defn", busX=str(be.bus_x), busY=str(be.bus_y), endX=str(be.end_x), endY=str(be.end_y))
+
+    for op in page.offpages:
+        hx, hy = _OFFPAGE_HOTSPOTS.get(op.symbol_name, (0, 5))
+        opc = _el(pg, "OffPageConnector")
         _el(
-            gt,
+            opc,
             "Defn",
             color="48",
             dbId=ids.take(),
-            locX=str(cm.x1),
-            locY=str(cm.y1),
-            name=cm.text,
-            rotation="0",
-            textJustification="0",
-            x1=str(cm.x1),
-            x2=str(cm.x2),
-            y1=str(cm.y1),
-            y2=str(cm.y2),
+            libName=capsym_lib,
+            locX=str(op.x - hx),
+            locY=str(op.y - hy),
+            mirror="0",
+            name=op.name,
+            rotation=str(op.rotation),
+            symbolName=op.symbol_name,
         )
-        _el(
-            _el(gt, "TextFont"),
-            "Defn",
-            charset="0",
-            escapement="0",
-            height="-10",
-            italic="0",
-            name="Arial",
-            orientation="0",
-            weight="400",
-            width="4",
-        )
+
+    for box in page.boxes:
+        _add_graphic_box(pg, ids, box.x1, box.y1, box.x2, box.y2, line_style=box.line_style)
+        if box.label:
+            _add_comment_text(
+                pg, ids, box.label, box.x1 + 20, box.y1 + 10, box.x2 - 20, box.y1 + 40, height=-12
+            )
+
+    tb = page.title_block
+    if tb is not None:
+        tw, th = 1400, 320
+        bx2 = max(tw + 100, int(page.width) - 100)
+        by2 = max(th + 100, int(page.height) - 100)
+        bx1, by1 = bx2 - tw, by2 - th
+        _add_graphic_box(pg, ids, bx1, by1, bx2, by2, line_style=0, line_width=1)
+        rows = [
+            f"TITLE: {tb.title or page.name}",
+            f"DOC: {tb.doc_number}    REV: {tb.rev}",
+            f"SHEET: {tb.page_num}/{tb.total_pages}    DATE: {tb.date}",
+        ]
+        for idx, line in enumerate(rows):
+            ry1 = by1 + 24 + idx * 92
+            _add_comment_text(pg, ids, line, bx1 + 24, ry1, bx2 - 24, ry1 + 70, height=-14)
 
 
 def build_multi_page_design_xml(
@@ -607,6 +762,10 @@ def build_multi_page_design_xml(
             _build_global_symbol(cache, gname, capsym_lib)
             global_lib_by_name[gname] = capsym_lib
             global_hotspot_by_name[gname] = _GLOBAL_HOTSPOTS.get(gname, (0, 0))
+
+    needed_offpages = sorted({op.symbol_name for pg in pages for op in pg.offpages})
+    for op_sym in needed_offpages:
+        _build_offpage_symbol(cache, op_sym, capsym_lib)
 
     pkg_symbols: dict[str, Any] = {}
     for pg in pages:

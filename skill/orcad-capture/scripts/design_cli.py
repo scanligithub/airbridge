@@ -89,13 +89,18 @@ from export_pdf_cli import (  # noqa: E402
     try_artifact_upload_file,
 )
 from schematic_ir import (  # noqa: E402
+    BoxSpec,
+    BusEntrySpec,
+    BusSpec,
+    OffPageSpec,
     PageIR,
     SchematicIRError,
+    TitleBlockSpec,
     build_ldo_minimal_power_ir,
     reconcile_ir_with_inspect_json,
     validate_page_ir,
 )
-from schematic_layout import layout_power_module_json  # noqa: E402
+from schematic_layout import layout_chip_fanout_page, layout_power_module_json  # noqa: E402
 from schematic_library import (  # noqa: E402
     CacheSymbolLibrary,
     SymbolLibraryError,
@@ -298,6 +303,70 @@ def load_spec_file(spec_path: Path | str) -> dict[str, Any]:
     return data
 
 
+def _apply_page_extras(page: PageIR, pspec: Mapping[str, Any], *, page_num: int, total_pages: int) -> PageIR:
+    from dataclasses import replace
+
+    updates: dict[str, Any] = {}
+    if isinstance(pspec.get("buses"), list):
+        updates["buses"] = tuple(
+            BusSpec(
+                name=str(b["name"]),
+                x1=int(b["x1"]),
+                y1=int(b["y1"]),
+                x2=int(b["x2"]),
+                y2=int(b["y2"]),
+            )
+            for b in pspec["buses"]
+        )
+    if isinstance(pspec.get("bus_entries"), list):
+        updates["bus_entries"] = tuple(
+            BusEntrySpec(
+                bus_x=int(be["bus_x"]),
+                bus_y=int(be["bus_y"]),
+                end_x=int(be["end_x"]),
+                end_y=int(be["end_y"]),
+            )
+            for be in pspec["bus_entries"]
+        )
+    if isinstance(pspec.get("boxes"), list):
+        updates["boxes"] = tuple(
+            BoxSpec(
+                x1=int(bx["x1"]),
+                y1=int(bx["y1"]),
+                x2=int(bx["x2"]),
+                y2=int(bx["y2"]),
+                label=str(bx.get("label") or ""),
+                line_style=int(bx.get("line_style", 1)),
+            )
+            for bx in pspec["boxes"]
+        )
+    if isinstance(pspec.get("offpages"), list):
+        existing_ops = list(page.offpages)
+        for op in pspec["offpages"]:
+            existing_ops.append(
+                OffPageSpec(
+                    name=str(op["name"]),
+                    x=int(op["x"]),
+                    y=int(op["y"]),
+                    symbol_name=str(op.get("symbol_name") or "OFFPAGELEFT-L"),
+                    direction=str(op.get("direction") or "bidirectional"),
+                    rotation=int(op.get("rotation") or 0),
+                )
+            )
+        updates["offpages"] = tuple(existing_ops)
+    raw_tb = pspec.get("title_block")
+    if isinstance(raw_tb, Mapping):
+        updates["title_block"] = TitleBlockSpec(
+            title=str(raw_tb.get("title") or page.name),
+            doc_number=str(raw_tb.get("doc_number") or ""),
+            rev=str(raw_tb.get("rev") or ""),
+            page_num=str(raw_tb.get("page_num") or page_num),
+            total_pages=str(raw_tb.get("total_pages") or total_pages),
+            date=str(raw_tb.get("date") or ""),
+        )
+    return replace(page, **updates) if updates else page
+
+
 def compile_pages_from_spec(spec: Mapping[str, Any], lib: CacheSymbolLibrary) -> list[PageIR]:
     """Compile declarative JSON pages into validated ``PageIR`` instances."""
     schematic = str(spec.get("schematic") or "Schematic")
@@ -308,6 +377,7 @@ def compile_pages_from_spec(spec: Mapping[str, Any], lib: CacheSymbolLibrary) ->
             "Spec JSON must contain a non-empty 'pages' array.",
             hint="Use 'build-demo' as a reference or add at least one page entry.",
         )
+    total_pages = len(raw_pages)
     pages: list[PageIR] = []
     for idx, pspec in enumerate(raw_pages, start=1):
         if not isinstance(pspec, Mapping):
@@ -325,12 +395,23 @@ def compile_pages_from_spec(spec: Mapping[str, Any], lib: CacheSymbolLibrary) ->
             payload.setdefault("schematic", schematic)
             payload.setdefault("page_name", f"P{idx:02d}_POWER")
             page = layout_power_module_json(payload, lib)
+        elif kind == "chip_fanout":
+            payload = dict(pspec)
+            payload.setdefault("schematic", schematic)
+            payload.setdefault("page_name", f"P{idx:02d}_CHIP_BANK")
+            part_raw = dict(payload.get("part") or {})
+            sym_name = str(part_raw.get("symbol") or "").strip()
+            if not sym_name or not lib.has_package(sym_name):
+                raise SymbolLibraryError(f"Symbol '{sym_name}' not found in CacheSymbolLibrary")
+            sym_def = lib.get_package(sym_name).symbol_def
+            page = layout_chip_fanout_page(payload, symbols={sym_name: sym_def})
         else:
             raise DesignCliError(
                 "INVALID_PAGE_KIND",
                 f"Unsupported page kind at pages[{idx - 1}]: {kind!r}",
-                hint="Supported kinds are 'ldo_minimal' and 'power_module'.",
+                hint="Supported kinds are 'ldo_minimal', 'power_module', and 'chip_fanout'.",
             )
+        page = _apply_page_extras(page, pspec, page_num=idx, total_pages=total_pages)
         validate_page_ir(page)
         pages.append(page)
     return pages
