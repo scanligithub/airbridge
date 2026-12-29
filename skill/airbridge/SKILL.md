@@ -1,6 +1,6 @@
 ---
 name: airbridge
-description: Operate an air-gapped remote Host B from Host A through the AirBridge v2.4 MCP STDIO Gateway (airbridge_workspace_*, airbridge_rfs_*, airbridge_shell_execute, airbridge_request_status). Use when you need generic remote directory access, bounded file read/write, remote PowerShell/CMD commands, or capability/status checks across the AirBridge link without handling Bearer tokens.
+description: Operate an air-gapped remote Host B from Host A through the AirBridge v2.4 MCP STDIO Gateway (airbridge_workspace_*, airbridge_artifact_*, airbridge_rfs_*, airbridge_shell_execute, airbridge_request_status). Use when you need generic remote directory access, bounded file read/write, high-speed binary artifact upload/download, remote PowerShell/CMD commands, or capability/status checks across the AirBridge link without handling Bearer tokens.
 ---
 
 # AirBridge (MCP Gateway v2.4)
@@ -27,13 +27,18 @@ Choose the narrowest safe tool family (full parameter & Scope matrix: [reference
    - Call `airbridge_workspace_open(path=..., mode=...)` first; omit `mode` to let Host A derive `ro` or `rw` from the Agent's scopes.
    - Address files strictly by `workspace_id` + `relative_path` (never send `owner_agent_id` or `allowed_ops`).
    - Call `airbridge_workspace_close(workspace_id=...)` when finished so Host B returns to `IDLE / 0`.
-2. **Admin-configured read-only roots → `airbridge_rfs_*`**
+   - Use `airbridge_workspace_list_open()` to inspect active owned handles (non-sensitive metadata only) and `airbridge_workspace_release(idle_only=True)` to reclaim idle leaked handles before hitting the 16-handle limit.
+2. **Large binary transfers → `airbridge_artifact_upload` / `airbridge_artifact_download`**
+   - Asynchronous zlib-compressed transfers over serial (avoiding per-chunk HTTP 429). Return `request_id` immediately; poll `airbridge_request_status(request_id)` until `completed` or `failed`.
+   - Built-in staging fallbacks when HKLM staging roots are absent: `local_root_id="default-uploads"` (`$env:USERPROFILE\Downloads\AirBridgeUploads`) and `local_root_id="default-downloads"` (`$env:USERPROFILE\Downloads\AirBridgeDownloads`).
+   - Upload requires `artifact.upload` (or `fs.write` fallback); download requires `artifact.download` (or `fs.read` fallback). With `overwrite=False` (default), remote collisions fail fast with `FILE_EXISTS`.
+3. **Admin-configured read-only roots → `airbridge_rfs_*`**
    - Use `airbridge_rfs_roots` → `stat` / `list` / `read` when Host B exposes pre-approved read-only roots (`root_id` + `relative_path`).
    - Never pass absolute paths, drive letters, or UNC paths to `airbridge_rfs_*`.
-3. **Generic Windows commands → `airbridge_shell_execute`**
+4. **Generic Windows commands → `airbridge_shell_execute`**
    - Requires `shell.execute` scope. Always supply a caller-generated UUID `request_id`.
    - Use short, non-interactive `powershell` (default) or `cmd` commands.
-4. **Link / status inspection → `airbridge_get_capabilities` / `airbridge_request_status`**
+5. **Link / status inspection → `airbridge_get_capabilities` / `airbridge_request_status`**
    - Check Runtime Session negotiation before troubleshooting remote failures.
    - If a Shell command returns `accepted` or `unknown`, poll `airbridge_request_status(request_id)` with the **same UUID**.
 
